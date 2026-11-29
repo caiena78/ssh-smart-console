@@ -31,7 +31,7 @@ async fn main() {
     println!("PAGER+CAPTURE PASS ({} lines returned)", out.lines().count());
 
     // Fallback: no pager commands configured, output stops at --More-- three pages deep. run() must press space.
-    let sim = "bash /c/Users/ChadAiena/sshtest/pagersim.sh";
+    let sim = "bash ~/sshtest/pagersim.sh";
     let out = s.run(sim, "", "", Duration::from_secs(20)).await.unwrap();
     assert!(out.contains("p1-line1\n") && out.contains("p2-line15\n") && out.contains("p3-line15\n") && out.contains("PAGER_DONE"),
         "pager fallback lost output:\n{out}");

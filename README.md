@@ -85,7 +85,7 @@ The first run compiles everything, which takes several minutes. Later runs take 
 ### Let Claude in
 
 1. Open the terminal menu (the small arrow next to the **+** in the Terminal panel) and choose **Claude**.
-2. Ask it something like "which ports on EJ-2H4-9300S-4 are connected?". It lists your sessions, runs the commands in the one you name, and you watch them appear in that tab.
+2. Ask it something like "which ports on EC-2H4-9300S-4 are connected?". It lists your sessions, runs the commands in the one you name, and you watch them appear in that tab.
 
 ---
 
@@ -239,7 +239,7 @@ Export writes a JSON file; import reads one. Both use the same shape (a bare lis
   "format": "ssh-claude-sessions",
   "version": 1,
   "sessions": [
-    { "folder": "East Jefferson", "name": "EJ-core-1", "host": "10.12.0.1",
+    { "folder": "East Campus", "name": "EC-core-1", "host": "10.12.0.1",
       "port": "22", "user": "netops", "key": "", "poff": "terminal length 0", "pon": "terminal no length" }
   ]
 }

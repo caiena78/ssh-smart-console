@@ -316,11 +316,11 @@ mod tests {
 
     fn device_4x() -> Value {
         json!({
-            "id": 42, "name": "EJ-2H4-9300S-4", "status": {"value": "active", "label": "Active"},
+            "id": 42, "name": "EC-2H4-9300S-4", "status": {"value": "active", "label": "Active"},
             "role": {"name": "Access Switch", "slug": "access-switch"},
             "device_type": {"model": "C9300-48P", "manufacturer": {"name": "Cisco", "slug": "cisco"}},
             "platform": {"name": "IOS-XE", "slug": "ios-xe"},
-            "site": {"id": 7, "name": "East Jefferson", "slug": "ej"},
+            "site": {"id": 7, "name": "East Campus", "slug": "ec"},
             "tenant": null, "location": {"name": "MDF"}, "rack": null,
             "primary_ip4": {"address": "10.12.4.21/24"}, "primary_ip": {"address": "10.12.4.21/24"},
             "tags": [{"name": "Managed", "slug": "managed"}, {"name": "Core Ring", "slug": "core-ring"}],
@@ -330,20 +330,20 @@ mod tests {
     }
 
     fn sites() -> HashMap<i64, Site> {
-        sites_by_id(&[json!({"id": 7, "name": "East Jefferson", "region": {"name": "West", "slug": "west"},
-            "group": {"name": "Hospitals", "slug": "hospitals"}, "tenant": {"name": "LCMC", "slug": "lcmc"}})])
+        sites_by_id(&[json!({"id": 7, "name": "East Campus", "region": {"name": "West", "slug": "west"},
+            "group": {"name": "Hospitals", "slug": "hospitals"}, "tenant": {"name": "ExampleCo", "slug": "exampleco"}})])
     }
 
     #[test]
     fn a_device_is_flattened_with_site_details() {
         let r = record("device", &device_4x(), &sites());
-        assert_eq!(r["name"], "EJ-2H4-9300S-4");
+        assert_eq!(r["name"], "EC-2H4-9300S-4");
         assert_eq!(r["kind"], "device");
         assert_eq!((r["role"].as_str(), r["role_slug"].as_str()), (Some("Access Switch"), Some("access-switch")));
         assert_eq!((r["manufacturer"].as_str(), r["device_type"].as_str()), (Some("Cisco"), Some("C9300-48P")));
         assert_eq!(r["platform"], "IOS-XE");
         assert_eq!((r["region"].as_str(), r["site_group"].as_str()), (Some("West"), Some("Hospitals")));
-        assert_eq!(r["tenant"], "LCMC", "falls back to the site's tenant when the device has none");
+        assert_eq!(r["tenant"], "ExampleCo", "falls back to the site's tenant when the device has none");
         assert_eq!(r["ip"], "10.12.4.21", "the prefix length is removed");
         assert_eq!(r["location"], "MDF");
         assert_eq!(r["rack"], "");
@@ -421,8 +421,8 @@ mod tests {
     #[test]
     fn fetch_pages_through_results_sends_the_token_and_stays_on_the_configured_server() {
         let page1 = json!({"results": [device_4x()], "next": "http://elsewhere.invalid/api/dcim/devices/?limit=1000&offset=1&status=active"});
-        let page2 = json!({"results": [{"id": 43, "name": "EJ-core-1", "site": {"id": 7}, "primary_ip4": {"address": "10.12.0.1/24"}}], "next": null});
-        let site_rows = json!({"results": [{"id": 7, "name": "East Jefferson", "region": {"name": "West", "slug": "west"}}], "next": null});
+        let page2 = json!({"results": [{"id": 43, "name": "EC-core-1", "site": {"id": 7}, "primary_ip4": {"address": "10.12.0.1/24"}}], "next": null});
+        let site_rows = json!({"results": [{"id": 7, "name": "East Campus", "region": {"name": "West", "slug": "west"}}], "next": null});
         let (url, seen) = fake_netbox(vec![
             ("/api/dcim/sites/", 200, site_rows.to_string()),
             ("/api/dcim/devices/?limit=1000&offset=1", 200, page2.to_string()),
@@ -431,7 +431,7 @@ mod tests {
         let out = fetch(&Conn { url, token: "tok123".into() }, "status=active", false, "").unwrap();
         assert_eq!(out["devices"], 2);
         let names: Vec<&str> = out["records"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["EJ-2H4-9300S-4", "EJ-core-1"]);
+        assert_eq!(names, ["EC-2H4-9300S-4", "EC-core-1"]);
         assert_eq!(out["records"][1]["region"], "West", "site details reach devices on a later page too");
         let log = seen.lock().unwrap().clone();
         assert_eq!(log.len(), 3, "sites, then two pages of devices, nothing sent to the other host: {log:?}");
