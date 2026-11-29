@@ -1,7 +1,5 @@
 # Smart SSH Console
 
-> The app was first called SSH Claude. Its display name, program (`smart-ssh-console`) and settings folder (`dev.smartsshconsole.poc`) changed. The first time the new program starts it moves your old `dev.sshclaude.poc` folder to the new name (or copies it if the old program is still running), so your vault, sessions, plugins and logs come with it. The default Claude and log folders (`~/ssh-claude`, `~/ssh-claude-logs`) and the MCP server name keep their old names.
-
 A desktop SSH client for network engineers, built so that you, Claude, and any other AI tool can work in the **same live sessions**.
 
 You connect to switches and routers in tabs. A terminal panel underneath runs PowerShell, your Mac or Linux shell, or an AI command-line tool such as Claude. The AI gets a small, controlled set of tools that type into the sessions you already have open, so you watch every command it runs, and a policy of rules you write decides what it may run: allow, confirm in a box you can edit, or block.
