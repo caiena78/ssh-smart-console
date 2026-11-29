@@ -1067,6 +1067,7 @@ Read these before using it on real equipment.
 npm install        # once
 npm run dev        # build the app and sshctl, then run the app (no file watcher)
 npm run build      # release build of the app, without an installer
+npm run bundle     # release build plus installers for the platform you are on
 ```
 
 `npm run dev` deliberately does **not** use `tauri dev`. Its file watcher restarted the app in the middle of launching when the project sat in a synced OneDrive folder, which made the new window fail to start.
@@ -1088,6 +1089,23 @@ cd src-tauri; cargo build --release --bin sshctl  # builds the command-line tool
 | `sshctl.exe` | about 0.2 MB | The command-line tool. Keep it **next to** `smart-ssh-console.exe` so the app's terminals can find it. |
 
 I checked that `smart-ssh-console.exe` starts and shows its interface when copied, with `sshctl.exe`, into an empty folder on a machine where Node isn't on the PATH, and that it is a GUI program (no console window opens behind it).
+
+### Installers for each platform
+
+`npm run bundle` builds the release app and makes the installers for the computer it runs on. Tauri does not cross-compile this app (it links WebView2 on Windows, WebKitGTK on Linux, OpenSSL and a native serial library), so build each platform on its own operating system, or on a CI runner for it.
+
+| Built on | Installers (in `src-tauri/target/release/bundle/`) |
+|---|---|
+| Windows | `msi/` (.msi) and `nsis/` (.exe setup) |
+| macOS | `dmg/` (.dmg) and `macos/` (.app) |
+| Linux | `deb/`, `rpm/` and `appimage/` |
+
+- **`sshctl` is installed with the app.** Tauri bundles every program in the project, so the installer puts `sshctl` next to `smart-ssh-console`, where the app's terminals look for it. Do not also list it under `bundle.externalBin`: it is then installed twice and the `.msi` fails with an ICE30 error.
+- **Bundling is a separate setting.** `src-tauri/tauri.conf.json` keeps bundling off, so `npm run dev`, `cargo test` and `npm run build` are unaffected. `npm run bundle` turns it on with `src-tauri/tauri.bundle.conf.json`, which also lists the icons.
+- **The first Windows bundle downloads WiX and NSIS** (to `%LOCALAPPDATA%	auri`), so it needs internet access once.
+- **`sshctl` is not on your PATH after installing.** Run it from the app's own terminals, or add the install folder to PATH. It stays a separate program on purpose: the Windows app is a GUI program, and a GUI program cannot reliably send its output to a pipe or file the way `sshctl send "show run" > run.txt` needs.
+- **Only the Windows installers have been built and checked.** The macOS and Linux ones have never been run; expect to fix build problems on the first try. Also, I confirmed the Windows installers are produced, but have not installed one to confirm `sshctl.exe` lands beside the app.
+- **Unsigned.** See the warning below about code signing.
 
 Before you give it to other people, know that:
 
