@@ -1,0 +1,9 @@
+{
+  "title": "Example: commands from a template",
+  "description": "Fills the 'commands' template in this plugin's config.json with the session's name and host and your arguments. Copy this folder to make your own plugin.",
+  "script": "main.py",
+  "netbox": false,
+  "inputs": [
+    {"name": "interface", "label": "Interface", "type": "text", "required": true, "placeholder": "GigabitEthernet1/0/1", "help": "Used as {interface} in the template."}
+  ]
+}

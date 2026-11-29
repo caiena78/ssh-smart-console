@@ -1,0 +1,25 @@
+{
+  "title": "SNMP: ACL, location, v3 users, groups, v2c",
+  "description": "Builds the SNMP config for IOS / IOS-XE or NX-OS (chosen by the device's NetBox platform). Everything but the NetBox data comes from the Vault secret network/snmp, including the ACL name and the NetBox tag whose IP addresses become the ACL's permit entries. Passwords and community strings stay placeholders until the review box opens.",
+  "script": "main.py",
+  "inputs": [
+    {"name": "sections", "label": "Parts to build", "type": "text", "default": "acl,location,groups,users",
+     "help": "Any of: acl, location, groups, users, v2c (comma separated). v2c asks you for the community strings."},
+    {"name": "extra_acl", "label": "Extra ACL entries", "type": "textarea", "rows": 4,
+     "help": "Added to the ACL besides the NetBox addresses, one per line: a host such as 10.1.2.3, or a network such as 10.9.0.0/16. Leave empty for none."}
+  ],
+  "data": [
+    {"name": "device", "source": "netbox", "lookup": "device", "by": ["{session.host}", "{session.name}"],
+     "fields": ["name", "platform.slug", "site.id"]},
+    {"name": "site", "source": "netbox", "path": "/api/dcim/sites/{device.site.id}/",
+     "fields": ["name", "custom_fields.SNMP_LOCATION"]},
+    {"name": "snmp", "source": "vault", "path": "network/snmp",
+     "plain": ["*.acl.*", "*.groups.*", "*.views.*", "*.group_context.*",
+               "*.users.*.username", "*.users.*.access", "*.users.*.auth_proto", "*.users.*.priv_proto", "*.users.*.priv_bits"],
+     "secret": ["*.users.*.auth_pass", "*.users.*.priv_pass"]},
+    {"name": "acl_ips_ios", "source": "netbox", "path": "/api/ipam/ip-addresses/",
+     "query": {"tag": "{snmp.ios_snmp.acl.tag}"}, "fields": ["address"]},
+    {"name": "acl_ips_nxos", "source": "netbox", "path": "/api/ipam/ip-addresses/",
+     "query": {"tag": "{snmp.nxos_snmp.acl.tag}"}, "fields": ["address"]}
+  ]
+}

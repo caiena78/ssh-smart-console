@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in - Smart SSH Console</title>
+<style>
+  :root { --bg: #0f141a; --card: #1a212b; --line: #2b3542; --text: #e6edf3; --dim: #8b98a8; --accent: #4cc2ff; --down: #e5534b; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, "Segoe UI", sans-serif; }
+  form { width: min(360px, 92vw); background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 24px; }
+  h1 { margin: 0 0 4px; font-size: 18px; }
+  p { margin: 0 0 16px; color: var(--dim); }
+  label { display: block; margin: 12px 0 4px; color: var(--dim); }
+  input { width: 100%; padding: 9px 10px; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; font: inherit; }
+  input:focus { outline: none; border-color: var(--accent); }
+  button { margin-top: 18px; width: 100%; padding: 10px; border: 0; border-radius: 6px; background: var(--accent); color: #04111a; font: inherit; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .6; cursor: default; }
+  #err { min-height: 20px; margin-top: 12px; color: var(--down); }
+</style>
+</head>
+<body>
+<form id="f" autocomplete="on">
+  <h1>Smart SSH Console</h1>
+  <p>Sign in to the web interface.</p>
+  <label for="u">User name</label>
+  <input id="u" name="username" autocomplete="username" autofocus required>
+  <label for="p">Password</label>
+  <input id="p" name="password" type="password" autocomplete="current-password" required>
+  <div id="err" role="alert"></div>
+  <button id="go" type="submit">Sign in</button>
+</form>
+<script>
+  const f = document.getElementById("f"), err = document.getElementById("err"), go = document.getElementById("go");
+  f.addEventListener("submit", async e => {
+    e.preventDefault();
+    err.textContent = ""; go.disabled = true;
+    try {
+      const r = await fetch("/api/login", {
+        method: "POST", credentials: "same-origin",
+        headers: { "content-type": "application/json", "x-requested-with": "sshclaude" },
+        body: JSON.stringify({ user: document.getElementById("u").value, password: document.getElementById("p").value }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok) { location.href = "/"; return; }
+      err.textContent = j.error || "Could not sign in.";
+    } catch (x) { err.textContent = "Could not reach the server."; }
+    go.disabled = false;
+  });
+</script>
+</body>
+</html>

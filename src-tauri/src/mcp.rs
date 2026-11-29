@@ -1,0 +1,681 @@
+// What the AI sees: a shared Hub holding every open SSH session (one per UI tab), exposed on one local port:
+//   /mcp                MCP (streamable HTTP, JSON only) for MCP-capable CLIs
+//   /send /screen /sessions   plain HTTP used by the `sshctl` helper so ANY CLI that can run a shell command works
+// A session is picked by name (or id) via the `session` tool argument / `X-Session` header; default = the active tab.
+// Every request must carry `Authorization: Bearer <token>`. The token is random per launch and only handed to the
+// app's own terminals (env SSH_CLAUDE_TOKEN) and the generated MCP config, so other local programs can't drive the app.
+use crate::bridge::Bridge;
+use crate::ssh::Session;
+use axum::{extract::State, http::{HeaderMap, Request, StatusCode}, middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post}, Json, Router};
+use serde_json::{json, Value};
+use crate::policy::{self, Action, Source};
+use std::sync::{atomic::{AtomicBool, AtomicU32, Ordering}, Arc, Mutex, RwLock};
+use std::time::Duration;
+
+/// What the user decided in the review box: the command to send (and whether they changed it), or why nothing is sent.
+fn review_outcome(reply: Result<Value, String>, original: &str) -> Result<(String, bool), String> {
+    let v = reply?;
+    if v["send"] != true {
+        return Err("The user did not send this command. Do not retry it or look for another way; ask the user what they want.".into());
+    }
+    let text = v["text"].as_str().unwrap_or(original).trim_end().to_string();
+    if text.trim().is_empty() {
+        return Err("The user cleared the command, so nothing was sent.".into());
+    }
+    let edited = text != original.trim_end();
+    Ok((text, edited))
+}
+
+struct Entry {
+    id: u32,
+    name: String,
+    info: String, // user@host:port
+    session: Arc<Session>,
+    pager: (String, String), // (turn pager off, restore pager); empty = skip
+}
+
+pub struct Hub {
+    sessions: Mutex<Vec<Entry>>,
+    active: Mutex<Option<u32>>, // lock order: sessions, then active
+    next: AtomicU32,
+    pub tftp: crate::tftp::Tftp, // the built-in TFTP server; the user turns it on and off, the AI only reads its state
+    policy: RwLock<Arc<policy::Engine>>, // what the AI and plugins may send: see policy.rs
+    secrets: Mutex<Vec<String>>, // values the app filled in from a vault; never shown to the AI
+    pub bridge: Bridge,
+    token: String,
+}
+
+/// Actions that only look. Everything else changes the app and waits for the user to approve it in the window.
+fn is_read(action: &str) -> bool {
+    ["status", "sessions", "netbox_preview", "settings_get", "prompt_get", "plugin_list", "plugin_run", "plugin_read", "policy_get", "tftp_status"].contains(&action)
+}
+
+/// `name`, made unique among `others` ("core (2)").
+fn unique_name(others: &[&str], name: &str) -> String {
+    let (mut unique, mut n) = (name.to_string(), 2);
+    while others.iter().any(|o| o.eq_ignore_ascii_case(&unique)) {
+        unique = format!("{name} ({n})");
+        n += 1;
+    }
+    unique
+}
+
+fn names(v: &[Entry]) -> String {
+    if v.is_empty() { "(none)".into() } else { v.iter().map(|e| e.name.clone()).collect::<Vec<_>>().join(", ") }
+}
+
+impl Hub {
+    pub fn new(token: String) -> Self {
+        Self { sessions: Mutex::new(vec![]), tftp: Default::default(), active: Mutex::new(None), next: AtomicU32::new(1), policy: RwLock::new(Arc::new(policy::Policy::review().compile().expect("the built-in policy compiles"))), secrets: Mutex::new(vec![]), bridge: Bridge::new(), token } // starts in Review
+    }
+
+    pub fn policy(&self) -> Arc<policy::Engine> {
+        self.policy.read().unwrap().clone()
+    }
+    pub fn set_policy(&self, engine: policy::Engine) {
+        *self.policy.write().unwrap() = Arc::new(engine);
+    }
+
+    /// The text for the AI when its commands are refused: which line, which rule. The window is told too, so the user sees it.
+    fn blocked(&self, engine: &policy::Engine, v: &policy::SetVerdict, session: &str) -> String {
+        let hits: Vec<&policy::Item> = v.items.iter().filter(|i| i.verdict.action == Action::Block).collect();
+        self.bridge.notify("policy_blocked", json!({"source": "ai", "session": session, "lines": hits.iter().map(|i| json!({"line": i.line, "rule": i.verdict.rule, "why": engine.describe(&i.verdict)})).collect::<Vec<_>>()}));
+        let first = hits[0];
+        format!("Blocked by the user's policy, so NOTHING was sent: `{}` matched {}. Do not look for another way to run it. Say what you were trying to do and let the user decide; the policy is theirs to change (app_control policy_get shows it).",
+                first.line, engine.describe(&first.verdict))
+    }
+
+    /// Ask the app window to do something. A change waits (up to 2 minutes) for the user to approve it.
+    pub async fn app(&self, action: &str, args: Value) -> Result<String, String> {
+        if action == "tftp_status" {
+            return Ok(self.tftp_text()); // read-only and answered here, not by the window
+        }
+        // A NetBox preview fetches the whole inventory; a change also waits up to 2 minutes for the user (the window gives up at 195 s).
+        let wait = Duration::from_secs(match action { "netbox_preview" => 120, "plugin_run" => 200, a if is_read(a) => 30, _ => 200 });
+        let v = self.bridge.call(action, args, wait).await?;
+        Ok(v.as_str().map(String::from).unwrap_or_else(|| serde_json::to_string_pretty(&v).unwrap_or_default()))
+    }
+
+    /// What the AI is told about the TFTP server: on or off, and where a device should send files.
+    fn tftp_text(&self) -> String {
+        let st = self.tftp.status();
+        if st["on"] != true {
+            return "TFTP server: OFF. Only the user can turn it on (View, TFTP server); you cannot. If you need it, ask them.".into();
+        }
+        let port = st["port"].as_u64().unwrap_or(69);
+        let mut out = format!("TFTP server: ON, UDP port {port}, folder {}.
+Files are plain names in that one folder (no sub-folders). A file the device writes replaces one of the same name.
+", st["dir"].as_str().unwrap_or(""));
+        let files: Vec<String> = std::fs::read_dir(st["dir"].as_str().unwrap_or("")).into_iter().flatten().flatten()
+            .filter(|e| e.path().is_file()).map(|e| format!("{} ({} bytes)", e.file_name().to_string_lossy(), e.metadata().map(|m| m.len()).unwrap_or(0))).collect();
+        out.push_str(&format!("Files now: {}
+", if files.is_empty() { "(none)".into() } else { files.join(", ") }));
+        out.push_str("Address each session should use to reach this computer:
+");
+        for s in self.sessions_info().iter().filter(|s| s["closed"] != true && !s["host"].as_str().unwrap_or("").is_empty()) {
+            let host = s["host"].as_str().unwrap_or("");
+            let ip = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|u| { u.connect((host, 9))?; u.local_addr() }).map(|a| a.ip().to_string());
+            out.push_str(&format!("- {}: {}
+", s["name"].as_str().unwrap_or(""), ip.unwrap_or_else(|_| "unknown (ask the user)".into())));
+        }
+        out.push_str(&format!("Use the device's own copy command through ssh_send, for example `copy running-config tftp://<address>/<name>` or `copy tftp://<address>/<name> flash:`.{}", if port == 69 { "" } else { " The port is not 69, and many devices can only use 69: tell the user if the copy fails." }));
+        out
+    }
+
+    /// Remember secret values the app has just typed for the user, so they are blanked out of what the AI can read.
+    pub fn add_secrets(&self, values: Vec<String>) {
+        let mut g = self.secrets.lock().unwrap();
+        for v in values.into_iter().filter(|v| v.len() >= 4) { // shorter ones would blank ordinary words
+            if !g.contains(&v) {
+                g.push(v);
+            }
+        }
+        let extra = g.len().saturating_sub(200);
+        g.drain(..extra);
+    }
+
+    fn scrub(&self, s: String) -> String {
+        self.secrets.lock().unwrap().iter().fold(s, |t, v| t.replace(v.as_str(), "[secret]"))
+    }
+
+    pub fn alloc_id(&self) -> u32 {
+        self.next.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// Register a session; returns its final name (made unique, so the AI can address it unambiguously).
+    pub fn add(&self, id: u32, name: &str, info: String, session: Arc<Session>, pager: (String, String)) -> String {
+        let mut v = self.sessions.lock().unwrap();
+        let unique = unique_name(&v.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), name);
+        v.push(Entry { id, name: unique.clone(), info, session, pager });
+        self.active.lock().unwrap().get_or_insert(id);
+        unique
+    }
+
+    /// Rename an open session; returns the final (unique) name.
+    pub fn rename(&self, id: u32, name: &str) -> Result<String, String> {
+        let name = name.trim();
+        if name.is_empty() || name.len() > 100 || name.chars().any(|c| c.is_control()) {
+            return Err("The name must be 1 to 100 characters with no control characters.".into());
+        }
+        let mut v = self.sessions.lock().unwrap();
+        let others: Vec<&str> = v.iter().filter(|e| e.id != id).map(|e| e.name.as_str()).collect();
+        let unique = unique_name(&others, name);
+        let e = v.iter_mut().find(|e| e.id == id).ok_or("That session is not open.")?;
+        e.name = unique.clone();
+        Ok(unique)
+    }
+
+    pub fn remove(&self, id: u32) {
+        let mut v = self.sessions.lock().unwrap();
+        v.retain(|e| e.id != id);
+        let mut a = self.active.lock().unwrap();
+        if *a == Some(id) {
+            *a = v.last().map(|e| e.id);
+        }
+    }
+
+    pub fn get(&self, id: u32) -> Option<Arc<Session>> {
+        self.sessions.lock().unwrap().iter().find(|e| e.id == id).map(|e| e.session.clone())
+    }
+
+    pub fn set_active(&self, id: u32) {
+        *self.active.lock().unwrap() = Some(id);
+    }
+
+    pub fn set_pager(&self, id: u32, off: String, on: String) {
+        if let Some(e) = self.sessions.lock().unwrap().iter_mut().find(|e| e.id == id) {
+            e.pager = (off, on);
+        }
+    }
+
+    fn resolve(&self, which: Option<&str>) -> Result<(Arc<Session>, (String, String), String), String> {
+        let v = self.sessions.lock().unwrap();
+        let e = match which.map(str::trim).filter(|w| !w.is_empty()) {
+            Some(w) => v
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(w) || e.id.to_string() == w)
+                .ok_or_else(|| format!("no session named {w:?}. Open sessions: {}", names(&v)))?,
+            None => {
+                let a = *self.active.lock().unwrap();
+                a.and_then(|a| v.iter().find(|e| e.id == a))
+                    .ok_or("no SSH session is open: ask the user to connect first")?
+            }
+        };
+        if e.session.is_closed() {
+            return Err(format!("session {:?} is disconnected", e.name));
+        }
+        Ok((e.session.clone(), e.pager.clone(), e.name.clone()))
+    }
+
+    pub fn list(&self) -> String {
+        let v = self.sessions.lock().unwrap();
+        let a = *self.active.lock().unwrap();
+        if v.is_empty() {
+            return "no SSH sessions are open".into();
+        }
+        v.iter()
+            .map(|e| {
+                let state = if e.session.is_closed() { "disconnected" } else { "connected" };
+                let act = if Some(e.id) == a { " [active]" } else { "" };
+                format!("- {} ({}) {state}{act}", e.name, e.info)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The open sessions as data, for a window that has to show them (the desktop window and every web page share them).
+    pub fn sessions_info(&self) -> Vec<Value> {
+        let v = self.sessions.lock().unwrap();
+        let active = *self.active.lock().unwrap();
+        v.iter().map(|e| {
+            let (user, host) = match e.info.split_once('@') {
+                Some((u, rest)) => (u.to_string(), rest.rsplit_once(':').map(|(h, _)| h).unwrap_or(rest).to_string()),
+                None => (String::new(), String::new()), // a serial console
+            };
+            let (_, rows, cols) = e.session.snapshot();
+            json!({"id": e.id, "name": e.name, "info": e.info, "user": user, "host": host, "closed": e.session.is_closed(),
+                   "active": Some(e.id) == active, "rows": rows, "cols": cols})
+        }).collect()
+    }
+
+    pub fn snapshot(&self, id: u32) -> Option<(Vec<u8>, u16, u16)> {
+        self.sessions.lock().unwrap().iter().find(|e| e.id == id).map(|e| e.session.snapshot())
+    }
+
+    pub fn screen(&self, which: Option<&str>) -> Result<String, String> {
+        Ok(self.scrub(self.resolve(which)?.0.screen()))
+    }
+
+    /// One command, or several lines typed as separate commands (text containing line breaks).
+    pub async fn run(&self, which: Option<&str>, cmd: &str, max_wait_ms: u64) -> Result<String, String> {
+        self.run_batch(which, vec![cmd.to_string()], max_wait_ms).await
+    }
+
+    /// A set of commands, sent in order. If any of them is not read-only, the WHOLE set is shown to the user at once in the
+    /// review box (Review mode), who can edit it and send it or cancel. Nothing reaches the device before that.
+    pub async fn run_batch(&self, which: Option<&str>, commands: Vec<String>, max_wait_ms: u64) -> Result<String, String> {
+        if commands.iter().any(|c| c.contains("{{secret:")) {
+            return Err("These commands contain {{secret:...}} placeholders. The app fills those in only when the USER pastes: call app_control propose_commands with the commands so the user reviews them and pastes. Do not try to send them yourself.".into());
+        }
+        match self.run_batch_inner(which, commands, max_wait_ms).await {
+            Ok(o) => Ok(self.scrub(o)),
+            Err(e) => Err(self.scrub(e)),
+        }
+    }
+
+    async fn run_batch_inner(&self, which: Option<&str>, commands: Vec<String>, max_wait_ms: u64) -> Result<String, String> {
+        let (session, (off, on), name) = self.resolve(which)?;
+        let (mut cmds, skipped) = clean_batch(&commands.join("\n"));
+        if cmds.is_empty() {
+            return Err("There is nothing to send. The app turns the pager off and on by itself, so terminal length, width and pager commands are left out.".into());
+        }
+        let mut note = String::new();
+        if skipped > 0 {
+            note.push_str(&format!("[Left out {skipped} terminal length/width/pager line{}: the app manages paging itself.]\n", if skipped == 1 { "" } else { "s" }));
+        }
+        // The user's policy decides, line by line from the top down: allow, confirm (the whole set goes to the edit box) or block.
+        let engine = self.policy();
+        let verdict = engine.evaluate_set(&cmds, Source::Ai);
+        if verdict.action == Action::Block {
+            return Err(self.blocked(&engine, &verdict, &name));
+        }
+        if verdict.action == Action::Confirm {
+            let joined = cmds.join("\n");
+            let reasons: Vec<Value> = verdict.items.iter().filter(|i| i.verdict.action == Action::Confirm)
+                .map(|i| json!({"line": i.line, "why": engine.describe(&i.verdict), "rule": i.verdict.rule})).collect();
+            let reply = self.bridge.ask("review_command", json!({"session": name, "command": joined, "count": cmds.len(), "skipped": skipped, "reasons": reasons}), Duration::from_secs(200)).await;
+            let (text, edited) = review_outcome(reply, &joined)?;
+            let (after, _) = clean_batch(&text);
+            if after.is_empty() {
+                return Err("The user cleared the commands, so nothing was sent.".into());
+            }
+            // what the user typed in the box is checked again: a block is a block, whoever edits
+            let again = engine.evaluate_set(&after, Source::Ai);
+            if again.action == Action::Block {
+                return Err(self.blocked(&engine, &again, &name));
+            }
+            if edited {
+                note.push_str(&format!("[The user edited the commands before sending. What actually ran:\n{}]\n", after.join("\n")));
+            }
+            cmds = after;
+        }
+        // The pager is only managed around read-only commands. Changes (and configuration mode, where "terminal length" is invalid) get none.
+        let all_read = cmds.iter().all(|c| allowed(c));
+        let (poff, pon) = if all_read { (off, on) } else { (String::new(), String::new()) };
+        let mut out = note;
+        for (i, c) in cmds.iter().enumerate() {
+            let r = session.run(c, &poff, &pon, Duration::from_millis(max_wait_ms)).await.map_err(|e| format!("{out}Stopped at line {} of {} ({c}): {e}", i + 1, cmds.len()))?;
+            out.push_str(&r);
+            if !r.ends_with('\n') {
+                out.push('\n');
+            }
+            if !all_read && looks_failed(&r) && i + 1 < cmds.len() {
+                out.push_str(&format!("[Stopped after line {} of {}: the device rejected it, so the other {} line{} not sent.]\n", i + 1, cmds.len(), cmds.len() - i - 1, if cmds.len() - i - 1 == 1 { " was" } else { "s were" }));
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The app turns the pager off and on itself, and "terminal length 0" is invalid inside configuration mode, so these are never sent.
+fn is_pager_line(l: &str) -> bool {
+    let w: Vec<String> = l.split_whitespace().map(|x| x.to_lowercase()).collect();
+    let is = |k: &str| ["length", "width", "pager"].contains(&k);
+    match w.as_slice() {
+        [t, k, ..] if t == "terminal" && is(k) => true,
+        [t, n, k, ..] if t == "terminal" && n == "no" && is(k) => true,
+        [s, ..] if s == "screen-length" => true,
+        _ => false,
+    }
+}
+
+/// A block of text as commands: one per line, no blank lines, no pager lines. Returns them and how many pager lines were dropped.
+pub fn clean_batch(text: &str) -> (Vec<String>, usize) {
+    let (mut out, mut skipped) = (vec![], 0);
+    for l in text.replace('\r', "\n").split('\n') {
+        let l = l.trim();
+        if l.is_empty() {
+            continue;
+        }
+        if is_pager_line(l) {
+            skipped += 1;
+        } else {
+            out.push(l.to_string());
+        }
+    }
+    (out, skipped)
+}
+
+/// Did the device reject what it was sent? Cisco-style errors start with a %.
+fn looks_failed(output: &str) -> bool {
+    output.lines().any(|l| l.trim_start().starts_with('%'))
+}
+
+/// Is this a read-only command (show, display, ping; nothing that chains or redirects)? Only used to decide when the pager is managed
+/// around a command: whether it may be sent at all is the policy's decision (policy.rs).
+pub fn allowed(cmd: &str) -> bool {
+    let c = cmd.trim().to_lowercase();
+    let first = c.split_whitespace().next().unwrap_or("");
+    ["show", "display", "ping"].contains(&first) && !c.chars().any(|ch| ch.is_control() || ";&`$<>".contains(ch))
+}
+
+/// `ready` flips to true once the port is bound, so the UI can show whether AI tools can connect.
+pub async fn serve(hub: Arc<Hub>, port: u16, ready: Arc<AtomicBool>) -> std::io::Result<()> {
+    let app = Router::new()
+        .route("/mcp", post(rpc))
+        .route("/send", post(send_h))
+        .route("/screen", get(screen_h))
+        .route("/sessions", get(sessions_h))
+        .route("/app", post(app_h))
+        .layer(middleware::from_fn_with_state(hub.clone(), auth))
+        .with_state(hub);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    ready.store(true, Ordering::SeqCst);
+    axum::serve(listener, app).await
+}
+
+/// Constant-time compare, so the token can't be guessed byte by byte from response timing.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+async fn auth(State(h): State<Arc<Hub>>, req: Request<axum::body::Body>, next: Next) -> Response {
+    let ok = req.headers().get("authorization").and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer ")).is_some_and(|t| same(t.as_bytes(), h.token.as_bytes()));
+    if ok { next.run(req).await } else { (StatusCode::UNAUTHORIZED, "missing or wrong token (the app's terminals set SSH_CLAUDE_TOKEN)").into_response() }
+}
+
+/// Body: {"action": "...", "args": {...}}
+async fn app_h(State(h): State<Arc<Hub>>, body: String) -> (StatusCode, String) {
+    let Ok(b) = serde_json::from_str::<Value>(&body) else { return (StatusCode::BAD_REQUEST, "the body must be JSON: {\"action\": ..., \"args\": {...}}".into()) };
+    reply(h.app(b["action"].as_str().unwrap_or(""), b["args"].clone()).await)
+}
+
+fn reply(r: Result<String, String>) -> (StatusCode, String) {
+    match r {
+        Ok(t) => (StatusCode::OK, t),
+        Err(e) => (StatusCode::FORBIDDEN, e),
+    }
+}
+fn session_header(h: &HeaderMap) -> Option<&str> {
+    h.get("x-session").and_then(|v| v.to_str().ok())
+}
+async fn send_h(State(h): State<Arc<Hub>>, headers: HeaderMap, body: String) -> (StatusCode, String) {
+    reply(h.run(session_header(&headers), &body, 10_000).await)
+}
+async fn screen_h(State(h): State<Arc<Hub>>, headers: HeaderMap) -> (StatusCode, String) {
+    reply(h.screen(session_header(&headers)))
+}
+async fn sessions_h(State(h): State<Arc<Hub>>) -> (StatusCode, String) {
+    (StatusCode::OK, h.list())
+}
+
+fn tools() -> Value {
+    let session = json!({"type": "string",
+        "description": "Name of the session (the user's tab, SSH or serial console); see ssh_list_sessions. Defaults to the user's active tab, so always pass it when more than one session is open."});
+    json!([
+        {"name": "ssh_list_sessions",
+         "description": "List the user's open sessions (tabs, SSH or serial console): name, where it connects (user@host:port, or serial port and line settings), connected/disconnected, and which is active.",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "ssh_send",
+         "description": "Type ONE command plus Enter into one of the user's live sessions (SSH or serial console), wait for it to finish, and return everything it printed. If you have more than one command for a task, do not call this repeatedly: send them all together with ssh_send_commands. Every command is checked against the user's policy (app_control policy_get shows it): an allowed command runs at once; some are shown to the user in a review box first, where they may edit it before it is sent, or cancel (you get an error: accept it, do not retry); some are blocked (you get an error naming the rule: do not look for a way around it). The result says if the user edited the command.",
+         "inputSchema": {"type": "object", "properties": {
+             "text": {"type": "string", "description": "Command to run"},
+             "session": session,
+             "max_wait_ms": {"type": "integer", "description": "Max time to wait for output (default 10000)"}},
+           "required": ["text"]}},
+        {"name": "ssh_send_commands",
+         "description": "Send a SET of commands to one of the user's live sessions, in order, and return what they printed. Use this whenever a task needs more than one command, read-only or configuration. The policy judges the set as a whole: if ANY command matches a rule, the entire set is subject to that rule's action (one confirm means the whole set is confirmed, one block means the whole set is refused), so always send the complete set together, never split it up to get parts through. Send the whole set in ONE call (for example conf t, interface gi1/0/1, description test, end) so the user reviews all of it at once in a single box, where they can edit it before it is sent. Do not send configuration lines one at a time. Do not include terminal length, width or pager commands: the app handles paging and they are invalid in configuration mode, so they are left out. If a line is rejected (a line starting with %), the rest are not sent. Each line is checked against the user's policy (app_control policy_get shows it): if every line is allowed the set runs at once with no box; if any line needs confirmation the whole set goes to the user's box; if any line is blocked nothing is sent and the error names the rule.",
+         "inputSchema": {"type": "object", "properties": {
+             "commands": {"type": "array", "items": {"type": "string"}, "description": "The commands, one per element, in order"},
+             "session": session,
+             "max_wait_ms": {"type": "integer", "description": "Max time to wait for each command (default 10000)"}},
+           "required": ["commands"]}},
+        {"name": "ssh_read_screen",
+         "description": "Return the current visible screen of one of the user's live sessions (SSH or serial console) without typing anything.",
+         "inputSchema": {"type": "object", "properties": {"session": session}}},
+        {"name": "app_control",
+         "description": "Look at and change the ssh-claude app itself. Looking (status, sessions, settings_get, netbox_preview, plugin_list, plugin_run, plugin_read, policy_get, tftp_status) answers at once. Every change \
+(open, close, add, edit, delete, apply_login, netbox_sync, settings_set) shows the user an Approve/Deny prompt in the app and waits up to 2 minutes; \
+a denial or timeout comes back as an error, which you must accept and not retry. Actions: \
+status {} | tftp_status {} says whether the user's built-in TFTP server is on, its port and folder, and the address each session should copy to (you cannot turn it on or off) | sessions {folder?, text?} lists saved sessions | open {name} connects a saved session | close {name} closes an open tab | \
+add {name, host, port?, user?, folder?, credential?} (or type:'serial', port:'COM3', baud?) | edit {name, set:{field:value}} | delete {name} | \
+apply_login {credential: login name, scope: all|netbox|folder:<path>|text:<match>, replace?, clear_key?} | \
+netbox_preview {} shows what a sync would add/update/remove | netbox_sync {} applies it | \
+plugin_list {} lists the user's plugins (the user's own scripts that build command sets) | plugin_run {plugin, session?, args?} runs one for a session and returns the commands it builds to YOU, not to the user; read them, then call propose_commands with them so the user reviews and edits them in the app's box (or ssh_send_commands to run them with review) | \
+plugin_read {plugin} returns a plugin's files | plugin_save {plugin, files: {\"plugin.json\": {...manifest}, \"main.py\": \"...python...\"}} creates or replaces a plugin: the user sees the full code and approves it | plugin_delete {plugin} | \
+vault_layout {path?} asks the USER to let you see the layout (field names and types, never values) of the vault secrets they allow for plugins; use it to write plugin.json vault requests | \
+settings_get {} | settings_set {key: value} | prompt_get {} returns the path and text of your own instructions file | prompt_set {text} replaces that whole file (a backup is kept; it takes effect the next time Claude starts) | propose_commands {commands: text or list of lines, session?} shows commands to the USER in a box where they can edit, copy, or paste them into the session themselves; nothing runs unless they paste it, and you get back only what they did. Use it when the user asks you FOR commands rather than to run them. You can never unlock the vault, read a password, change AI read-only, change the NetBox address or token, or quit.",
+         "inputSchema": {"type": "object", "properties": {
+             "action": {"type": "string", "enum": crate::bridge::ACTIONS},
+             "args": {"type": "object", "description": "Arguments for the action"}},
+           "required": ["action"]}}
+    ])
+}
+
+async fn call(h: &Hub, p: &Value) -> Value {
+    let a = &p["arguments"];
+    let which = a["session"].as_str();
+    let out = match p["name"].as_str() {
+        Some("ssh_list_sessions") => Ok(h.list()),
+        Some("ssh_send") => match a["text"].as_str() {
+            Some(t) => h.run(which, t, a["max_wait_ms"].as_u64().unwrap_or(10_000)).await,
+            None => Err("missing 'text'".into()),
+        },
+        Some("ssh_send_commands") => match a["commands"].as_array() {
+            Some(list) if !list.is_empty() && list.iter().all(|c| c.is_string()) =>
+                h.run_batch(which, list.iter().filter_map(|c| c.as_str().map(String::from)).collect(), a["max_wait_ms"].as_u64().unwrap_or(10_000)).await,
+            _ => Err("'commands' must be a non-empty list of strings".into()),
+        },
+        Some("ssh_read_screen") => h.screen(which),
+        Some("app_control") => h.app(a["action"].as_str().unwrap_or(""), a["args"].clone()).await,
+        other => Err(format!("unknown tool {other:?}")),
+    };
+    match out {
+        Ok(t) => json!({"content": [{"type": "text", "text": t}]}),
+        Err(e) => json!({"content": [{"type": "text", "text": e}], "isError": true}),
+    }
+}
+
+async fn rpc(State(h): State<Arc<Hub>>, Json(req): Json<Value>) -> Response {
+    let Some(id) = req.get("id").cloned() else {
+        return StatusCode::ACCEPTED.into_response(); // notification, no reply
+    };
+    let result = match req["method"].as_str().unwrap_or("") {
+        "initialize" => json!({
+            "protocolVersion": req["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "ssh-claude", "version": "0.1.0"}}),
+        "tools/list" => json!({"tools": tools()}),
+        "tools/call" => call(&h, &req["params"]).await,
+        "ping" => json!({}),
+        m => {
+            let err = json!({"code": -32601, "message": format!("unknown method {m}")});
+            return Json(json!({"jsonrpc": "2.0", "id": id, "error": err})).into_response();
+        }
+    };
+    Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Raw HTTP so the test needs no client crate. Returns (status, body).
+    async fn http(port: u16, method: &str, path: &str, token: Option<&str>, body: &str) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+        let req = format!("{method} {path} HTTP/1.1\r\nHost: x\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        (head.split_whitespace().nth(1).unwrap().parse().unwrap(), body.to_string())
+    }
+
+    async fn start() -> (Arc<Hub>, u16) {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let hub = Arc::new(Hub::new("secret-token".into()));
+        let (h, ready) = (hub.clone(), Arc::new(AtomicBool::new(false)));
+        tokio::spawn(async move { serve(h, port, ready).await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        (hub, port)
+    }
+
+    #[tokio::test]
+    async fn every_route_needs_the_token() {
+        let (_hub, port) = start().await;
+        for (m, p) in [("GET", "/sessions"), ("GET", "/screen"), ("POST", "/send"), ("POST", "/mcp"), ("POST", "/app")] {
+            for tok in [None, Some("wrong"), Some("secret-toke"), Some("secret-token-x"), Some("")] {
+                assert_eq!(http(port, m, p, tok, "{}").await.0, 401, "{m} {p} with {tok:?}");
+            }
+        }
+        assert_eq!(http(port, "GET", "/sessions", Some("secret-token"), "").await, (200, "no SSH sessions are open".into()));
+    }
+
+    #[tokio::test]
+    async fn app_requests_reach_the_window_and_come_back_over_http_and_mcp() {
+        let (hub, port) = start().await;
+        let b = hub.clone();
+        hub.bridge.set_emitter(move |id, action, args| {
+            let (b, action, args) = (b.clone(), action.to_string(), args.clone());
+            tokio::spawn(async move { b.bridge.reply(id, action != "delete", json!(format!("{action}:{}", args["name"]))) });
+        });
+        let body = json!({"action": "open", "args": {"name": "core-1"}}).to_string();
+        assert_eq!(http(port, "POST", "/app", Some("secret-token"), &body).await, (200, r#"open:"core-1""#.into()));
+        let denied = json!({"action": "delete", "args": {"name": "x"}}).to_string();
+        assert_eq!(http(port, "POST", "/app", Some("secret-token"), &denied).await.0, 403);
+        let bad = json!({"action": "quit", "args": {}}).to_string();
+        let (code, msg) = http(port, "POST", "/app", Some("secret-token"), &bad).await;
+        assert!((code, msg.contains("Unknown app action")) == (403, true), "{code} {msg}");
+        // the same through MCP
+        let rpc = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "app_control", "arguments": {"action": "open", "args": {"name": "a"}}}}).to_string();
+        let (code, out) = http(port, "POST", "/mcp", Some("secret-token"), &rpc).await;
+        assert_eq!(code, 200);
+        assert!(out.contains(r#"open:\"a\""#) && !out.contains("isError"), "{out}");
+    }
+
+    #[test]
+    fn names_stay_unique_and_a_session_can_keep_its_own_name() {
+        assert_eq!(unique_name(&[], "core"), "core");
+        assert_eq!(unique_name(&["Core", "core (2)"], "core"), "core (3)", "case-insensitive, and skips taken numbers");
+        assert_eq!(unique_name(&["edge"], "core"), "core");
+    }
+
+    #[test]
+    fn the_review_decision() {
+        use serde_json::json;
+        assert_eq!(review_outcome(Ok(json!({"send": true, "text": "conf t"})), "conf t"), Ok(("conf t".into(), false)));
+        assert_eq!(review_outcome(Ok(json!({"send": true, "text": "shut\n"})), "no shut"), Ok(("shut".into(), true)), "edited; trailing newline dropped");
+        assert_eq!(review_outcome(Ok(json!({"send": true})), "reload"), Ok(("reload".into(), false)), "no text means the original");
+        for no in [json!({"send": false}), json!({}), json!({"send": "true"})] {
+            assert!(review_outcome(Ok(no), "reload").unwrap_err().contains("did not send"));
+        }
+        assert!(review_outcome(Ok(json!({"send": true, "text": "  \n"})), "x").unwrap_err().contains("cleared"));
+        assert_eq!(review_outcome(Err("No answer".into()), "x").unwrap_err(), "No answer");
+    }
+
+    #[test]
+    fn a_block_of_text_becomes_commands_without_pager_lines() {
+        let (c, skipped) = clean_batch("terminal length 0\r\n  conf t \n\ninterface gi1/0/1\n description test\nTerminal Width 200\nterminal no length\nscreen-length disable\nend\n");
+        assert_eq!(c, ["conf t", "interface gi1/0/1", "description test", "end"]);
+        assert_eq!(skipped, 4);
+        assert_eq!(clean_batch("terminal length 0").0.len(), 0);
+        let (c, s) = clean_batch("show terminal\nshow running-config interface gi1/0/1\nterminal-server x");
+        assert_eq!((c.len(), s), (3, 0), "show terminal and look-alikes are not pager lines");
+    }
+
+    #[test]
+    fn a_rejected_line_is_noticed() {
+        assert!(looks_failed("Switch(config)#interfce gi1\n          ^\n% Invalid input detected at '^' marker.\n"));
+        assert!(!looks_failed("Switch(config)#interface gi1/0/1\nSwitch(config-if)#"));
+    }
+
+    #[test]
+    fn the_tool_list_offers_a_whole_set() {
+        let t = tools();
+        let c = t.as_array().unwrap().iter().find(|x| x["name"] == "ssh_send_commands").unwrap();
+        assert_eq!(c["inputSchema"]["required"][0], "commands");
+    }
+
+    #[test]
+    fn a_blocked_command_tells_the_ai_which_rule_and_pops_up_for_the_user_without_waiting_for_an_answer() {
+        let h = Hub::new("t".into());
+        let seen = Arc::new(Mutex::new(Vec::<(u64, String, Value)>::new()));
+        let s2 = seen.clone();
+        h.bridge.set_emitter(move |id, action, args| s2.lock().unwrap().push((id, action.to_string(), args.clone())));
+        let rule = policy::Rule { id: "no-reload".into(), enabled: true, action: Action::Block, kind: policy::Kind::Regex, pattern: "^reload".into(), source: policy::Applies::Any, note: "Never reload from here.".into() };
+        h.set_policy(policy::Policy { rules: vec![rule], default: Action::Allow, default_note: String::new(), rev: 1 }.compile().unwrap());
+        let engine = h.policy();
+        let set = engine.evaluate_set(&["show version".to_string(), "reload in 5".to_string()], Source::Ai);
+        assert_eq!(set.action, Action::Block);
+        let msg = h.blocked(&engine, &set, "core-1");
+        for part in ["NOTHING was sent", "`reload in 5`", "rule 1 (block, regex `^reload`)", "Never reload from here.", "policy_get"] {
+            assert!(msg.contains(part), "{part}: {msg}");
+        }
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(got.len(), 1, "one notice for the whole set");
+        assert_eq!((got[0].0, got[0].1.as_str()), (0, "policy_blocked"), "id 0: nobody is waiting for a reply");
+        assert_eq!((got[0].2["source"].as_str(), got[0].2["session"].as_str(), got[0].2["lines"].as_array().unwrap().len()), (Some("ai"), Some("core-1"), 1), "only the blocked line");
+        assert_eq!(got[0].2["lines"][0]["rule"]["id"], "no-reload");
+        assert_eq!(got[0].2["lines"][0]["rule"]["note"], "Never reload from here.");
+    }
+
+    #[test]
+    fn the_policy_starts_as_the_review_preset_and_can_be_replaced() {
+        let h = Hub::new("t".into());
+        assert_eq!(h.policy().default_action(), Action::Confirm, "it starts with the built-in review policy");
+        h.set_policy(policy::Policy::preset("readwrite").unwrap().compile().unwrap());
+        assert_eq!(h.policy().default_action(), Action::Allow);
+    }
+
+    #[tokio::test]
+    async fn secrets_the_app_typed_are_blanked_for_the_ai_and_placeholders_are_not_sendable_by_it() {
+        let h = Hub::new("t".into());
+        h.add_secrets(vec!["Sup3rS3cret".into(), "ab".into(), "Sup3rS3cret".into()]);
+        assert_eq!(h.scrub("snmp-server user x auth sha Sup3rS3cret ab".into()), "snmp-server user x auth sha [secret] ab", "short values are left alone");
+        assert_eq!(h.secrets.lock().unwrap().len(), 1, "no duplicates");
+        let e = h.run_batch(None, vec!["snmp-server community {{secret:network/snmp#a.b}} RO".into()], 1000).await.unwrap_err();
+        assert!(e.contains("propose_commands"), "{e}");
+    }
+
+    #[test]
+    fn reads_are_only_the_looking_actions() {
+        for a in ["status", "sessions", "settings_get", "netbox_preview", "prompt_get", "plugin_list", "plugin_run", "plugin_read", "policy_get", "tftp_status"] { assert!(is_read(a), "{a}"); }
+        for a in ["open", "close", "add", "edit", "delete", "apply_login", "netbox_sync", "settings_set", "prompt_set", "propose_commands", "plugin_save", "plugin_delete", "vault_layout"] { assert!(!is_read(a), "{a}"); }
+        // every action the bridge accepts is either a read or a change that waits for the user
+        assert_eq!(crate::bridge::ACTIONS.len(), 23);
+        // the AI may look at the TFTP server but has no action that turns it on or off
+        assert!(crate::bridge::ACTIONS.iter().all(|a| !a.contains("tftp") || *a == "tftp_status"));
+    }
+
+    #[tokio::test]
+    async fn the_ai_is_told_whether_tftp_is_on_and_cannot_change_it() {
+        let h = Hub::new("t".into());
+        assert!(h.app("tftp_status", json!({})).await.unwrap().starts_with("TFTP server: OFF"));
+        assert!(h.app("tftp_on", json!({})).await.is_err());
+        h.tftp.start(std::env::temp_dir().join(format!("ssh-claude-tftp-hub-{}", std::process::id())), 0).await.unwrap();
+        assert!(h.app("tftp_status", json!({})).await.unwrap().starts_with("TFTP server: ON"));
+        h.tftp.stop();
+    }
+
+    #[test]
+    fn tool_list_offers_app_control_with_only_bridge_actions() {
+        let t = tools();
+        let c = t.as_array().unwrap().iter().find(|x| x["name"] == "app_control").unwrap();
+        assert_eq!(c["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap().len(), crate::bridge::ACTIONS.len());
+    }
+
+    #[test]
+    fn gate() {
+        for ok in ["show version", "SHOW ip int brief", "show run | include vlan", "ping 10.0.0.1", "display cur"] {
+            assert!(allowed(ok), "{ok}");
+        }
+        for bad in ["", "conf t", "showtech", "show x; conf t", "show x && reload", "show x\rconf t",
+                    "show x > flash:f", "show `id`", "show $(id)", "\u{3}"] {
+            assert!(!allowed(bad), "{bad:?}");
+        }
+    }
+}

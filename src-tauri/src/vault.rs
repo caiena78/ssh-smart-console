@@ -1,0 +1,362 @@
+// Encrypted local vault: logins and the NetBox connection, in one file, locked by a master password.
+//
+//   master key = Argon2id(password, salt)         never stored
+//   data key   = 32 random bytes                  stored only encrypted ("wrapped") under the master key
+//   content    = XChaCha20-Poly1305(data key)     the credentials and the NetBox entry, fresh nonce on every save
+//
+// Changing the password re-wraps the data key and leaves the content alone. Every header field is bound into the
+// authentication tag, so editing the file in any way makes it fail to open instead of opening wrongly.
+use argon2::{Algorithm, Argon2, Params, Version};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use chacha20poly1305::aead::{rand_core::RngCore, Aead, KeyInit, OsRng, Payload};
+use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+const BAD: &str = "Wrong password, or the vault file is damaged.";
+const VERSION: u32 = 1;
+
+/// Argon2id cost. The defaults take roughly half a second on a laptop, which is what slows a guessing attack.
+#[derive(Clone, Copy)]
+pub struct Cost {
+    pub m_kib: u32,
+    pub t: u32,
+    pub p: u32,
+}
+pub const DEFAULT_COST: Cost = Cost { m_kib: 64 * 1024, t: 3, p: 1 };
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Kdf {
+    m_kib: u32,
+    t: u32,
+    p: u32,
+    salt: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Blob {
+    nonce: String,
+    ct: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FileFormat {
+    v: u32,
+    kdf: Kdf,
+    wrap: Blob,
+    data: Blob,
+}
+
+#[derive(Serialize, Deserialize, Clone, Zeroize, ZeroizeOnDrop)]
+pub struct Credential {
+    pub id: String,
+    pub name: String,
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub passphrase: String, // for a passphrase-protected SSH key
+    #[serde(default)]
+    pub notes: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Zeroize, ZeroizeOnDrop)]
+pub struct NetBox {
+    pub url: String,
+    pub token: String,
+}
+
+/// A secret kept for plugins when HashiCorp Vault cannot be reached: a JSON object at a Vault-style path.
+#[derive(Serialize, Deserialize, Clone, Zeroize, ZeroizeOnDrop)]
+pub struct Variable {
+    pub path: String,
+    pub data: String, // the JSON object, as text
+    #[serde(default)]
+    pub synced: String, // when it was copied from HashiCorp Vault; "manual" if typed in
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, Zeroize, ZeroizeOnDrop)]
+pub struct Content {
+    #[serde(default)]
+    pub credentials: Vec<Credential>,
+    #[serde(default)]
+    pub netbox: Option<NetBox>,
+    #[serde(default)]
+    pub variables: Vec<Variable>,
+}
+
+/// An open vault. Everything secret is wiped from memory when this is dropped (that is what "lock" does).
+pub struct Unlocked {
+    path: PathBuf,
+    kdf: Kdf,
+    wrap: Blob,
+    data_key: Zeroizing<[u8; 32]>,
+    pub content: Content,
+}
+
+fn aad(kdf: &Kdf, tag: &str) -> Vec<u8> {
+    format!("ssh-claude-vault|{VERSION}|argon2id|{}|{}|{}|{}|{tag}", kdf.m_kib, kdf.t, kdf.p, kdf.salt).into_bytes()
+}
+
+/// A random 128-bit id for a credential, as hex.
+pub fn new_id() -> String {
+    let mut b = [0u8; 16];
+    OsRng.fill_bytes(&mut b);
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn new_salt() -> String {
+    let mut salt = [0u8; 16];
+    OsRng.fill_bytes(&mut salt);
+    B64.encode(salt)
+}
+
+fn derive(password: &str, kdf: &Kdf) -> Result<Zeroizing<[u8; 32]>, String> {
+    // Refuse absurd costs from a doctored header before allocating gigabytes.
+    if kdf.m_kib > 1 << 21 || kdf.t > 20 || kdf.p > 16 {
+        return Err("The vault file is damaged.".into());
+    }
+    let salt = B64.decode(&kdf.salt).map_err(|_| BAD.to_string())?;
+    let params = Params::new(kdf.m_kib, kdf.t, kdf.p, Some(32)).map_err(|_| BAD.to_string())?;
+    let mut out = Zeroizing::new([0u8; 32]);
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(password.as_bytes(), &salt, &mut out[..])
+        .map_err(|_| BAD.to_string())?;
+    Ok(out)
+}
+
+fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> Result<Blob, String> {
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+    let mut nonce = [0u8; 24];
+    OsRng.fill_bytes(&mut nonce);
+    let ct = cipher
+        .encrypt(XNonce::from_slice(&nonce), Payload { msg: plain, aad })
+        .map_err(|_| "Encryption failed.".to_string())?;
+    Ok(Blob { nonce: B64.encode(nonce), ct: B64.encode(ct) })
+}
+
+fn open(key: &[u8; 32], aad: &[u8], blob: &Blob) -> Result<Zeroizing<Vec<u8>>, String> {
+    let nonce = B64.decode(&blob.nonce).map_err(|_| BAD.to_string())?;
+    let ct = B64.decode(&blob.ct).map_err(|_| BAD.to_string())?;
+    if nonce.len() != 24 {
+        return Err(BAD.into());
+    }
+    XChaCha20Poly1305::new(Key::from_slice(key))
+        .decrypt(XNonce::from_slice(&nonce), Payload { msg: &ct, aad })
+        .map(Zeroizing::new)
+        .map_err(|_| BAD.to_string())
+}
+
+/// Write via a temp file and rename, so a crash mid-write cannot leave a half-written file. Keeps one `.bak`.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600); // owner only
+    }
+    let mut f = opts.open(&tmp).map_err(|e| format!("Cannot write {}: {e}", tmp.display()))?;
+    f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|e| format!("Cannot write {}: {e}", tmp.display()))?;
+    drop(f);
+    if path.exists() {
+        let _ = std::fs::copy(path, path.with_extension("bak"));
+    }
+    std::fs::rename(&tmp, path).map_err(|e| format!("Cannot replace {}: {e}", path.display()))
+}
+
+pub fn create(path: &Path, password: &str, cost: Cost) -> Result<Unlocked, String> {
+    if path.exists() {
+        return Err("A vault already exists.".into());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+    }
+    let kdf = Kdf { m_kib: cost.m_kib, t: cost.t, p: cost.p, salt: new_salt() };
+    let master = derive(password, &kdf)?;
+    let mut data_key = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut data_key[..]);
+    let wrap = seal(&master, &aad(&kdf, "wrap"), &data_key[..])?;
+    let vault = Unlocked { path: path.to_path_buf(), kdf, wrap, data_key, content: Content::default() };
+    vault.save()?;
+    Ok(vault)
+}
+
+pub fn unlock(path: &Path, password: &str) -> Result<Unlocked, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read the vault: {e}"))?;
+    let f: FileFormat = serde_json::from_slice(&bytes).map_err(|_| "The vault file is damaged.".to_string())?;
+    if f.v != VERSION {
+        return Err("This vault was made by a different version of the app.".into());
+    }
+    let master = derive(password, &f.kdf)?;
+    let wrapped = open(&master, &aad(&f.kdf, "wrap"), &f.wrap)?;
+    if wrapped.len() != 32 {
+        return Err(BAD.into());
+    }
+    let mut data_key = Zeroizing::new([0u8; 32]);
+    data_key.copy_from_slice(&wrapped);
+    let plain = open(&data_key, &aad(&f.kdf, "data"), &f.data)?;
+    let content: Content = serde_json::from_slice(&plain).map_err(|_| BAD.to_string())?;
+    Ok(Unlocked { path: path.to_path_buf(), kdf: f.kdf, wrap: f.wrap, data_key, content })
+}
+
+impl Unlocked {
+    /// Encrypt the current content with a fresh nonce and replace the file.
+    pub fn save(&self) -> Result<(), String> {
+        let plain = Zeroizing::new(serde_json::to_vec(&self.content).map_err(|e| e.to_string())?);
+        let data = seal(&self.data_key, &aad(&self.kdf, "data"), &plain)?;
+        let file = FileFormat { v: VERSION, kdf: self.kdf.clone(), wrap: self.wrap.clone(), data };
+        write_atomic(&self.path, &serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?)
+    }
+
+    /// New password and new salt; the data key (and so the content's encryption) is unchanged.
+    pub fn change_password(&mut self, new_password: &str) -> Result<(), String> {
+        let kdf = Kdf { salt: new_salt(), ..self.kdf.clone() };
+        let master = derive(new_password, &kdf)?;
+        self.wrap = seal(&master, &aad(&kdf, "wrap"), &self.data_key[..])?;
+        self.kdf = kdf;
+        self.save()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FAST: Cost = Cost { m_kib: 64, t: 1, p: 1 }; // real cost makes tests needlessly slow
+    const PW: &str = "correct horse battery staple";
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sshclaude-vault-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("vault.json")
+    }
+
+    fn cred(id: &str) -> Credential {
+        Credential {
+            id: id.into(), name: "core switches".into(), username: "netadmin-xyz".into(),
+            password: "hunter2-secret".into(), passphrase: "key-pass-777".into(), notes: String::new(),
+        }
+    }
+
+    #[test]
+    fn round_trip() {
+        let path = temp("rt");
+        let mut v = create(&path, PW, FAST).unwrap();
+        v.content.credentials.push(cred("a1"));
+        v.content.netbox = Some(NetBox { url: "https://netbox.example".into(), token: "tok-123".into() });
+        v.save().unwrap();
+        drop(v);
+        let v = unlock(&path, PW).unwrap();
+        assert_eq!(v.content.credentials.len(), 1);
+        assert_eq!(v.content.credentials[0].password, "hunter2-secret");
+        assert_eq!(v.content.credentials[0].passphrase, "key-pass-777");
+        assert_eq!(v.content.netbox.as_ref().unwrap().token, "tok-123");
+    }
+
+    #[test]
+    fn wrong_password_is_rejected() {
+        let path = temp("wrong");
+        create(&path, PW, FAST).unwrap();
+        assert!(unlock(&path, "not the password").is_err());
+        assert!(unlock(&path, "").is_err());
+    }
+
+    #[test]
+    fn nothing_readable_on_disk() {
+        let path = temp("plain");
+        let mut v = create(&path, PW, FAST).unwrap();
+        v.content.credentials.push(cred("a1"));
+        v.content.netbox = Some(NetBox { url: "https://netbox.internal.example".into(), token: "tok-123".into() });
+        v.save().unwrap();
+        let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+        for secret in ["hunter2-secret", "netadmin-xyz", "core switches", "key-pass-777", "netbox.internal", "tok-123", PW] {
+            assert!(!text.contains(secret), "{secret} is readable in the vault file");
+        }
+    }
+
+    #[test]
+    fn tampering_is_detected() {
+        let path = temp("tamper");
+        let mut v = create(&path, PW, FAST).unwrap();
+        v.content.credentials.push(cred("a1"));
+        v.save().unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let edit = |f: &dyn Fn(&mut serde_json::Value)| {
+            let mut j: serde_json::Value = serde_json::from_slice(&original).unwrap();
+            f(&mut j);
+            std::fs::write(&path, serde_json::to_vec(&j).unwrap()).unwrap();
+            unlock(&path, PW)
+        };
+        // flip a byte of the encrypted content
+        assert!(edit(&|j| {
+            let mut ct = B64.decode(j["data"]["ct"].as_str().unwrap()).unwrap();
+            ct[0] ^= 1;
+            j["data"]["ct"] = B64.encode(ct).into();
+        }).is_err());
+        // flip a byte of the wrapped key
+        assert!(edit(&|j| {
+            let mut ct = B64.decode(j["wrap"]["ct"].as_str().unwrap()).unwrap();
+            ct[0] ^= 1;
+            j["wrap"]["ct"] = B64.encode(ct).into();
+        }).is_err());
+        // weaken a key-derivation setting
+        assert!(edit(&|j| j["kdf"]["t"] = 2.into()).is_err());
+        // swap the encrypted content for another vault's: same password, different data key
+        let other = temp("tamper-other");
+        let mut o = create(&other, PW, FAST).unwrap();
+        o.content.credentials.push(cred("zz"));
+        o.save().unwrap();
+        let theirs: serde_json::Value = serde_json::from_slice(&std::fs::read(&other).unwrap()).unwrap();
+        assert!(edit(&|j| j["data"] = theirs["data"].clone()).is_err());
+        // the untouched file still opens
+        std::fs::write(&path, &original).unwrap();
+        assert!(unlock(&path, PW).is_ok());
+    }
+
+    #[test]
+    fn absurd_cost_in_header_is_refused_quickly() {
+        let path = temp("cost");
+        create(&path, PW, FAST).unwrap();
+        let mut j: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        j["kdf"]["m_kib"] = 4_000_000_000u64.into();
+        std::fs::write(&path, serde_json::to_vec(&j).unwrap()).unwrap();
+        assert!(unlock(&path, PW).is_err());
+    }
+
+    #[test]
+    fn change_password() {
+        let path = temp("chpw");
+        let mut v = create(&path, PW, FAST).unwrap();
+        v.content.credentials.push(cred("a1"));
+        v.save().unwrap();
+        v.change_password("a brand new passphrase").unwrap();
+        drop(v);
+        assert!(unlock(&path, PW).is_err(), "old password must stop working");
+        let v = unlock(&path, "a brand new passphrase").unwrap();
+        assert_eq!(v.content.credentials[0].password, "hunter2-secret");
+    }
+
+    #[test]
+    fn saves_use_fresh_nonces_and_create_never_overwrites() {
+        let path = temp("nonce");
+        let v = create(&path, PW, FAST).unwrap();
+        let first = std::fs::read_to_string(&path).unwrap();
+        v.save().unwrap();
+        assert_ne!(first, std::fs::read_to_string(&path).unwrap(), "identical ciphertext means a reused nonce");
+        assert!(create(&path, "other", FAST).is_err(), "an existing vault must never be overwritten");
+        assert!(unlock(&path, PW).is_ok());
+    }
+
+    #[test]
+    fn write_atomic_keeps_a_backup() {
+        let path = temp("bak");
+        create(&path, PW, FAST).unwrap();
+        write_atomic(&path, b"{\"second\":true}").unwrap();
+        assert!(path.with_extension("bak").exists());
+        assert!(std::fs::read(path.with_extension("bak")).unwrap().len() > 20);
+    }
+}

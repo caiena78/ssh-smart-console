@@ -1,0 +1,205 @@
+// NetBox sync logic: filters, templates, overrides, and the diff against the saved sessions.
+// Pure functions with no page dependencies, so the same file runs in the app and in the Node tests
+// (scripts/test-netbox-sync.mjs).
+//
+// A "record" is one NetBox device or virtual machine, flattened by the backend (netbox.rs):
+//   { kind, id, name, status, role, role_slug, device_type, manufacturer, platform, platform_slug, site, site_slug,
+//     site_group, site_group_slug, region, region_slug, tenant, tenant_slug, location, rack, ip, serial,
+//     description, tags: [names], tag_slugs: [slugs], cf: { key: value } }
+(function (root) {
+  // Fields a filter or override condition can look at: [name, label]. Names are also usable as {name} in templates.
+  const FIELDS = [
+    ["device_name", "Device name"], ["role", "Role"], ["role_slug", "Role (slug)"], ["device_type", "Device type"],
+    ["manufacturer", "Manufacturer"], ["platform", "Platform"], ["platform_slug", "Platform (slug)"], ["status", "Status"],
+    ["site", "Site"], ["site_slug", "Site (slug)"], ["site_group", "Site group"], ["site_group_slug", "Site group (slug)"],
+    ["region", "Region"], ["region_slug", "Region (slug)"], ["tenant", "Tenant"], ["tenant_slug", "Tenant (slug)"],
+    ["location", "Location"], ["rack", "Rack"], ["ip", "Primary IP address"], ["tag", "Tag"], ["kind", "Kind (device or virtual_machine)"],
+  ];
+
+  const OPS = [
+    ["is", "is"], ["is_not", "is not"], ["in", "is one of"], ["not_in", "is not one of"],
+    ["contains", "contains"], ["not_contains", "does not contain"], ["starts_with", "starts with"], ["ends_with", "ends with"],
+    ["matches", "matches regex"], ["not_matches", "does not match regex"], ["not_empty", "is set"], ["empty", "is empty"],
+  ];
+
+  // Every negative operator is the negation of a positive one.
+  const NEGATED = { is_not: "is", not_in: "in", not_contains: "contains", not_matches: "matches", empty: "not_empty" };
+  const POSITIVE = {
+    is: (a, b) => a === b,
+    in: (a, list) => list.includes(a),
+    contains: (a, b) => a.includes(b),
+    starts_with: (a, b) => a.startsWith(b),
+    ends_with: (a, b) => a.endsWith(b),
+    matches: (a, b) => new RegExp(b, "i").test(a),
+    not_empty: a => a !== "",
+  };
+
+  const splitList = v => String(v ?? "").split(/[,\n]/).map(x => x.trim().toLowerCase()).filter(Boolean);
+
+  /** The {placeholders} a template or condition can use, all as strings. */
+  function vars(r) {
+    const v = {
+      device_name: r.name, name: r.name, role: r.role, role_slug: r.role_slug, device_type: r.device_type,
+      manufacturer: r.manufacturer, platform: r.platform, platform_slug: r.platform_slug, status: r.status,
+      site: r.site, site_slug: r.site_slug, site_group: r.site_group, site_group_slug: r.site_group_slug,
+      region: r.region, region_slug: r.region_slug, tenant: r.tenant, tenant_slug: r.tenant_slug,
+      location: r.location, rack: r.rack, ip: r.ip, serial: r.serial, description: r.description, kind: r.kind,
+      tags: (r.tags || []).join(", "),
+    };
+    for (const [k, val] of Object.entries(r.cf || {})) v["cf_" + k] = val;
+    for (const k of Object.keys(v)) v[k] = v[k] == null ? "" : String(v[k]);
+    return v;
+  }
+
+  /** The values a condition on `field` is checked against (a record can have several tags). */
+  function valuesOf(r, field) {
+    if (field === "tag") return [...(r.tags || []), ...(r.tag_slugs || [])];
+    return [vars(r)[field] ?? ""];
+  }
+
+  function testRow(r, row) {
+    const base = NEGATED[row.op] || row.op, fn = POSITIVE[base];
+    if (!fn) return false;
+    const target = base === "in" ? splitList(row.value) : String(row.value ?? "").toLowerCase();
+    let hit;
+    try { hit = valuesOf(r, row.field).some(x => fn(String(x).toLowerCase(), target)); } catch { return false; } // a bad regex matches nothing
+    return NEGATED[row.op] ? !hit : hit;
+  }
+
+  const usable = row => row && row.field && row.op;
+
+  /** True when the record satisfies every condition (no conditions = everything matches). */
+  const matchesAll = (r, rows) => (rows || []).filter(usable).every(row => testRow(r, row));
+
+  /** Reports a regex that will not compile, so the UI can say so instead of silently matching nothing. */
+  function rowProblem(row) {
+    if (row && (row.op === "matches" || row.op === "not_matches")) {
+      try { new RegExp(row.value || ""); } catch (e) { return "Not a valid regular expression."; }
+    }
+    return "";
+  }
+
+  /** A rule that is probably not what was meant. Not an error: it still applies. */
+  function overrideWarning(o) {
+    if (o && o.target === "name" && o.value && !/\{[A-Za-z0-9_]+\}/.test(o.value) && !(o.when || []).some(usable)) {
+      return "Every device will get exactly this name. To remove text from names instead, choose “Name (remove matching text)”.";
+    }
+    return "";
+  }
+
+  /** Same idea for an override whose value is a pattern. */
+  function overrideProblem(o) {
+    if (o && o.target === "name_strip" && o.value) {
+      try { new RegExp(o.value); } catch (e) { return "Not a valid regular expression."; }
+    }
+    return "";
+  }
+
+  /** Fill {placeholders}; unknown ones become empty. */
+  const render = (tpl, v) => String(tpl ?? "").replace(/\{([a-zA-Z0-9_]+)\}/g, (_, k) => v[k] ?? "");
+
+  /** A folder path: "/" in the template separates levels, "/" inside a value does not, and empty levels disappear. */
+  function renderPath(tpl, v) {
+    const safe = {};
+    for (const k of Object.keys(v)) safe[k] = v[k].replace(/[\\/]+/g, "-");
+    return render(tpl, safe).split("/").map(s => s.trim()).filter(Boolean).join("/");
+  }
+
+  /** Which pager preset a device probably needs, from what NetBox says about its platform and maker. */
+  function detectPager(r, fallback) {
+    const t = `${r.platform} ${r.platform_slug} ${r.manufacturer}`.toLowerCase();
+    if (/cisco|\bios\b|ios-xe|nx-?os/.test(t)) return "Cisco IOS";
+    if (/aruba|procurve|\bhpe?\b|hewlett/.test(t)) return "Aruba / HP";
+    if (/juniper|junos/.test(t)) return "Juniper";
+    if (/huawei|vrp/.test(t)) return "Huawei";
+    return fallback || "None";
+  }
+
+  /**
+   * The session this record should become, or {skip: reason}.
+   * ctx: { creds: Map(id -> {username}), pagerFor(presetName) -> [off, on] }
+   */
+  function buildSession(r, cfg, ctx) {
+    const v = vars(r);
+    const s = {
+      folder: renderPath(cfg.folder, v), name: render(cfg.name || "{device_name}", v).trim() || r.name,
+      host: r.ip || (cfg.nameAsHost ? r.name : ""), port: String(cfg.port || "22"), user: cfg.user || "", key: cfg.key || "", credential: cfg.credential || "",
+    };
+    let pager = cfg.pager || "auto";
+    for (const o of cfg.overrides || []) {
+      if (!o || !o.target || !matchesAll(r, o.when)) continue;
+      const val = o.value ?? "";
+      if (o.target === "folder") s.folder = renderPath(val, v);
+      else if (o.target === "name") s.name = render(val, v).trim() || s.name;
+      else if (o.target === "name_strip") {
+        // Remove whatever the pattern matches, such as a stack member's "(1)". An invalid pattern changes nothing
+        // (the editor reports it), and a pattern that would leave nothing keeps the name.
+        try { const cut = s.name.replace(new RegExp(val, "gi"), "").trim(); if (cut) s.name = cut; } catch { /* reported by overrideProblem */ }
+      }
+      else if (o.target === "host") s.host = render(val, v).trim();
+      else if (o.target === "port") s.port = render(val, v).trim() || s.port;
+      else if (o.target === "username") { s.user = render(val, v).trim(); s.credential = ""; } // an explicit username replaces a saved login
+      else if (o.target === "credential") s.credential = val;
+      else if (o.target === "pager") pager = val;
+    }
+    if (!s.host) return { skip: "no primary IP address" };
+    const login = s.credential && ctx.creds && ctx.creds.get(s.credential);
+    if (login) s.user = login.username;
+    const [off, on] = pager === "none" ? ["", ""] : ctx.pagerFor(pager === "auto" ? detectPager(r, cfg.defaultPager) : pager);
+    s.poff = off;
+    s.pon = on;
+    s.netbox = { kind: r.kind, id: r.id }; // how a later sync recognizes its own sessions
+    return { session: s };
+  }
+
+  // The fields a sync owns. Anything else on a session (such as a note) is left alone.
+  const MANAGED = ["folder", "name", "host", "port", "user", "key", "credential", "poff", "pon"];
+  const keyOf = x => `${x.kind}:${x.id}`;
+
+  /** Compare what NetBox says with what is saved. Does not change anything. */
+  function plan(records, cfg, sessions, ctx) {
+    const included = (records || []).filter(r => matchesAll(r, cfg.filters));
+    const existing = new Map();
+    sessions.forEach((s, i) => { if (s.netbox) existing.set(keyOf(s.netbox), { s, i }); });
+    const out = { add: [], update: [], unchanged: 0, remove: [], skipped: [], excluded: (records || []).length - included.length, noLogin: 0, duplicates: [] };
+    const seen = new Set(), built = [];
+    for (const r of included) {
+      const b = buildSession(r, cfg, ctx);
+      if (b.skip) { out.skipped.push({ rec: r, reason: b.skip }); continue; }
+      built.push(b.session);
+      const k = keyOf(r);
+      seen.add(k);
+      if (!b.session.credential && !b.session.user) out.noLogin++;
+      const ex = existing.get(k);
+      if (!ex) out.add.push(b.session);
+      else if (MANAGED.some(f => (ex.s[f] ?? "") !== (b.session[f] ?? ""))) out.update.push({ index: ex.i, before: ex.s, after: b.session });
+      else out.unchanged++;
+    }
+    for (const [k, ex] of existing) if (!seen.has(k)) out.remove.push({ index: ex.i, session: ex.s });
+    // Several sessions with the same name in the same folder is almost always a mistake in a name rule.
+    const names = new Map();
+    for (const s of built) {
+      const key = `${s.folder}\n${s.name}`.toLowerCase(), e = names.get(key);
+      if (e) e.count++; else names.set(key, { folder: s.folder, name: s.name, count: 1 });
+    }
+    out.duplicates = [...names.values()].filter(e => e.count > 1).sort((a, b) => b.count - a.count);
+    return out;
+  }
+
+  /** The session list after applying a plan. Sessions that are not from NetBox are never touched. */
+  function apply(p, sessions, removeStale) {
+    for (const u of p.update) Object.assign(sessions[u.index], u.after);
+    const drop = new Set(removeStale ? p.remove.map(r => r.session) : []);
+    return [...sessions.filter(s => !drop.has(s)), ...p.add];
+  }
+
+  const defaults = () => ({
+    query: "status=active", includeVMs: false, vmQuery: "status=active", filters: [],
+    folder: "NetBox/{site}/{role}", name: "{device_name}", nameAsHost: false, port: "22", credential: "", user: "", key: "",
+    pager: "auto", defaultPager: "None", overrides: [],
+  });
+
+  const api = { FIELDS, OPS, vars, valuesOf, testRow, matchesAll, rowProblem, overrideProblem, overrideWarning, render, renderPath, detectPager, buildSession, plan, apply, defaults, MANAGED };
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+  else root.NetBoxSync = api;
+})(typeof window !== "undefined" ? window : globalThis);

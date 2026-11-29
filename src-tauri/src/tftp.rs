@@ -1,0 +1,273 @@
+// A small built-in TFTP server (RFC 1350, with the blksize and tsize options) so a device can `copy` configs and code to
+// and from this computer. It is OFF until the user turns it on (View → TFTP server) and the AI can see whether it is on
+// (app_control tftp_status) but has no way to turn it on or off.
+// One flat folder: names with a path in them are refused, so nothing outside the folder is reachable. TFTP has no login,
+// so anything that can reach the port can read and overwrite the files in that folder while the server is on.
+use serde_json::{json, Value};
+use std::{path::{Path, PathBuf}, sync::Mutex, time::Duration};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::UdpSocket, task::{JoinHandle, JoinSet}};
+
+const TIMEOUT: Duration = Duration::from_secs(3);
+const TRIES: u32 = 5;
+const MAX_WRITE: u64 = 4 << 30; // a device may upload at most 4 GiB in one file
+const MAX_TRANSFERS: usize = 8;
+
+type Fail = (u16, String); // TFTP error code and text
+
+#[derive(Default)]
+pub struct Tftp(Mutex<Option<(u16, PathBuf, JoinHandle<()>)>>);
+
+impl Tftp {
+    pub async fn start(&self, dir: PathBuf, port: u16) -> Result<(), String> {
+        if self.0.lock().unwrap().is_some() {
+            return Err("The TFTP server is already on.".into());
+        }
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Could not use the folder {}: {e}", dir.display()))?;
+        let sock = UdpSocket::bind(("0.0.0.0", port)).await
+            .map_err(|e| format!("Could not listen on UDP port {port}: {e}. (Another TFTP server may be running, or the port needs more rights.)"))?;
+        let port = sock.local_addr().map_err(|e| e.to_string())?.port();
+        let task = tokio::spawn(listen(sock, dir.clone()));
+        *self.0.lock().unwrap() = Some((port, dir, task));
+        Ok(())
+    }
+
+    /// Stops listening and abandons any transfer in progress.
+    pub fn stop(&self) {
+        if let Some((_, _, task)) = self.0.lock().unwrap().take() {
+            task.abort();
+        }
+    }
+
+    pub fn status(&self) -> Value {
+        match &*self.0.lock().unwrap() {
+            Some((port, dir, _)) => json!({"on": true, "port": port, "dir": dir.display().to_string()}),
+            None => json!({"on": false}),
+        }
+    }
+}
+
+struct Req {
+    write: bool,
+    name: String,
+    opts: Vec<(String, String)>,
+}
+
+fn parse(p: &[u8]) -> Option<Req> {
+    let write = match p.get(..2)? { [0, 1] => false, [0, 2] => true, _ => return None };
+    let mut f = p[2..].split(|b| *b == 0).map(|s| String::from_utf8_lossy(s).into_owned());
+    let name = f.next()?;
+    let mode = f.next()?.to_lowercase();
+    if mode != "octet" && mode != "netascii" {
+        return None;
+    }
+    let rest: Vec<String> = f.collect();
+    let opts = rest.chunks_exact(2).map(|c| (c[0].to_lowercase(), c[1].clone())).collect();
+    Some(Req { write, name, opts })
+}
+
+/// The file a request names, inside `dir`. One leading "/" is allowed (some devices send it); any other path is refused.
+fn safe_path(dir: &Path, name: &str) -> Result<PathBuf, Fail> {
+    let n = name.strip_prefix('/').unwrap_or(name);
+    if n.is_empty() || n == "." || n.contains("..") || n.chars().any(|c| matches!(c, '/' | '\\' | ':') || c.is_control()) {
+        return Err((2, "Access violation: only plain file names in the TFTP folder".into()));
+    }
+    Ok(dir.join(n))
+}
+
+fn err_pkt(code: u16, msg: &str) -> Vec<u8> {
+    [&[0, 5][..], &code.to_be_bytes(), msg.as_bytes(), &[0]].concat()
+}
+fn ack(n: u16) -> Vec<u8> {
+    [&[0, 4][..], &n.to_be_bytes()].concat()
+}
+fn io(e: std::io::Error) -> Fail {
+    (0, e.to_string())
+}
+fn is(p: &[u8], op: u8, n: u16) -> bool {
+    p.len() >= 4 && p[0] == 0 && p[1] == op && p[2..4] == n.to_be_bytes()
+}
+
+async fn listen(sock: UdpSocket, dir: PathBuf) {
+    let mut set = JoinSet::new(); // dropped (so every transfer ends) when this task is aborted
+    let mut buf = [0u8; 1024];
+    loop {
+        let Ok((n, peer)) = sock.recv_from(&mut buf).await else { continue };
+        while set.try_join_next().is_some() {}
+        let Some(req) = parse(&buf[..n]) else { continue };
+        if set.len() >= MAX_TRANSFERS {
+            continue;
+        }
+        let dir = dir.clone();
+        set.spawn(async move {
+            let Ok(s) = UdpSocket::bind("0.0.0.0:0").await else { return };
+            if s.connect(peer).await.is_err() {
+                return;
+            }
+            let (path, result) = match safe_path(&dir, &req.name) {
+                Ok(p) => { let r = transfer(&s, &req, &p).await; (Some(p), r) }
+                Err(e) => (None, Err(e)),
+            };
+            if let Err((code, msg)) = result {
+                if let (Some(p), true) = (path, req.write) {
+                    let _ = tokio::fs::remove_file(p).await; // no half-written file is left behind
+                }
+                let _ = s.send(&err_pkt(code, &msg)).await;
+            }
+        });
+    }
+}
+
+/// Send `out` until a packet that `want` accepts arrives. A packet from the client that is an ERROR ends it.
+async fn exchange(sock: &UdpSocket, out: &[u8], buf: &mut [u8], want: impl Fn(&[u8]) -> bool) -> Result<usize, Fail> {
+    for _ in 0..TRIES {
+        sock.send(out).await.map_err(io)?;
+        let end = tokio::time::Instant::now() + TIMEOUT;
+        while let Ok(got) = tokio::time::timeout_at(end, sock.recv(buf)).await {
+            let n = got.map_err(io)?;
+            if n >= 2 && buf[..2] == [0, 5] {
+                return Err((0, "the device ended the transfer".into()));
+            }
+            if want(&buf[..n]) {
+                return Ok(n);
+            }
+        }
+    }
+    Err((0, "timed out waiting for the device".into()))
+}
+
+async fn transfer(sock: &UdpSocket, req: &Req, path: &Path) -> Result<(), Fail> {
+    let mut blk = 512usize;
+    let mut oack: Vec<(&str, String)> = vec![];
+    for (k, v) in &req.opts {
+        match (k.as_str(), v.parse::<usize>()) {
+            ("blksize", Ok(n)) if (8..=65464).contains(&n) => { blk = n; oack.push(("blksize", n.to_string())); }
+            ("tsize", Ok(n)) => {
+                if req.write && n as u64 > MAX_WRITE {
+                    return Err((3, "File too large".into()));
+                }
+                oack.push(("tsize", v.clone()));
+            }
+            _ => {}
+        }
+    }
+    let mut buf = vec![0u8; blk + 4];
+    if req.write { receive(sock, path, blk, oack, &mut buf).await } else { send(sock, path, blk, oack, &mut buf).await }
+}
+
+fn oack_pkt(opts: &[(&str, String)]) -> Vec<u8> {
+    let mut p = vec![0, 6];
+    for (k, v) in opts {
+        p.extend_from_slice(k.as_bytes());
+        p.push(0);
+        p.extend_from_slice(v.as_bytes());
+        p.push(0);
+    }
+    p
+}
+
+/// The device reads a file (get / copy tftp: flash:).
+async fn send(sock: &UdpSocket, path: &Path, blk: usize, mut oack: Vec<(&str, String)>, buf: &mut [u8]) -> Result<(), Fail> {
+    let mut f = tokio::fs::File::open(path).await
+        .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { (1, "File not found".to_string()) } else { (2, e.to_string()) })?;
+    let len = f.metadata().await.map_err(io)?.len();
+    for o in oack.iter_mut().filter(|o| o.0 == "tsize") {
+        o.1 = len.to_string();
+    }
+    if !oack.is_empty() {
+        exchange(sock, &oack_pkt(&oack), buf, |p| is(p, 4, 0)).await?;
+    }
+    let mut data = vec![0u8; blk + 4];
+    let mut n: u16 = 1;
+    loop {
+        let mut got = 0;
+        while got < blk {
+            match f.read(&mut data[4 + got..]).await.map_err(io)? { 0 => break, k => got += k }
+        }
+        data[..2].copy_from_slice(&[0, 3]);
+        data[2..4].copy_from_slice(&n.to_be_bytes());
+        exchange(sock, &data[..4 + got], buf, |p| is(p, 4, n)).await?;
+        if got < blk {
+            return Ok(()); // a short (or empty) block ends the file
+        }
+        n = n.wrapping_add(1);
+    }
+}
+
+/// The device writes a file (put / copy running-config tftp:). An existing file of that name is replaced.
+async fn receive(sock: &UdpSocket, path: &Path, blk: usize, oack: Vec<(&str, String)>, buf: &mut [u8]) -> Result<(), Fail> {
+    let mut f = tokio::fs::File::create(path).await.map_err(|e| (2, e.to_string()))?;
+    let first = if oack.is_empty() { ack(0) } else { oack_pkt(&oack) };
+    let mut n: u16 = 1;
+    let mut got = exchange(sock, &first, buf, |p| p.len() >= 4 && p[..2] == [0, 3] && p[2..4] == 1u16.to_be_bytes()).await?;
+    let mut total = 0u64;
+    loop {
+        total += (got - 4) as u64;
+        if total > MAX_WRITE {
+            return Err((3, "File too large".into()));
+        }
+        f.write_all(&buf[4..got]).await.map_err(|e| (3, e.to_string()))?;
+        if got - 4 < blk {
+            f.flush().await.map_err(io)?;
+            let _ = sock.send(&ack(n)).await; // the last ACK is not waited for
+            return Ok(());
+        }
+        let next = n.wrapping_add(1);
+        got = exchange(sock, &ack(n), buf, |p| is(p, 3, next)).await?;
+        n = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn get(c: &UdpSocket, to: &str, pkt: &[u8]) -> (Vec<u8>, std::net::SocketAddr) {
+        c.send_to(pkt, to).await.unwrap();
+        let mut b = vec![0u8; 700];
+        let (n, from) = tokio::time::timeout(Duration::from_secs(5), c.recv_from(&mut b)).await.unwrap().unwrap();
+        b.truncate(n);
+        (b, from)
+    }
+
+    #[test]
+    fn only_plain_names_are_served() {
+        let d = Path::new("t");
+        for ok in ["a.cfg", "/a.cfg", "c9300-universalk9.17.09.04.SPA.bin"] {
+            assert!(safe_path(d, ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "/", "../a", "a/../b", "sub/a", "..\\a", "C:a", "/etc/passwd", "a\0b"] {
+            assert!(safe_path(d, bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_device_can_put_then_get_a_file_and_cannot_leave_the_folder() {
+        let dir = std::env::temp_dir().join(format!("ssh-claude-tftp-test-{}", std::process::id()));
+        let t = Tftp::default();
+        t.start(dir.clone(), 0).await.unwrap();
+        let server = format!("127.0.0.1:{}", t.status()["port"]);
+        let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        // put: WRQ, then ACK 0, DATA 1 (short, so the last), ACK 1
+        let (a, peer) = get(&c, &server, b"\0\x02a.cfg\0octet\0").await;
+        assert_eq!(a, ack(0));
+        c.send_to(b"\0\x03\0\x01hello", peer).await.unwrap();
+        let mut b = [0u8; 16];
+        c.recv_from(&mut b).await.unwrap();
+        assert_eq!(&b[..4], ack(1).as_slice());
+        assert_eq!(std::fs::read(dir.join("a.cfg")).unwrap(), b"hello");
+
+        // get: RRQ, then DATA 1
+        let (d, peer) = get(&c, &server, b"\0\x01a.cfg\0octet\0").await;
+        assert_eq!(d, b"\0\x03\0\x01hello");
+        c.send_to(&ack(1), peer).await.unwrap();
+
+        // outside the folder, and missing: an ERROR packet each
+        assert_eq!(get(&c, &server, b"\0\x01../x\0octet\0").await.0[..4], [0, 5, 0, 2]);
+        assert_eq!(get(&c, &server, b"\0\x01nope\0octet\0").await.0[..4], [0, 5, 0, 1]);
+
+        t.stop();
+        assert_eq!(t.status(), json!({"on": false}));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "commands": [
+    "! {name} ({host})",
+    "show interfaces {interface} status"
+  ]
+}

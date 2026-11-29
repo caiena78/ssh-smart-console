@@ -1,0 +1,37 @@
+node_modules/
+target/
+ui/vendor/
+src-tauri/gen/
+deploy/
+
+# Secrets and keys: never commit these
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+id_rsa*
+id_ed25519*
+*.vault
+vault.json
+web.json
+*.bak
+
+# Local settings, logs and the TFTP folder (device configs and code images)
+*.log
+ssh-claude-logs/
+tftp/
+.claude/
+.vscode/
+.idea/
+
+# Screenshots in the project root
+/*.png
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~

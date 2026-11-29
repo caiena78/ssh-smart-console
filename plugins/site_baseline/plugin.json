@@ -1,0 +1,12 @@
+{
+  "title": "Site baseline: DNS, syslog, SNMP",
+  "description": "Finds the device in NetBox, then its site, and builds DNS, syslog and SNMP location commands from the site's custom fields (dns, syslog, SNMP_LOCATION) for IOS / IOS-XE or NX-OS.",
+  "script": "main.py",
+  "args": {"sections": "Which parts: dns, syslog, snmp (comma separated; empty = all three)"},
+  "data": [
+    {"name": "device", "source": "netbox", "lookup": "device", "by": ["{session.host}", "{session.name}"],
+     "fields": ["name", "platform.slug", "site.id"]},
+    {"name": "site", "source": "netbox", "path": "/api/dcim/sites/{device.site.id}/",
+     "fields": ["name", "custom_fields.*"]}
+  ]
+}

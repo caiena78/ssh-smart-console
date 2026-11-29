@@ -1,0 +1,17 @@
+{
+  "name": "smart-ssh-console",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "vendor": "node scripts/vendor.mjs",
+    "dev": "npm run vendor && cargo build --manifest-path src-tauri/Cargo.toml --bins && cargo run --manifest-path src-tauri/Cargo.toml",
+    "build": "npm run vendor && tauri build --no-bundle && node scripts/deploy.mjs"
+  },
+  "dependencies": {
+    "@xterm/xterm": "6.0.0",
+    "@xterm/addon-fit": "0.11.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.12.6"
+  }
+}
