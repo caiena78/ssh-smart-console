@@ -845,6 +845,12 @@
     sessions = Array.isArray(cfg?.sessions) ? cfg.sessions : [];
     Object.assign(settings, cfg?.settings || {});
     cfgRev = cfg?.rev || 0;
+    // Once: "Your shell" was the old default and is what every existing config.json holds, so it would never pick up the new default.
+    if (!WEB && !configBroken && !settings.startupMigrated) {
+      settings.startupMigrated = true;
+      if (settings.startup === "default") settings.startup = "last"; // pick "Your shell" again in View > Terminal shell to undo
+      saveConfig();
+    }
   }
 
   const folderOpen = new Map(); // folder path -> open? Remembered while the app runs; top-level folders start open.
