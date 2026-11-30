@@ -1427,7 +1427,7 @@ fn app_reply(st: State<App>, id: u64, ok: bool, value: Value) {
 /// View → Neighbor discovery: listen for the CDP/LLDP of the switch this computer is plugged into. Desktop only.
 #[tauri::command]
 fn discovery_interfaces() -> Result<Vec<Value>, String> {
-    Ok(discovery::interfaces()?.into_iter().map(|(name, description)| json!({"name": name, "description": description})).collect())
+    Ok(discovery::interfaces()?.into_iter().map(|(name, description, ips)| json!({"name": name, "description": description, "ips": ips})).collect())
 }
 #[tauri::command]
 fn discovery_status(st: State<App>) -> Value {

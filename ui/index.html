@@ -1178,7 +1178,7 @@
   async function discoveryWindow() {
     let ifaces = [], problem = "";
     try { ifaces = await invoke("discovery_interfaces"); } catch (e) { problem = String(e); }
-    const sel = h("select", {}, ...ifaces.map(i => h("option", { value: i.name }, i.description || i.name)));
+    const sel = h("select", {}, ...ifaces.map(i => h("option", { value: i.name }, (i.description || i.name) + (i.ips.length ? `  (${i.ips.join(", ")})` : ""))));
     if (settings.discoveryIface && ifaces.some(i => i.name === settings.discoveryIface)) sel.value = settings.discoveryIface;
     const msg = h("p", {}), table = h("div", {});
     const go = h("button", { class: "btn primary", type: "button", disabled: !ifaces.length });

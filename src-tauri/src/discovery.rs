@@ -163,7 +163,9 @@ pub fn parse(f: &[u8]) -> Option<Neighbor> {
 // ---- libpcap, loaded at run time
 
 #[repr(C)]
-struct PcapIf { next: *mut PcapIf, name: *mut c_char, description: *mut c_char, addresses: *mut c_void, flags: u32 }
+struct PcapIf { next: *mut PcapIf, name: *mut c_char, description: *mut c_char, addresses: *mut PcapAddr, flags: u32 }
+#[repr(C)]
+struct PcapAddr { next: *mut PcapAddr, addr: *const u8, netmask: *const u8, broadaddr: *const u8, dstaddr: *const u8 }
 #[repr(C)]
 struct BpfProgram { len: u32, insns: *mut c_void }
 #[cfg(windows)]
@@ -200,8 +202,25 @@ macro_rules! sym {
     };
 }
 
-/// The adapters that can be listened on: (name to open it by, description to show).
-pub fn interfaces() -> Result<Vec<(String, String)>, String> {
+/// The IPv4 addresses of an adapter, from its sockaddr list. The family is a u16 (Windows, Linux) or a byte after a length byte
+/// (macOS), AF_INET is 2 on all of them, and the address sits 4 bytes in.
+unsafe fn ipv4s(mut a: *mut PcapAddr) -> Vec<String> {
+    let mut out = vec![];
+    while !a.is_null() {
+        let sa = (*a).addr;
+        if !sa.is_null() {
+            let family = if cfg!(target_os = "macos") { *sa.add(1) as u16 } else { u16::from_ne_bytes([*sa, *sa.add(1)]) };
+            if family == 2 {
+                out.push(std::net::Ipv4Addr::new(*sa.add(4), *sa.add(5), *sa.add(6), *sa.add(7)).to_string());
+            }
+        }
+        a = (*a).next;
+    }
+    out
+}
+
+/// The adapters that can be listened on: (name to open it by, description to show, its IPv4 addresses).
+pub fn interfaces() -> Result<Vec<(String, String, Vec<String>)>, String> {
     let lib = load()?;
     unsafe {
         let find = sym!(lib, "pcap_findalldevs", unsafe extern "C" fn(*mut *mut PcapIf, *mut c_char) -> c_int);
@@ -216,7 +235,7 @@ pub fn interfaces() -> Result<Vec<(String, String)>, String> {
             let (name, desc) = (cstr(d.name), cstr(d.description));
             let skip = ["Loopback", "loopback"].iter().any(|s| name.contains(s) || desc.contains(s)) || ["lo", "any", "nflog", "nfqueue", "dbus-system", "dbus-session"].contains(&name.as_str()) || name.starts_with("usbmon");
             if !skip {
-                out.push((name, desc));
+                out.push((name, desc, ipv4s(d.addresses)));
             }
             p = d.next;
         }
@@ -371,7 +390,7 @@ mod tests {
     #[ignore]
     fn the_real_library_lists_adapters_and_listens_for_a_moment() {
         let list = interfaces().unwrap();
-        for (n, d) in &list { println!("{n}  {d}"); }
+        for (n, d, ips) in &list { println!("{n}  {d}  {ips:?}"); }
         assert!(!list.is_empty());
         let d = Discovery::default();
         d.start(&list[0].0).unwrap();
