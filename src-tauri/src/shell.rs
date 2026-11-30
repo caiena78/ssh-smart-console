@@ -98,6 +98,16 @@ pub fn list_shells() -> Vec<String> {
     out
 }
 
+/// Put `dir` first on the PATH the shell starts with, so a program there (sshctl) runs by name in PowerShell, cmd, bash and zsh.
+pub fn put_on_path(cmd: &mut CommandBuilder, dir: &std::path::Path) {
+    let current = cmd.get_env("PATH").map(|v| v.to_os_string()).or_else(|| std::env::var_os("PATH")).unwrap_or_default();
+    let mut paths = vec![dir.to_path_buf()];
+    paths.extend(std::env::split_paths(&current));
+    if let Ok(joined) = std::env::join_paths(paths) {
+        cmd.env("PATH", joined);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,6 +139,38 @@ mod tests {
         assert!(z.contains(&"-c".to_string()), "{z:?}");
         assert!(z.last().unwrap().starts_with("claude x; exec '/bin/zsh'"), "{z:?}");
         assert_eq!(argv("/bin/zsh", "").len(), if cfg!(target_os = "macos") { 2 } else { 1 });
+    }
+
+    /// A real terminal of each Windows shell finds a program in the folder we put on PATH, by its bare name.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_in_the_added_folder_runs_by_name_in_powershell_and_cmd() {
+        use portable_pty::{native_pty_system, PtySize};
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("ssh-claude-path-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("sshctl.cmd"), "@echo FOUND-%RANDOM%-SSHCTL
+").unwrap();
+        for shell in ["powershell.exe", "cmd.exe"] {
+            let pair = native_pty_system().openpty(PtySize { rows: 24, cols: 100, pixel_width: 0, pixel_height: 0 }).unwrap();
+            let mut cmd = build_command(shell, "sshctl");
+            put_on_path(&mut cmd, &dir);
+            let mut child = pair.slave.spawn_command(cmd).unwrap();
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            let mut writer = pair.master.take_writer().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || { let mut b = [0u8; 4096]; while let Ok(n) = reader.read(&mut b) { if n == 0 || tx.send(String::from_utf8_lossy(&b[..n]).into_owned()).is_err() { break; } } });
+            let (mut seen, end) = (String::new(), std::time::Instant::now() + std::time::Duration::from_secs(20));
+            while !seen.contains("-SSHCTL") && std::time::Instant::now() < end {
+                if let Ok(c) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                    if c.contains("[6n") { let _ = writer.write_all(b"[1;1R"); } // the terminal answers the cursor-position query, as xterm.js does
+                    seen.push_str(&c);
+                }
+            }
+            let _ = child.kill();
+            assert!(seen.contains("FOUND-"), "{shell} did not find sshctl by name; it printed: {seen:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

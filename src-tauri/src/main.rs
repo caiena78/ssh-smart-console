@@ -1311,11 +1311,7 @@ fn pty_start(app: tauri::AppHandle, st: State<App>, rows: u16, cols: u16, comman
     }
     // Put sshctl (built next to this exe) on PATH so any shell-capable AI CLI can call it.
     if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
-        let mut paths = vec![dir];
-        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
-        if let Ok(joined) = std::env::join_paths(paths) {
-            cmd.env("PATH", joined);
-        }
+        shell::put_on_path(&mut cmd, &dir);
     }
     let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
