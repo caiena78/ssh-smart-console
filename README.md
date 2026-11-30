@@ -50,7 +50,7 @@ It is also a command-line tool: `sshctl` lets you drive an open session from Pow
 16. [Where things are stored](#where-things-are-stored)
 17. [Security notes and limits](#security-notes-and-limits)
 18. [Troubleshooting](#troubleshooting)
-19. [Development](#development)
+19. [Deployment](#deployment)
 20. [Not built yet](#not-built-yet)
 
 ---
@@ -1059,7 +1059,7 @@ Read these before using it on real equipment.
 
 ---
 
-## Development
+## Deployment
 
 ### Commands
 
