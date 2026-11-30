@@ -5,7 +5,7 @@
   "scripts": {
     "vendor": "node scripts/vendor.mjs",
     "dev": "npm run vendor && cargo build --manifest-path src-tauri/Cargo.toml --bins && cargo run --manifest-path src-tauri/Cargo.toml",
-    "bundle": "npm run vendor && tauri build --config src-tauri/tauri.bundle.conf.json",
+    "bundle": "npm run vendor && tauri build --config src-tauri/tauri.bundle.conf.json && node scripts/deploy.mjs bundle",
     "build": "npm run vendor && tauri build --no-bundle && node scripts/deploy.mjs"
   },
   "dependencies": {
