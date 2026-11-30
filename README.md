@@ -1106,6 +1106,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 - **`sshctl` is not on your PATH after installing.** Run it from the app's own terminals, or add the install folder to PATH. It stays a separate program on purpose: the Windows app is a GUI program, and a GUI program cannot reliably send its output to a pipe or file the way `sshctl send "show run" > run.txt` needs.
 - **Only the Windows installers have been built and checked.** The macOS and Linux ones have never been run; expect to fix build problems on the first try. Also, I confirmed the Windows installers are produced, but have not installed one to confirm `sshctl.exe` lands beside the app.
 - **Unsigned.** See the warning below about code signing.
+- **Building all platforms on GitHub.** `.github/workflows/release.yml` builds Windows, macOS (Apple Silicon and Intel) and Linux on their own runners. A pull request or a manual run (Actions tab → Build and release → Run workflow) builds and keeps the installers as run artifacts for 7 days. Pushing a tag such as `git tag v0.1.0 && git push origin v0.1.0` also creates a **draft** GitHub release with every installer and a standalone `sshctl` per platform; review it and publish it yourself. Keep the version in `package.json`, `tauri.conf.json` and `Cargo.toml` in step with the tag.
 
 Before you give it to other people, know that:
 
