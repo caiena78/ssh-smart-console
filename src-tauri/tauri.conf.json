@@ -1,6 +1,5 @@
 {
   "productName": "Smart SSH Console",
-  "version": "0.1.0",
   "identifier": "dev.smartsshconsole.poc",
   "build": { "frontendDist": "../ui" },
   "app": {

@@ -91,7 +91,7 @@ struct App {
     prompt_path: Mutex<Option<String>>, // the prompt file the user chose (None = prompt.md in the config folder), substituted for {prompt}
     vault: Arc<Mutex<Option<vault::Unlocked>>>, // Some = unlocked; dropping it wipes the secrets from memory
     last_touch: Arc<Mutex<Instant>>,            // last vault use or user activity, for auto-lock
-    idle_mins: Arc<AtomicU64>,                  // auto-lock after this many idle minutes
+    idle_mins: Arc<AtomicU64>,                  // auto-lock after this many idle minutes; 0 = never
     hc: Arc<Mutex<Option<secrets::HcSession>>>, // the HashiCorp Vault sign-in (memory only)
     typed: Arc<Mutex<secrets::Typed>>,          // what the user typed into plugin password fields (memory only)
     policy: Mutex<policy::Policy>,               // the saved policy (the hub holds it compiled)
@@ -948,6 +948,7 @@ async fn web_dispatch(app: tauri::AppHandle, cmd: &str, a: Value, role: web::Rol
         "pty_resize" => { pty_resize(st, arg!(a, "id"), arg!(a, "rows"), arg!(a, "cols")); Ok(Value::Null) }
         "pty_kill" => { pty_kill(st, arg!(a, "id")); Ok(Value::Null) }
         "shells" => Ok(shells()),
+        "app_info" => Ok(app_info()),
         other => Err(format!("The web interface has no command {other:?}.")),
     }
 }
@@ -1190,7 +1191,7 @@ async fn vault_backup(app: tauri::AppHandle) -> Result<bool, String> {
 
 #[tauri::command]
 fn vault_set_idle(st: State<App>, minutes: u64) {
-    st.idle_mins.store(minutes.clamp(1, 240), Ordering::Relaxed);
+    st.idle_mins.store(if minutes == 0 { 0 } else { minutes.clamp(1, 240) }, Ordering::Relaxed); // 0 = never
 }
 
 /// The UI reports user activity (throttled), so a vault you are actively using does not auto-lock.
@@ -1420,6 +1421,24 @@ fn app_reply(st: State<App>, id: u64, ok: bool, value: Value) {
     st.hub.bridge.reply(id, ok, value);
 }
 
+/// Help → About: the version (from Cargo.toml, the one place it is kept) and where the project lives.
+#[tauri::command]
+fn app_info() -> Value {
+    json!({"name": "Smart SSH Console", "version": env!("CARGO_PKG_VERSION"), "repo": env!("CARGO_PKG_REPOSITORY")})
+}
+/// Opens the project's page in the computer's browser. It takes no address, so it can only ever open that one page.
+#[tauri::command]
+fn open_repo() -> Result<(), String> {
+    let url = env!("CARGO_PKG_REPOSITORY");
+    #[cfg(windows)]
+    let r = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let r = std::process::Command::new("xdg-open").arg(url).spawn();
+    r.map(|_| ()).map_err(|e| format!("Could not open the browser: {e}. The address is {url}"))
+}
+
 /// View → Neighbor discovery: listen for the CDP/LLDP of the switch this computer is plugged into. Desktop only.
 #[tauri::command]
 fn discovery_interfaces() -> Result<Vec<Value>, String> {
@@ -1569,7 +1588,7 @@ fn main() {
                 std::thread::sleep(Duration::from_secs(5));
                 let limit = Duration::from_secs(m.load(Ordering::Relaxed) * 60);
                 let idle = t.lock().unwrap().elapsed();
-                if idle >= limit && v.lock().unwrap().take().is_some() {
+                if m.load(Ordering::Relaxed) != 0 && idle >= limit && v.lock().unwrap().take().is_some() {
                     emit_all(&handle, "vault-locked", Value::Null);
                 }
             });
@@ -1597,7 +1616,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             ssh_connect, ssh_write, ssh_resize, ssh_close, ssh_rename, log_start, log_stop, set_active, set_pager, mcp_status,
-            serial_ports, serial_connect, serial_break, app_reply, set_app_control, tftp_status, tftp_set, discovery_interfaces, discovery_status, discovery_start, discovery_stop,
+            serial_ports, serial_connect, serial_break, app_reply, set_app_control, tftp_status, tftp_set, app_info, open_repo, discovery_interfaces, discovery_status, discovery_start, discovery_stop,
             prompt_info, prompt_choose, prompt_use_default, prompt_reset, prompt_open, prompt_read, prompt_write,
             pty_start, pty_write, pty_resize, pty_kill, shells,
             config_load, config_save, export_sessions, import_sessions, quit,
@@ -1636,7 +1655,7 @@ mod web_tests {
         let src = include_str!("main.rs");
         let dispatch = &src[src.find("async fn web_dispatch").unwrap()..src.find("struct WebBackend").unwrap()];
         // closed on purpose: they open a dialog or an editor on this computer, end the app, or change the web interface itself
-        let closed = ["quit", "export_sessions", "import_sessions", "vault_backup", "prompt_choose", "prompt_open", "web_status", "web_configure", "remote_probe", "remote_open", "remote_invoke", "tftp_status", "tftp_set", "discovery_interfaces", "discovery_status", "discovery_start", "discovery_stop"];
+        let closed = ["quit", "export_sessions", "import_sessions", "vault_backup", "prompt_choose", "prompt_open", "web_status", "web_configure", "remote_probe", "remote_open", "remote_invoke", "tftp_status", "tftp_set", "open_repo", "discovery_interfaces", "discovery_status", "discovery_start", "discovery_stop"];
         let cmds = registered();
         assert!(cmds.len() > 60, "found only {} commands", cmds.len());
         for c in &cmds {

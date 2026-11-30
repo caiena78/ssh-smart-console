@@ -6,7 +6,6 @@ You connect to switches and routers in tabs. A terminal panel underneath runs Po
 
 It is also a command-line tool: `sshctl` lets you drive an open session from PowerShell, Command Prompt, or a Mac/Linux terminal, so you can run `show run` and send it to a file.
 
-> **Status: proof of concept (version 0.1.0).** It works on Windows, where all testing was done. The code is written to run on macOS and Linux but has **never been built or run there**. Read [Security notes and limits](#security-notes-and-limits) before pointing it at production gear. Most importantly, **SSH host keys are not verified yet**.
 
 ---
 
@@ -166,12 +165,13 @@ SecureCRT items that are not here, because the app has no such thing yet: Lock, 
 | | Apply a login to sessions | Point many sessions at one saved login at once |
 | | NetBox settings | The NetBox window: connection, filters, how sessions appear, overrides, and sync |
 | | Change master password | |
-| | Auto-lock time | 5, 15, 30, 60 or 120 minutes of idle time |
+| | Auto-lock time | 5, 15, 30, 60 or 120 minutes of idle time, or Never |
 | | Back up vault | Copy the encrypted vault file somewhere |
 | **View** | Hide/Show terminal panel | |
 | | Hide/Show sessions sidebar | |
 | | Terminal shell | Choose which shell new terminals use |
 | **Help** | How the AI uses your sessions | A summary of this README's AI section |
+| | About... | The version and a link to the GitHub page |
 
 ---
 
@@ -594,7 +594,7 @@ Two housekeeping rules keep things consistent: editing a login's **username** up
 - **Everything** is encrypted, including names and the NetBox address. Any edit to the file, however small, is detected and the vault refuses to open.
 - Saves are crash-safe (write, then rename) and keep one backup copy.
 - The cryptography comes from the audited RustCrypto libraries. Nothing is home-made.
-- **Auto-lock:** after the idle time you choose (15 minutes by default), the vault locks and its secrets are wiped from memory. Open connections keep working. Clicking or typing in the app counts as activity (checked every 30 seconds).
+- **Auto-lock:** after the idle time you choose (15 minutes by default; **Never** keeps it unlocked until you lock it or quit, so you unlock it once per run), the vault locks and its secrets are wiped from memory. Open connections keep working. Clicking or typing in the app counts as activity (checked every 30 seconds).
 - The app's window never receives passwords, except briefly while you type one in a dialog or copy one. Secrets are looked up inside the app when you connect.
 - No AI tool or `sshctl` command can read the vault.
 
@@ -1110,6 +1110,10 @@ cd src-tauri; cargo build --release --bin sshctl  # builds the command-line tool
 
 I checked that `smart-ssh-console.exe` starts and shows its interface when copied, with `sshctl.exe`, into an empty folder on a machine where Node isn't on the PATH, and that it is a GUI program (no console window opens behind it).
 
+### Version
+
+The version is **0.1.0** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.1" is written 0.1.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.1.1`) to start the release workflow.
+
 ### Installers for each platform
 
 ```powershell
@@ -1131,7 +1135,7 @@ npm run bundle     # builds the app and makes the installers for this computer
 - **`sshctl` is not on your PATH after installing.** Run it from the app's own terminals, or add the install folder to PATH. It stays a separate program on purpose: the Windows app is a GUI program, and a GUI program cannot reliably send its output to a pipe or file the way `sshctl send "show run" > run.txt` needs.
 - **Only the Windows installers have been built and checked.** The macOS and Linux ones have never been run; expect to fix build problems on the first try. Also, I confirmed the Windows installers are produced, but have not installed one to confirm `sshctl.exe` lands beside the app.
 - **Unsigned.** See the warning below about code signing.
-- **Building all platforms on GitHub.** `.github/workflows/release.yml` builds Windows, macOS (Apple Silicon and Intel) and Linux on their own runners. A pull request or a manual run (Actions tab → Build and release → Run workflow) builds and keeps the installers as run artifacts for 7 days. Pushing a tag such as `git tag v0.1.0 && git push origin v0.1.0` also creates a **draft** GitHub release with every installer and a standalone `sshctl` per platform; review it and publish it yourself. Keep the version in `package.json`, `tauri.conf.json` and `Cargo.toml` in step with the tag.
+- **Building all platforms on GitHub.** `.github/workflows/release.yml` builds Windows, macOS (Apple Silicon and Intel) and Linux on their own runners. A pull request or a manual run (Actions tab → Build and release → Run workflow) builds and keeps the installers as run artifacts for 7 days. Pushing a tag such as `git tag v0.1.0 && git push origin v0.1.0` also creates a **draft** GitHub release with every installer and a standalone `sshctl` per platform; review it and publish it yourself. Keep the tag the same as the version (see [Version](#version)).
 
 Before you give it to other people, know that:
 

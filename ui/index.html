@@ -1180,6 +1180,20 @@
     });
   }
 
+  // Help -> About
+  async function about() {
+    const info = await invoke("app_info");
+    const open = () => WEB ? window.open(info.repo, "_blank", "noopener") : quiet(invoke("open_repo"));
+    await modal({
+      title: "About " + info.name,
+      body: h("div", { class: "form" },
+        h("p", {}, h("b", {}, `Version ${info.version}`)),
+        h("p", {}, "A desktop SSH and serial console client where you and an AI work in the same live sessions."),
+        h("p", {}, "Source and releases: ", h("a", { href: info.repo, onclick: e => { e.preventDefault(); open(); }, style: "user-select:text;cursor:pointer" }, info.repo))),
+      actions: [{ label: "Close" }, { label: "Open on GitHub", kind: "primary", onClick: () => { open(); return false; } }],
+    });
+  }
+
   // View -> Neighbor discovery: what the switch this computer is plugged into says about itself (CDP / LLDP). Nothing is sent.
   async function discoveryWindow() {
     let ifaces = [], problem = "";
@@ -2020,11 +2034,11 @@
   const netboxSettings = () => netboxWindow("connection");
 
   async function autoLockSettings() {
-    const sel = h("select", {}, ...[5, 15, 30, 60, 120].map(m => h("option", { value: m }, m < 60 ? `${m} minutes` : `${m / 60} hour${m > 60 ? "s" : ""}`)));
-    sel.value = String(settings.idleLock || 15);
+    const sel = h("select", {}, ...[5, 15, 30, 60, 120].map(m => h("option", { value: m }, m < 60 ? `${m} minutes` : `${m / 60} hour${m > 60 ? "s" : ""}`)), h("option", { value: 0 }, "Never"));
+    sel.value = String(settings.idleLock ?? 15); // 0 = never, so not `||`
     await modal({
       title: "Auto-lock",
-      body: h("div", { class: "form" }, field("Lock the vault after being idle for", sel, "Locking wipes the secrets from memory. Open connections keep working.", true)),
+      body: h("div", { class: "form" }, field("Lock the vault after being idle for", sel, "Locking wipes the secrets from memory. Open connections keep working. With Never the vault stays unlocked until you lock it or quit the app, so you unlock it once.", true)),
       actions: [{ label: "Cancel" }, { label: "Save", kind: "primary", onClick: () => {
         settings.idleLock = +sel.value; saveConfig(); quiet(invoke("vault_set_idle", { minutes: settings.idleLock }));
       } }],
@@ -2094,7 +2108,7 @@
       return tab ? `Opened ${tab.name}.` : "It did not open. The user may have cancelled a prompt, or the connection failed; the app shows why.";
     },
     closeTab: closeSsh,
-    settings: () => ({ shell: settings.shell || "", idleLock: settings.idleLock || 15 }),
+    settings: () => ({ shell: settings.shell || "", idleLock: settings.idleLock ?? 15 }),
     setSettings: n => { Object.assign(settings, n); saveConfig(); if ("idleLock" in n) quiet(invoke("vault_set_idle", { minutes: settings.idleLock })); updateStatus(); },
     shells: () => shellInfo.list,
     propose: proposeCommands, plugins: () => invoke("plugin_list"), runPlugin,
@@ -2839,7 +2853,7 @@
       "-",
       ["", appControlOn ? "Turn off AI app control" : "Turn on AI app control", "Lets the AI open sessions and change the app, with your approval", toggleAppControl],
     ],
-    Help: () => [["help", "How the AI uses your sessions", "", help]],
+    Help: () => [["help", "How the AI uses your sessions", "", help], ["help", "About...", "Version and the GitHub page", about]],
   };
   // In a browser a role limits the menus; the server refuses what a role may not do either way.
   const WEB_NEVER = ["Quit", "TFTP server...", "Neighbor discovery...", "Import sessions...", "Export sessions...", "Back up vault...", "Remote servers..."]; // these open dialogs on the host computer
@@ -2877,7 +2891,7 @@
     renderList(); renderTabs(); renderTerms();
     await refreshPolicy();
     if (!WEB) {
-      quiet(invoke("vault_set_idle", { minutes: settings.idleLock || 15 }));
+      quiet(invoke("vault_set_idle", { minutes: settings.idleLock ?? 15 }));
       quiet(invoke("prompt_info", { path: settings.promptPath || "" })); // tell the backend which prompt file to use, and create it if needed
     }
     refreshVault(); pollMcp(); setInterval(pollMcp, 5000);
