@@ -352,7 +352,7 @@
   const save = (k, v) => { try { localStorage.setItem(KP + k, JSON.stringify(v)); } catch {} };
 
   // ---------- shells: the OS default unless the user picked another ----------
-  const settings = Object.assign({ shell: "", startDir: "", claudeDir: "", startup: "default", promptPath: "", fontSize: 14, showDesc: true, logDir: "", pasteConfirm: "multi", pasteDelay: 5, pasteUseDelay: false, idleLock: 15, hc: {} }, load("settings", {})); // replaced by the config file once it loads
+  const settings = Object.assign({ shell: "", startDir: "", claudeDir: "", startup: "last", promptPath: "", fontSize: 14, showDesc: true, logDir: "", pasteConfirm: "multi", pasteDelay: 5, pasteUseDelay: false, idleLock: 15, hc: {} }, load("settings", {})); // replaced by the config file once it loads
   let shellInfo = { default: "", list: [], os: "" };
   const LABELS = { powershell: "PowerShell", pwsh: "PowerShell 7", cmd: "Command Prompt" };
   const labelFor = p => LABELS[(p || "").split(/[\\/]/).pop().replace(/\.exe$/i, "").toLowerCase()] || (p || "").split(/[\\/]/).pop().replace(/\.exe$/i, "") || "shell";
@@ -1045,6 +1045,7 @@
   const terms = new Map(), termPending = {};
   let activeTerm = null;
   let ptyStarting = 0;
+  let rememberTerms = false; // set once the start-up terminals are open, so the list kept for next time is not overwritten half-restored
   listen("pty-data", e => { if (WEB && !ptyStarting && !terms.has(e.payload.id)) return; route(terms, termPending, e.payload.id, e.payload.data); }); // another window's terminal is not ours
   listen("pty-exit", e => {
     const t = terms.get(e.payload.id);
@@ -1066,6 +1067,8 @@
         ic(t.kind === "claude" ? "spark" : "terminal"), name, btn("x", "Kill this terminal", () => killTerm(t.id))));
     }
     $("termEmpty").hidden = terms.size > 0;
+    // what is open now, for "Same terminals as last time". Dead ones stay in the list: quitting kills every terminal, and that must not empty it.
+    if (rememberTerms) save("lastTerms", [...terms.values()].map(t => ({ command: t.command, title: t.title, kind: t.kind, shell: t.shell, active: t.id === activeTerm })));
   }
   function activateTerm(id) {
     const t = terms.get(id);
@@ -1101,6 +1104,7 @@
       t.term.onResize(({ rows, cols }) => quiet(invoke("pty_resize", { id, rows, cols })));
       flush(termPending, id, t.term);
       activateTerm(id);
+      return id;
     } catch (err) {
       toast(`Could not start "${title}": ${err}`, "error");
       t.term.dispose(); el.remove();
@@ -1111,6 +1115,14 @@
   // Claude will not remember "trust this folder" for a home folder, so its terminals start in their own folder.
   const CLAUDE_DIR = "~/ssh-claude";
   const CLAUDE = "claude --mcp-config {mcp} --append-system-prompt-file {prompt}";
+  async function restoreTerms(list) {
+    let active;
+    for (const t of list.slice(0, 12)) {
+      const id = await newTerm(t.command || "", t.title || "Terminal", t.kind === "claude" ? "claude" : "shell", t.shell ?? settings.shell);
+      if (id !== undefined && t.active) active = id;
+    }
+    if (active !== undefined) activateTerm(active);
+  }
   const newShell = (path = settings.shell) => newTerm("", labelFor(path || shellInfo.default), "shell", path); // empty command = a plain shell
   const newClaude = () => newTerm(CLAUDE, "Claude", "claude");
   async function newCustom() {
@@ -1140,6 +1152,7 @@
     const pasteSel = h("select", {}, h("option", { value: "multi" }, "Pastes of more than one line"), h("option", { value: "always" }, "Every paste"), h("option", { value: "never" }, "Never: paste straight in"));
     pasteSel.value = settings.pasteConfirm || "multi";
     const startupSel = h("select", {},
+      h("option", { value: "last" }, "The same terminals as last time"),
       h("option", { value: "none" }, "No terminal"),
       h("option", { value: "default" }, `Your shell (${labelFor(settings.shell || shellInfo.default)})`),
       ...shellInfo.list.map(p => h("option", { value: p }, labelFor(p))),
@@ -1152,7 +1165,7 @@
         field("Shell for new terminals", sel, "Used by the plus button, Claude and other commands.", true),
         field("Or the path to any other shell", input,
           "Leave empty for your system default: PowerShell on Windows, your login shell on macOS and Linux.", true),
-        field("Open when the app starts", startupSel, "The terminal that opens when you launch the app, or none.", true),
+        field("Open when the app starts", startupSel, "The terminal that opens when you launch the app, or none. \"The same terminals as last time\" reopens each terminal that was open when you quit, with its command (Claude included), but not what was on its screen.", true),
         field("Claude folder", cdir, "Where Claude terminals start. Claude only remembers that you trust a folder when it is not your home folder, so this defaults to ~/ssh-claude (created for you).", true),
         field("Show the paste box for", pasteSel, "A box showing what is about to be pasted into an SSH tab, where you can edit it first.", true),
         field("Log folder", ldir, "Where session logs go when a session's log file name is left empty.", true),
@@ -2823,9 +2836,14 @@
     updateStatus();
     await reconcile(); // join the sessions that are already open
     // The desktop opens a terminal on launch. A browser opens nothing for you: open the terminal (admins) yourself when you want it.
-    if (!WEB) requestAnimationFrame(() => {
+    if (!WEB) requestAnimationFrame(async () => {
       const s = settings.startup || "default";
-      if (s === "claude") newClaude(); else if (s !== "none") newShell(s === "default" ? settings.shell : s);
+      const last = s === "last" ? load("lastTerms", null) : null;
+      if (Array.isArray(last)) await restoreTerms(last); // [] is a real answer: you closed them all
+      else if (s === "claude") await newClaude();
+      else if (s !== "none") await newShell(s === "default" || s === "last" ? settings.shell : s); // "last" with nothing saved yet: a plain shell
+      rememberTerms = true;
+      renderTerms();
     });
   })();
 </script>

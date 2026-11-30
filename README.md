@@ -265,7 +265,7 @@ Each terminal is a real pseudo-terminal running a shell, so full-screen programs
 
 Change it from **View → Terminal shell** or by clicking the shell name in the status bar. You can pick a detected shell (read from `/etc/shells` on macOS and Linux; PowerShell, PowerShell 7, Command Prompt and Git Bash on Windows) or type the path to any other. Leave it empty to use the system default.
 
-The same dialog has **Open when the app starts**: no terminal, your shell, any installed shell, or Claude. The default is your shell.
+The same dialog has **Open when the app starts**: the same terminals as last time (the default), no terminal, your shell, any installed shell, or Claude. "The same terminals as last time" reopens every terminal that was open when you quit (PowerShell, Claude, any command you ran) in the same order, with the same one selected. It restores the programs, not what was on their screens or what they were doing. If you closed them all, none open; the first time, you get your shell. An existing setup keeps what it had until you pick this option.
 
 It also has a **Claude folder**, where Claude terminals start. It defaults to `~/ssh-claude`, created for you. Claude refuses to remember "trust this folder" for a home folder, so starting it there made it ask every time; in its own folder it asks once.
 
