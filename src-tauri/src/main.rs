@@ -7,6 +7,7 @@
 
 mod bridge;
 mod cli;
+mod discovery;
 mod lock;
 mod log;
 mod mcp;
@@ -96,6 +97,7 @@ struct App {
     policy: Mutex<policy::Policy>,               // the saved policy (the hub holds it compiled)
     policy_problem: Mutex<Option<String>>,       // why the saved policy file was not used, if so
     remotes: Mutex<HashMap<u32, RemoteEntry>>,   // open windows on other computers' sessions, by id
+    discovery: discovery::Discovery,             // CDP/LLDP listener (off until the user starts it)
     next_remote: AtomicU32,
 }
 
@@ -1422,6 +1424,26 @@ fn app_reply(st: State<App>, id: u64, ok: bool, value: Value) {
     st.hub.bridge.reply(id, ok, value);
 }
 
+/// View → Neighbor discovery: listen for the CDP/LLDP of the switch this computer is plugged into. Desktop only.
+#[tauri::command]
+fn discovery_interfaces() -> Result<Vec<Value>, String> {
+    Ok(discovery::interfaces()?.into_iter().map(|(name, description)| json!({"name": name, "description": description})).collect())
+}
+#[tauri::command]
+fn discovery_status(st: State<App>) -> Value {
+    st.discovery.status()
+}
+#[tauri::command]
+fn discovery_start(st: State<App>, iface: String) -> Result<Value, String> {
+    st.discovery.start(&iface)?;
+    Ok(st.discovery.status())
+}
+#[tauri::command]
+fn discovery_stop(st: State<App>) -> Value {
+    st.discovery.stop();
+    st.discovery.status()
+}
+
 /// View → TFTP server. Only the user can turn it on or off: the AI is only told which (app_control tftp_status).
 #[tauri::command]
 fn tftp_status(st: State<App>) -> Value {
@@ -1574,11 +1596,12 @@ fn main() {
             policy: Mutex::new(policy::Policy::review()),
             policy_problem: Mutex::new(None),
             remotes: Mutex::new(HashMap::new()),
+            discovery: Default::default(),
             next_remote: AtomicU32::new(1),
         })
         .invoke_handler(tauri::generate_handler![
             ssh_connect, ssh_write, ssh_resize, ssh_close, ssh_rename, log_start, log_stop, set_active, set_pager, mcp_status,
-            serial_ports, serial_connect, serial_break, app_reply, set_app_control, tftp_status, tftp_set,
+            serial_ports, serial_connect, serial_break, app_reply, set_app_control, tftp_status, tftp_set, discovery_interfaces, discovery_status, discovery_start, discovery_stop,
             prompt_info, prompt_choose, prompt_use_default, prompt_reset, prompt_open, prompt_read, prompt_write,
             pty_start, pty_write, pty_resize, pty_kill, shells,
             config_load, config_save, export_sessions, import_sessions, quit,
@@ -1617,7 +1640,7 @@ mod web_tests {
         let src = include_str!("main.rs");
         let dispatch = &src[src.find("async fn web_dispatch").unwrap()..src.find("struct WebBackend").unwrap()];
         // closed on purpose: they open a dialog or an editor on this computer, end the app, or change the web interface itself
-        let closed = ["quit", "export_sessions", "import_sessions", "vault_backup", "prompt_choose", "prompt_open", "web_status", "web_configure", "remote_probe", "remote_open", "remote_invoke", "tftp_status", "tftp_set"];
+        let closed = ["quit", "export_sessions", "import_sessions", "vault_backup", "prompt_choose", "prompt_open", "web_status", "web_configure", "remote_probe", "remote_open", "remote_invoke", "tftp_status", "tftp_set", "discovery_interfaces", "discovery_status", "discovery_start", "discovery_stop"];
         let cmds = registered();
         assert!(cmds.len() > 60, "found only {} commands", cmds.len());
         for c in &cmds {

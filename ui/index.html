@@ -1174,6 +1174,48 @@
     });
   }
 
+  // View -> Neighbor discovery: what the switch this computer is plugged into says about itself (CDP / LLDP). Nothing is sent.
+  async function discoveryWindow() {
+    let ifaces = [], problem = "";
+    try { ifaces = await invoke("discovery_interfaces"); } catch (e) { problem = String(e); }
+    const sel = h("select", {}, ...ifaces.map(i => h("option", { value: i.name }, i.description || i.name)));
+    if (settings.discoveryIface && ifaces.some(i => i.name === settings.discoveryIface)) sel.value = settings.discoveryIface;
+    const msg = h("p", {}), table = h("div", {});
+    const go = h("button", { class: "btn primary", type: "button", disabled: !ifaces.length });
+    let running = false, timer = null;
+    const cell = (t, title) => h("td", { style: "padding:3px 10px 3px 0;vertical-align:top", title: title || "" }, t || "");
+    async function show(st) {
+      running = st.running;
+      go.textContent = running ? "Stop listening" : "Start listening";
+      sel.disabled = running;
+      if (running) sel.value = st.iface;
+      msg.textContent = st.problem || problem || (running
+        ? (st.neighbors.length ? "Listening." : "Listening... a switch sends CDP or LLDP every 30 to 60 seconds, so the first answer can take about a minute.")
+        : "Choose the adapter that is plugged into the switch, then start. Nothing is sent: this only listens.");
+      table.textContent = "";
+      if (st.neighbors.length) {
+        table.append(h("table", { style: "font-size:12px;border-collapse:collapse;user-select:text" },
+          h("tr", {}, ...["Switch", "IP", "Port", "Software version", "Seen"].map(t => h("th", { style: "text-align:left;padding:3px 10px 3px 0" }, t))),
+          ...st.neighbors.map(n => h("tr", {}, cell(n.device, n.platform), cell(n.ip), cell(n.port), cell(n.version, n.versionFull), cell(`${n.protocol}, ${n.age}s ago`)))));
+      }
+    }
+    go.onclick = async () => {
+      try {
+        if (running) await show(await invoke("discovery_stop"));
+        else { settings.discoveryIface = sel.value; saveConfig(); await show(await invoke("discovery_start", { iface: sel.value })); }
+      } catch (e) { toast(String(e), "error"); }
+    };
+    await show(await invoke("discovery_status"));
+    timer = setInterval(async () => { try { await show(await invoke("discovery_status")); } catch {} }, 1000);
+    try {
+      await modal({
+        title: "Neighbor discovery (CDP / LLDP)", wide: true,
+        body: h("div", { class: "form" }, field("Adapter", sel, "On Windows this needs Npcap (npcap.com). On Linux and macOS it needs libpcap and the right to capture packets.", true), h("div", {}, go), msg, table),
+        actions: [{ label: "Close" }],
+      });
+    } finally { clearInterval(timer); } // listening goes on if it was started; the window only shows it
+  }
+
   // View -> TFTP server: off until the user turns it on. The AI can see whether it is on but cannot change it.
   async function tftpWindow() {
     let st = await invoke("tftp_status");
@@ -2786,6 +2828,7 @@
       ["sliders", "Terminal shell...", "", shellSettings],
       ["pencil", "Claude's instructions...", "The prompt file, and where it is", promptSettings],
       ["sliders", "Plugins...", "Build command sets with a plugin", pluginsWindow],
+      ["", "Neighbor discovery...", "Listen for the CDP/LLDP of the switch you are plugged into", discoveryWindow],
       ["", "TFTP server...", "Copy configs and code to and from devices. Off until you turn it on", tftpWindow],
       "-",
       ["", appControlOn ? "Turn off AI app control" : "Turn on AI app control", "Lets the AI open sessions and change the app, with your approval", toggleAppControl],
@@ -2793,7 +2836,7 @@
     Help: () => [["help", "How the AI uses your sessions", "", help]],
   };
   // In a browser a role limits the menus; the server refuses what a role may not do either way.
-  const WEB_NEVER = ["Quit", "TFTP server...", "Import sessions...", "Export sessions...", "Back up vault...", "Remote servers..."]; // these open dialogs on the host computer
+  const WEB_NEVER = ["Quit", "TFTP server...", "Neighbor discovery...", "Import sessions...", "Export sessions...", "Back up vault...", "Remote servers..."]; // these open dialogs on the host computer
   const WEB_ADMIN = ["New session...", "New serial console...", "New terminal", "Reopen closed terminal", "Sync with NetBox...", "Web users...", "Hide terminal panel", "Show terminal panel",
     "Terminal shell...", "Claude's instructions...", "Turn off AI app control", "Turn on AI app control"];
   const WEB_OPERATOR = ["Plugins...", "Reopen closed session"];

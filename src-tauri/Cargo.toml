@@ -41,6 +41,8 @@ chacha20poly1305 = "0.10"
 zeroize = { version = "1", features = ["derive"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 base64 = "0.22"
+# neighbor discovery loads libpcap (Npcap on Windows) when the user starts listening, so nothing is needed to build
+libloading = "0.8"
 
 # Release build: smaller and faster. Thin LTO keeps compile time reasonable; strip removes debug symbols.
 [profile.release]

@@ -25,6 +25,7 @@ It is also a command-line tool: `sshctl` lets you drive an open session from Pow
 - **Logging.** Save any session to a file, with a log folder and file name you choose.
 - **Secrets.** Plugins get `{{secret:...}}` placeholders that the app fills in only when you paste, optionally from HashiCorp Vault. The AI never sees the values.
 - **Built-in TFTP server.** Copy configs and code to and from devices. Off until you turn it on; Claude can see whether it is on but cannot change it. See [TFTP server](#tftp-server).
+- **Neighbor discovery.** Plug into a switch port and see which switch and port it is: listens for CDP and LLDP and shows the switch name, IP, port and software version. See [Neighbor discovery](#neighbor-discovery-cdp--lldp).
 - **Import and export.** Move saved sessions in and out as a file.
 - **Web interface.** Use the same sessions from a browser over HTTPS, with users and roles. See [Web interface](#web-interface).
 - **Remote servers.** Open another computer's sessions in your window. See [Remote servers](#remote-servers).
@@ -43,15 +44,16 @@ It is also a command-line tool: `sshctl` lets you drive an open session from Pow
 9. [NetBox sync](#netbox-sync)
 10. [Plugins](#plugins)
 11. [TFTP server](#tftp-server)
-12. [Web interface](#web-interface)
-13. [Remote servers](#remote-servers)
-14. [Headless server mode](#headless-server-mode)
-15. [Keyboard shortcuts](#keyboard-shortcuts)
-16. [Where things are stored](#where-things-are-stored)
-17. [Security notes and limits](#security-notes-and-limits)
-18. [Troubleshooting](#troubleshooting)
-19. [Deployment](#deployment)
-20. [Not built yet](#not-built-yet)
+12. [Neighbor discovery](#neighbor-discovery-cdp--lldp)
+13. [Web interface](#web-interface)
+14. [Remote servers](#remote-servers)
+15. [Headless server mode](#headless-server-mode)
+16. [Keyboard shortcuts](#keyboard-shortcuts)
+17. [Where things are stored](#where-things-are-stored)
+18. [Security notes and limits](#security-notes-and-limits)
+19. [Troubleshooting](#troubleshooting)
+20. [Deployment](#deployment)
+21. [Not built yet](#not-built-yet)
 
 ---
 
@@ -850,6 +852,24 @@ A small TFTP server is built in, so a switch or router can `copy` its config or 
 - **One flat folder.** Files are served by plain name; names with a path (`../x`, `a/b`) are refused. A file a device writes replaces one of the same name, up to 4 GiB.
 - **Claude can see it, not change it.** `app_control tftp_status` (or `sshctl app tftp_status`) says whether it is on, the port, the folder, the files in it, and the address each open session should use to reach this computer. Claude then sends the device's own copy command with `ssh_send`, for example `copy running-config tftp://10.1.1.9/core-1.cfg` or `copy tftp://10.1.1.9/image.bin flash:`, under your normal policy. If it is off, Claude says so and asks you. It cannot be turned on from the web interface either.
 - **No login.** TFTP has none: while it is on, anything that can reach the port can read and replace the files in the folder. Turn it off when you are done, and allow UDP on the port in the firewall only where needed.
+
+## Neighbor discovery (CDP / LLDP)
+
+Plug this computer into a switch port, and the app tells you which switch and port that is. **View → Neighbor discovery...**, pick the network adapter that is plugged in, and **Start listening**. When the switch announces itself you get:
+
+| Column | What it is |
+|---|---|
+| **Switch** | Its name (hover for the platform, for example `cisco C9300-24P`) |
+| **IP** | Its management address (CDP's management address if it sends one, otherwise the sending interface's) |
+| **Port** | The port you are plugged into, for example `GigabitEthernet1/0/24` |
+| **Software version** | The short version (`17.9.4`); hover for the full text the switch sent |
+| **Seen** | CDP or LLDP, and how long ago |
+
+- **It only listens.** Nothing is sent, so it cannot disturb the switch. CDP and LLDP are sent every 30 to 60 seconds, so the first answer can take about a minute. A switch that stops announcing drops off the list after the hold time it advertised (at least a minute).
+- **Only the directly connected switch is heard.** Both protocols are link-local: a switch further along is never seen, and a switch with CDP and LLDP both off says nothing.
+- **It needs a packet-capture library, loaded only when you start listening.** Windows: install [Npcap](https://npcap.com) (the default options are fine). Linux: install libpcap (`sudo apt install libpcap0.8`) and run the app as root, or give it the right with `sudo setcap cap_net_raw,cap_net_admin=eip <program>`. macOS: libpcap is included; run as root or make `/dev/bpf*` readable. Without it the window says what to install, and the rest of the app is unaffected.
+- **Desktop only.** It is closed to the web interface, because it listens on the computer the app runs on. Closing the window does not stop listening; use **Stop listening**.
+- Not built: showing the result to Claude, VLAN and PoE details, and filling a new saved session from a neighbor.
 
 ## Web interface
 
