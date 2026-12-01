@@ -70,7 +70,7 @@ It is also a command-line tool: `sshctl` lets you drive an open session from Pow
 ### Run it
 
 ```powershell
-cd ssh_rust
+cd ssh_smart_console
 npm install
 npm run dev
 ```
