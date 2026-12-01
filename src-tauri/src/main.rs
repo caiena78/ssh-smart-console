@@ -1484,6 +1484,7 @@ fn set_app_control(st: State<App>, on: bool) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
     let wants_text = matches!(args.first().map(String::as_str), Some("web" | "help" | "--help" | "-h" | "--version" | "-V")) || args.iter().any(|a| a == "--headless");
     #[cfg(windows)]
     if wants_text {

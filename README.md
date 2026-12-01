@@ -377,12 +377,6 @@ In the window, **Load this starting point** replaces the editor's rules with *Re
 
 **Sets of commands.** For a configuration change the AI sends the whole set in one call (`ssh_send_commands`, or text with line breaks), so you see **every line at once** in a single box, not one box per line. Edit any line, add or delete lines, then send. The lines are then typed one after another; if the device rejects a line (a response starting with `%`), the rest are not sent and the AI is told. Lines such as `terminal length 0` are **left out**.
 
-### Finding a device
-
-Ask Claude in the app something like "where is 10.20.30.40 plugged in?" or "find the device with MAC aabb.ccdd.eeee". It uses the **claude-network** MCP server (its `device-lookup` procedure and `cisco locate`, plus Ordr, ISE, Lansweeper and Catalyst Center to say what the device is) and tells you the **switch, port, VLAN and port status**. Then it asks whether you want to connect to that switch with an SSH session. If you say yes it opens the saved session for that switch (you approve in the app); if there isn't one it finds the management IP in NetBox and offers to add it. If the claude-network server can't be reached, it falls back to reading the address tables on the sessions you have open and following CDP uplinks. Everything it does is read-only.
-
-For this to work, the `claude` you start from the app must be able to see the claude-network server (it is added alongside the app's own server, not replaced), and you must be on the network that can reach it.
-
 ### Claude's instructions (the prompt file)
 
 The text Claude is given when you start it from the app (how to use your sessions, the app-control rules, how to find a device) is a normal file, **`prompt.md` in the config folder** (`%APPDATA%\dev.smartsshconsole.poc\` on Windows). It is created the first time from the built-in text and never overwritten after that, so your edits are safe. Change it from **View → Claude's instructions...**:
