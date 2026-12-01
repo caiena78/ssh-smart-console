@@ -1101,13 +1101,14 @@ Everything needed to build and run the app on a Mac that has nothing installed. 
    brew --version
    ```
 
-3. **Rust**, with `rustup` (the official installer; choose the default install when asked):
+3. **Rust** (the compiler and `cargo`), from Homebrew:
 
    ```bash
-   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-   source "$HOME/.cargo/env"
+   brew install rust
    rustc --version && cargo --version
    ```
+
+   This installs the current stable Rust, which is all the project needs, and `brew upgrade` keeps it up to date. (If you want to switch between Rust versions or add other build targets, install `rustup` instead: `brew install rustup`, then run `rustup-init`.)
 
 4. **Node.js** (the project was developed with v24; any recent version should do):
 
