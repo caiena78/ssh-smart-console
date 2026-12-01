@@ -1,5 +1,6 @@
 // Session core: one SSH shell channel or one serial console, feeding a vt100 screen that the UI and AI tools can
 // both read. Everything above the transport (capture, pager handling, prompt detection) is shared.
+use crate::hostkeys::{self, HostKeys};
 use russh::{client, keys, ChannelMsg, ChannelWriteHalf};
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
@@ -42,6 +43,12 @@ struct State {
     pager: bool,    // last line is a pager waiting for a key
 }
 
+/// How long the device may stay silent before a command counts as finished even though no prompt came back. A read-only command is
+/// quick, so a short wait is right. A command that changes something (`copy run start`, `write memory`) can sit silent for much longer
+/// while the device works, so it waits for the prompt and gives up on silence only after the long one.
+const QUIET: Duration = Duration::from_secs(3);
+const QUIET_LONG: Duration = Duration::from_secs(30);
+
 const CAPTURE_MAX: usize = 4 << 20; // shortcut: output beyond 4 MB per command is dropped, raise or stream if needed
 
 /// Replay captured bytes on a terminal tall enough to never scroll, so the AI gets the whole output as plain text.
@@ -53,12 +60,24 @@ fn render(bytes: &[u8], cols: NonZeroU16) -> String {
     p.screen().contents()
 }
 
-struct Handler;
+/// `keys` None = the user turned host key checking off. `why` carries the reason a key was refused out of the handler, whose
+/// own error type cannot hold text.
+struct Handler {
+    keys: Option<HostKeys>,
+    why: Arc<Mutex<String>>,
+}
 impl client::Handler for Handler {
     type Error = russh::Error;
-    // shortcut: accepts any host key (no known_hosts check), add pinning before non-lab use.
-    async fn check_server_key(&mut self, _: &russh::keys::PublicKeyOrCertificate) -> Result<bool, Self::Error> {
-        Ok(true)
+    async fn check_server_key(&mut self, key: &russh::keys::PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        let Some(k) = &self.keys else { return Ok(true) };
+        let fp = match key {
+            russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } => key.fingerprint(russh::keys::HashAlg::Sha256),
+            russh::keys::PublicKeyOrCertificate::Certificate(c) => c.public_key().fingerprint(russh::keys::HashAlg::Sha256),
+        };
+        match hostkeys::check(&k.file, &k.id, &fp.to_string()) {
+            Ok(()) => Ok(true),
+            Err(e) => { *self.why.lock().unwrap() = e; Ok(false) }
+        }
     }
 }
 
@@ -125,14 +144,17 @@ fn preferred_with_legacy() -> russh::Preferred {
 impl Session {
     /// `on_data` receives every raw chunk from the server (the UI uses it to feed its terminal pane).
     pub async fn connect(
-        host: &str, port: u16, user: &str, auth: Auth, rows: u16, cols: u16,
+        host: &str, port: u16, user: &str, auth: Auth, rows: u16, cols: u16, keys: Option<HostKeys>,
         on_data: impl Fn(&[u8]) + Send + 'static,
         on_close: impl FnOnce() + Send + 'static,
     ) -> Result<Self, Err> {
         let (Some(r), Some(c)) = (NonZeroU16::new(rows), NonZeroU16::new(cols)) else {
             return Err("terminal size must be non-zero".into());
         };
-        let mut h = client::connect(Arc::new(client::Config { preferred: preferred_with_legacy(), ..Default::default() }), (host, port), Handler).await?;
+        let why = Arc::new(Mutex::new(String::new()));
+        let mut h = client::connect(Arc::new(client::Config { preferred: preferred_with_legacy(), ..Default::default() }), (host, port), Handler { keys, why: why.clone() })
+            .await
+            .map_err(|e| -> Err { let w = why.lock().unwrap().clone(); if w.is_empty() { e.into() } else { w.into() } })?;
         let res = match auth {
             // shortcut: RSA keys fall back to SHA-1 signatures; use best_supported_rsa_hash if a switch needs RSA.
             Auth::Key { path, passphrase } => {
@@ -272,7 +294,7 @@ impl Session {
     }
 
     /// Type a command + Enter and wait until it is done (see `wait_done`). Caller must hold run_lock.
-    async fn exec(&self, cmd: &str, max: Duration) -> Result<(), Err> {
+    async fn exec(&self, cmd: &str, max: Duration, quiet: Duration) -> Result<(), Err> {
         // Don't type ahead into a busy shell: msys bash (and some devices) drop input typed before the prompt.
         let ready = Instant::now();
         while ready.elapsed() < Duration::from_secs(10) {
@@ -292,7 +314,7 @@ impl Session {
             g.total
         };
         self.send(&format!("{cmd}\r")).await?;
-        self.wait_done(before, max).await;
+        self.wait_done(before, max, quiet).await;
         Ok(())
     }
 
@@ -309,18 +331,17 @@ impl Session {
     }
 
     /// Done = the device has replied (bytes arrived since `before`), the last screen line looks like a prompt,
-    /// and output paused 250 ms. Fallback: 3 s of total silence, or `max`.
+    /// and output paused 250 ms. Fallback: `quiet` of total silence, or `max`.
     /// If output stops at a pager prompt (--More--) press space and keep going, whether or not the pager
-    /// was turned off beforehand. shortcut: a command that prints nothing for 3 s without ending in a prompt
-    /// char returns early.
-    async fn wait_done(&self, before: u64, max: Duration) {
+    /// was turned off beforehand.
+    async fn wait_done(&self, before: u64, max: Duration, quiet: Duration) {
         let start = Instant::now();
         while start.elapsed() < max {
             let s = self.state();
             if s.pager && s.idle >= Duration::from_millis(500) {
                 let _ = self.send(" ").await;
                 self.touch();
-            } else if (s.total > before && s.prompt && s.idle >= Duration::from_millis(250)) || s.idle >= Duration::from_secs(3) {
+            } else if (s.total > before && s.prompt && s.idle >= Duration::from_millis(250)) || s.idle >= quiet {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -329,20 +350,32 @@ impl Session {
 
     /// Run `cmd` and return everything it printed. `pager_off` / `pager_on` (skipped when empty) are typed
     /// before and after, so long output isn't paged; they are the app's own commands, not the AI's.
+    /// shortcut: a command that prints nothing for 3 s without ending in a prompt char returns early; use `run_patient` for a
+    /// command that changes something.
     pub async fn run(&self, cmd: &str, pager_off: &str, pager_on: &str, max: Duration) -> Result<String, Err> {
+        self.run_with(cmd, pager_off, pager_on, max, QUIET).await
+    }
+
+    /// Like `run`, for a command that changes something and may stay silent while the device works: it is finished when the prompt
+    /// comes back, or after 30 s of silence, or at `max`.
+    pub async fn run_patient(&self, cmd: &str, pager_off: &str, pager_on: &str, max: Duration) -> Result<String, Err> {
+        self.run_with(cmd, pager_off, pager_on, max, QUIET_LONG).await
+    }
+
+    async fn run_with(&self, cmd: &str, pager_off: &str, pager_on: &str, max: Duration, quiet: Duration) -> Result<String, Err> {
         let _one_at_a_time = self.run_lock.lock().await;
         let pager_max = Duration::from_secs(5);
         if !pager_off.is_empty() {
-            self.exec(pager_off, pager_max).await?;
+            self.exec(pager_off, pager_max, QUIET).await?;
         }
         self.screen.lock().unwrap().capture = Some(Vec::new());
-        let sent = self.exec(cmd, max).await;
+        let sent = self.exec(cmd, max, quiet).await;
         let (bytes, cols) = {
             let mut g = self.screen.lock().unwrap();
             (g.capture.take().unwrap_or_default(), g.parser.screen().size().1)
         };
         if !pager_on.is_empty() {
-            let _ = self.exec(pager_on, pager_max).await; // always try to restore the pager
+            let _ = self.exec(pager_on, pager_max, QUIET).await; // always try to restore the pager
         }
         sent?;
         Ok(render(&bytes, cols))
@@ -447,6 +480,10 @@ mod console_tests {
                     let _ = out.send(b"\n".to_vec());
                     match line.as_str() {
                         "show version" => { let _ = out.send(b"Fake IOS 1.0\r\nuptime 3 days\r\n".to_vec()); }
+                        "write memory" => { // silent while it works, for longer than the short wait
+                            std::thread::sleep(Duration::from_secs(4));
+                            let _ = out.send(b"[OK]\r\n".to_vec());
+                        }
                         "show long" => {
                             for page in 1..=3 {
                                 let text: String = (1..=5).map(|i| format!("p{page}-line{i}\r\n")).collect();
@@ -504,6 +541,16 @@ mod console_tests {
         assert!(out.contains("Fake IOS 1.0") && out.contains("uptime 3 days"), "{out}");
         let bad = s.run("bogus", "", "", Duration::from_secs(5)).await.unwrap();
         assert!(bad.contains("% Invalid input"), "{bad}");
+    }
+
+    #[tokio::test]
+    async fn a_command_that_changes_something_waits_through_a_silent_stretch_for_the_prompt() {
+        let (s, _, _) = session();
+        assert!(s.wait_for("router#", Duration::from_secs(3)).await);
+        let out = s.run_patient("write memory", "", "", Duration::from_secs(20)).await.unwrap();
+        assert!(out.contains("[OK]"), "returned before the device finished:\n{out}");
+        let after = s.run("show version", "", "", Duration::from_secs(5)).await.unwrap();
+        assert!(after.contains("Fake IOS 1.0") && !after.contains("[OK]"), "the next command starts clean:\n{after}");
     }
 
     #[tokio::test]

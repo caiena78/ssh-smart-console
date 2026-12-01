@@ -95,7 +95,7 @@ The first run compiles everything, which takes several minutes. Later runs take 
 ```
  File  Vault  View  Help                                   <- menu bar
 +-------------+--------------------------------------------------+
-| Sessions    | [tab] [tab] [+]                 Policy [3 rules · else confirm]
+| Sessions    | [tab] [tab] [+]                 Policy [4 rules · else confirm]
 | (folders,   |--------------------------------------------------|
 |  search)    |  SSH session (the active tab)                    |
 |             |                                                  |
@@ -358,10 +358,11 @@ Case and runs of spaces are ignored. A **TAB** is not a space (a device treats i
 |---|---|---|---|---|
 | 1 | block | regex `[\x00-\x08\x0B-\x1F\x7F-\x9F]` | all | Control characters could hide what is really sent; the box cannot show them. |
 | 2 | block | pattern `*{{secret:*` | AI | The app fills in secrets only when you paste: the AI sends commands with placeholders through `propose_commands`. |
-| 3 | allow | regex `^(show\|display\|ping)\b[^;&`$<>\x00-\x1F\x7F-\x9F]*$` | all | The old read-only check: `show`, `display` and `ping` with nothing that chains, redirects or substitutes. A pipe is fine (`show run \| include vlan`). |
+| 3 | confirm (*Read-only*: block) | regex `\|\s*(a\|ap\w*\|red\w*\|te\w*\|sav\w*)\b` | all | A pipe that writes the output to a file or URL: `show run \| redirect tftp://host/x`, `\| append flash:x`, `\| tee x`, Junos `\| save x`. These start with `show`, so without this rule they would run unasked and could copy a config to another host. Abbreviations (`\| redir`, `\| app`) are matched too. Reading pipes (`\| include`, `\| begin`, `\| section`, `\| exclude`, `\| count`) are unaffected. |
+| 4 | allow | regex `^(show\|display\|ping)\b[^;&`$<>\x00-\x1F\x7F-\x9F]*$` | all | The old read-only check: `show`, `display` and `ping` with nothing that chains, redirects or substitutes. A reading pipe is fine (`show run \| include vlan`). |
 | | **default** | | | **Review**: confirm. *Read-only*: block. *Read/write*: allow. |
 
-In the window, **Load this starting point** replaces the editor's rules with *Review*, *Read-only* or *Read/write* (nothing is saved until **Save**). Rule 1 is in all three: control characters are always refused. The old behaviour is reproduced exactly: a test checks the starting rules against the old read-only check on a list of tricky lines.
+In the window, **Load this starting point** replaces the editor's rules with *Review*, *Read-only* or *Read/write* (nothing is saved until **Save**). Rule 1 is in all three: control characters are always refused. Rule 3 is also in all three, and *Read-only* refuses a writing pipe instead of asking. The old read-only check is reproduced exactly, except that writing pipes are now asked about: a test checks the starting rules against the old read-only check on a list of tricky lines. A policy you saved before this rule existed does not have it; press **Load this starting point** again, or add the rule yourself.
 
 **Where it applies.** Everything the **AI** sends (`ssh_send`, `ssh_send_commands`, `sshctl send`, the MCP tools); the commands a **plugin** builds (checked when it builds them: a blocked line stops the plugin with the rule shown; and again when you paste from its review box, after your edits); and what the AI proposes with `propose_commands` when you paste it. **Not governed:** what you type or paste into a terminal yourself.
 
@@ -843,9 +844,9 @@ Ask the Claude in the app for a plugin ("make a plugin that sets NTP servers fro
 A small TFTP server is built in, so a switch or router can `copy` its config or a code image to or from this computer.
 
 - **Off by default.** It never starts by itself, not even if it was on last time. Turn it on and off under **View → TFTP server...**, where you also pick the folder (default: a `tftp` folder in the settings folder) and the UDP port (default 69).
-- **One flat folder.** Files are served by plain name; names with a path (`../x`, `a/b`) are refused. A file a device writes replaces one of the same name, up to 4 GiB.
+- **One flat folder.** Files are served by plain name; names with a path (`../x`, `a/b`) are refused. A file a device writes replaces one of the same name, up to 4 GiB, but only when the whole file has arrived: it is written to a temporary `name.<port>.part` file first, so an upload that fails or is cut off leaves the existing file alone. (If the app is stopped in the middle of an upload, a stray `.part` file can stay behind; delete it.)
 - **Claude can see it, not change it.** `app_control tftp_status` (or `sshctl app tftp_status`) says whether it is on, the port, the folder, the files in it, and the address each open session should use to reach this computer. Claude then sends the device's own copy command with `ssh_send`, for example `copy running-config tftp://10.1.1.9/core-1.cfg` or `copy tftp://10.1.1.9/image.bin flash:`, under your normal policy. If it is off, Claude says so and asks you. It cannot be turned on from the web interface either.
-- **No login.** TFTP has none: while it is on, anything that can reach the port can read and replace the files in the folder. Turn it off when you are done, and allow UDP on the port in the firewall only where needed.
+- **No login, so it checks who is asking.** TFTP has no login, so while it is on only these source addresses are served: this computer, the **devices of your open sessions** (the address each session connects to; a host name is looked up), and any addresses or ranges you list under **Also allow these addresses** (for example `10.1.2.0/24, 10.5.0.9`; `0.0.0.0/0` allows every address). Anyone else gets a TFTP "Access violation" error and nothing is read or written. A device that sends TFTP from a different address than you SSH to (a loopback or source interface) must be listed. An allowed device can still read and replace the files in the folder, so turn it off when you are done, and allow UDP on the port in the firewall only where needed.
 
 ## Neighbor discovery (CDP / LLDP)
 
@@ -1012,7 +1013,8 @@ These use Ctrl on every system, including macOS. They are available everywhere i
 |---|---|
 | `config.json` (sessions and settings, **no secrets**) | Windows: `%APPDATA%\dev.smartsshconsole.poc\` · macOS: `~/Library/Application Support/dev.smartsshconsole.poc/` · Linux: `~/.config/dev.smartsshconsole.poc/` |
 | `vault.json` (encrypted) | The same folder |
-| `config.bak`, `vault.bak` | The same folder: the previous version, kept after each save |
+| `known_hosts.json` | The same folder: the SSH host key fingerprint of each device you have connected to |
+| `config.bak`, `vault.bak` | The same folder: the previous version, kept after each save. `vault.bak` is locked with the password it had when saved, so **changing the vault password deletes it**. A login you delete from the vault stays readable in `vault.bak` until the next save replaces it, and in any backup you made yourself with **Vault → Back up**. |
 
 The macOS and Linux locations are the standard ones Tauri uses; only the Windows one has been checked on a running system.
 
@@ -1032,7 +1034,8 @@ On first run with config files, any sessions saved by earlier versions in the br
 Read these before using it on real equipment.
 
 - **Old SSH algorithms are allowed as a last resort.** Older switches that only offer `diffie-hellman-group14-sha1` (or `group1-sha1`), AES-CBC ciphers or `hmac-sha1` would fail with "No common Kex algorithm". The app lists these after the modern ones, so a current device still negotiates the strong choices and only an old device falls back. It applies to every host. Devices that only speak 3DES or `ssh-dss` still will not connect.
-- **SSH host keys are not verified.** The app accepts any server key. That means it cannot tell if something is impersonating a device. Pinning or known-hosts checking is planned and is the most important thing to add before real use.
+- **SSH host keys are checked, by default.** The first time you connect to a device, the app saves its key's fingerprint in `known_hosts.json` (next to `config.json`). Every later connection must present the same key, or it is refused before any password is sent. If a device was replaced or reset, the app shows the old and new fingerprints and asks before it forgets the old key. The very first connection to a device is trusted on sight (like OpenSSH's `accept-new`), so it cannot tell a fake from the real device that one time. You can turn the check off under **Terminal shell → Check SSH host keys**, which goes back to accepting any key.
+- **A plugin is trusted code, not a sandbox.** It is a Python script that runs as you. The app keeps secrets out of everything it hands the plugin: the request carries placeholders instead of passwords, and the plugin starts with an almost empty environment (only `PATH`, the temp and home folder variables and the few others Python needs), so `VAULT_TOKEN`, cloud keys and similar variables are not passed on. It cannot stop a plugin from reading files you can read, such as a `~/.vault-token` left by the `vault` command. Read a plugin's code before you approve it, especially one the AI wrote.
 - **The local AI server requires a token**, but any program that can read your user's files or environment can get it (it is in the generated MCP config in your temp folder). It listens on your own machine only.
 - **A confirmation shows you what it was asked to run, not what it will do.** A command you confirm runs on the device with your login. The AI cannot send anything the policy does not allow or you did not confirm, but it can ask for something harmful, so read the box.
 - **A policy is a guardrail, not a wall.** It matches the text of a line. A device's own abbreviations (`conf t`, `sh run`, `rel`) are different text, so a list of things to block can be walked around; prefer rules that allow what you want and a default that confirms or blocks the rest. Treat "allow everything" as access to the device.
@@ -1043,7 +1046,7 @@ Read these before using it on real equipment.
 - **The vault is only as strong as your master password.** See [the vault section](#the-vault).
 - **Keys and passphrases.** A key protected by a passphrase needs a saved login that holds the passphrase. RSA keys sign with SHA-1 by default, which some modern devices reject.
 - **Legacy devices.** Older switches that only offer old key-exchange or cipher algorithms may fail to connect. This has not been tested against real switches.
-- **Prompt detection is a heuristic.** A command is "finished" when the last line ends in `#`, `>`, `$` or `%` and output has paused (or after 3 seconds of silence, or the time limit). Unusual prompts, or commands that stay silent for several seconds, can return early.
+- **Prompt detection is a heuristic.** A command is "finished" when the last line ends in `#`, `>`, `$` or `%` and output has paused (or after silence, or the time limit). For read-only commands (`show`, `display`, `ping`) the silence limit is 3 seconds, so a read-only command that stays silent that long can return early. A command that changes something (such as `copy run start` or `write memory`) waits for the prompt instead, up to 30 seconds of silence and at least a minute in total, so the next line of a set is not typed while the device is still busy. An unusual prompt that does not end in one of those characters makes such a command wait for the full 30 seconds of silence.
 - **Output over 4 MB** from a single command is truncated.
 - **The AI server port is fixed at 8765.** Only one copy of the app can run at a time.
 - **Only Windows has been tested.** Serial consoles have **not been tried on real hardware at all**. The session logic is tested against a simulated device, but opening a real port, a real break, and your adapter's driver are untested.
@@ -1229,6 +1232,13 @@ There are **136 Rust tests** (the vault's cryptography, shell handling, the poli
 | `src-tauri/src/policy.rs` | The policy: rules, matching (glob and regex), the three starting presets |
 | `src-tauri/src/netbox.rs` | The read-only NetBox client: fetches devices and sites, follows paging, and flattens them into simple records |
 | `src-tauri/src/vault.rs` | The encrypted vault |
+| `src-tauri/src/vault_cmds.rs` | The vault's commands: create, unlock, lock, change password, saved logins, NetBox address and token, backup, auto-lock |
+| `src-tauri/src/secrets.rs` | `{{secret:...}}` placeholders: what a plugin is shown, what the app fills in when you paste, and what you typed into a plugin's form |
+| `src-tauri/src/hashicorp.rs` | The HashiCorp Vault client: sign-in with the `vault` CLI and reading secrets |
+| `src-tauri/src/secret_cmds.rs` | The commands for secrets: HashiCorp sign-in, filling in placeholders, the local copies in the vault |
+| `src-tauri/src/plugin_cmds.rs` | The plugin commands: list, run, read, write, remove (the plugin files and the Python runner are `plugins.rs`) |
+| `src-tauri/src/remote_cmds.rs` | The remote-server commands: look at a certificate, open a server's sessions in a window (the connection is `remote.rs`) |
+| `src-tauri/src/hostkeys.rs` | The remembered SSH host keys (`known_hosts.json`) |
 | `src-tauri/src/serial.rs` | Serial ports: listing, line settings, opening one, and error messages |
 | `src-tauri/src/shell.rs` | Default shell per OS and how to run a command in each kind of shell |
 | `src-tauri/src/bin/sshctl.rs` | The command-line tool |
@@ -1283,7 +1293,6 @@ cargo run --example ssh_cli -- 127.0.0.1 2222 <user> <path-to-client_key>
 - **Serial extras:** logging a console to a file, signing in automatically at the login prompt, DTR/RTS control, and choosing what the Backspace key sends
 - **A discovery file** so `sshctl` works from a terminal that was not started by the app (today it needs `SSH_CLAUDE_TOKEN`)
 - **`sshctl` improvements:** output without the echoed command and prompt, `--timeout`, a command file as input, running one command on several devices, a PowerShell module with tab completion, and an `attach` mode
-- **SSH host key verification**
 - **Importing SecureCRT sessions**
 - **Split terminals**, and drag-to-reorder for tabs
 - **Testing on macOS and Linux**, and an installer

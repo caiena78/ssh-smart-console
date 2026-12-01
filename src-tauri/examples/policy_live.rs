@@ -3,6 +3,12 @@
 // The "user" at the confirm box is simulated: the emitter answers each review_command by sending what it is told to.
 #[path = "../src/ssh.rs"]
 mod ssh;
+#[path = "../src/hostkeys.rs"]
+#[allow(dead_code)]
+mod hostkeys;
+#[path = "../src/vault.rs"]
+#[allow(dead_code)]
+mod vault;
 #[path = "../src/bridge.rs"]
 mod bridge;
 #[path = "../src/policy.rs"]
@@ -20,7 +26,7 @@ async fn main() {
         eprintln!("usage: policy_live <host> <port> <user> <keyfile>");
         std::process::exit(2);
     }
-    let s = ssh::Session::connect(&a[1], a[2].parse().unwrap(), &a[3], ssh::Auth::Key { path: a[4].clone(), passphrase: None }, 40, 120, |_| {}, || {}).await.expect("connect");
+    let s = ssh::Session::connect(&a[1], a[2].parse().unwrap(), &a[3], ssh::Auth::Key { path: a[4].clone(), passphrase: None }, 40, 120, None, |_| {}, || {}).await.expect("connect");
     s.wait_for("$", Duration::from_secs(20)).await;
     let hub = Arc::new(mcp::Hub::new("t".into()));
     let id = hub.alloc_id();

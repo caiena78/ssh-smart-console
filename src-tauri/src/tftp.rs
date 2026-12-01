@@ -4,7 +4,7 @@
 // One flat folder: names with a path in them are refused, so nothing outside the folder is reachable. TFTP has no login,
 // so anything that can reach the port can read and overwrite the files in that folder while the server is on.
 use serde_json::{json, Value};
-use std::{path::{Path, PathBuf}, sync::Mutex, time::Duration};
+use std::{net::IpAddr, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::UdpSocket, task::{JoinHandle, JoinSet}};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -14,11 +14,28 @@ const MAX_TRANSFERS: usize = 8;
 
 type Fail = (u16, String); // TFTP error code and text
 
+/// Who may use the server: asked with the address a request came from. TFTP has no login, so this is the only gate.
+pub type Allow = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
+
+/// Does `host` (an address or a name) stand for `ip`? A name is looked up, which can take a moment: call this off the async threads.
+pub fn resolves_to(host: &str, ip: IpAddr) -> bool {
+    use std::net::ToSocketAddrs;
+    match host.parse::<IpAddr>() {
+        Ok(h) => h.to_canonical() == ip,
+        Err(_) => (host, 0).to_socket_addrs().is_ok_and(|mut a| a.any(|s| s.ip().to_canonical() == ip)),
+    }
+}
+
+#[cfg(test)]
+pub fn anyone() -> Allow {
+    Arc::new(|_| true)
+}
+
 #[derive(Default)]
 pub struct Tftp(Mutex<Option<(u16, PathBuf, JoinHandle<()>)>>);
 
 impl Tftp {
-    pub async fn start(&self, dir: PathBuf, port: u16) -> Result<(), String> {
+    pub async fn start(&self, dir: PathBuf, port: u16, allow: Allow) -> Result<(), String> {
         if self.0.lock().unwrap().is_some() {
             return Err("The TFTP server is already on.".into());
         }
@@ -26,7 +43,7 @@ impl Tftp {
         let sock = UdpSocket::bind(("0.0.0.0", port)).await
             .map_err(|e| format!("Could not listen on UDP port {port}: {e}. (Another TFTP server may be running, or the port needs more rights.)"))?;
         let port = sock.local_addr().map_err(|e| e.to_string())?.port();
-        let task = tokio::spawn(listen(sock, dir.clone()));
+        let task = tokio::spawn(listen(sock, dir.clone(), allow));
         *self.0.lock().unwrap() = Some((port, dir, task));
         Ok(())
     }
@@ -87,7 +104,7 @@ fn is(p: &[u8], op: u8, n: u16) -> bool {
     p.len() >= 4 && p[0] == 0 && p[1] == op && p[2..4] == n.to_be_bytes()
 }
 
-async fn listen(sock: UdpSocket, dir: PathBuf) {
+async fn listen(sock: UdpSocket, dir: PathBuf, allow: Allow) {
     let mut set = JoinSet::new(); // dropped (so every transfer ends) when this task is aborted
     let mut buf = [0u8; 1024];
     loop {
@@ -97,20 +114,23 @@ async fn listen(sock: UdpSocket, dir: PathBuf) {
         if set.len() >= MAX_TRANSFERS {
             continue;
         }
-        let dir = dir.clone();
+        let (dir, allow) = (dir.clone(), allow.clone());
         set.spawn(async move {
             let Ok(s) = UdpSocket::bind("0.0.0.0:0").await else { return };
             if s.connect(peer).await.is_err() {
                 return;
             }
-            let (path, result) = match safe_path(&dir, &req.name) {
-                Ok(p) => { let r = transfer(&s, &req, &p).await; (Some(p), r) }
-                Err(e) => (None, Err(e)),
+            // shortcut: a stranger's request holds one of the MAX_TRANSFERS slots while its address is checked (a host name is looked up)
+            let ip = peer.ip().to_canonical();
+            if !tokio::task::spawn_blocking(move || allow(ip)).await.unwrap_or(false) {
+                let _ = s.send(&err_pkt(2, "Access violation: this address is not allowed to use the TFTP server")).await;
+                return;
+            }
+            let result = match safe_path(&dir, &req.name) {
+                Ok(p) => transfer(&s, &req, &p).await,
+                Err(e) => Err(e),
             };
             if let Err((code, msg)) = result {
-                if let (Some(p), true) = (path, req.write) {
-                    let _ = tokio::fs::remove_file(p).await; // no half-written file is left behind
-                }
                 let _ = s.send(&err_pkt(code, &msg)).await;
             }
         });
@@ -195,7 +215,19 @@ async fn send(sock: &UdpSocket, path: &Path, blk: usize, mut oack: Vec<(&str, St
 
 /// The device writes a file (put / copy running-config tftp:). An existing file of that name is replaced.
 async fn receive(sock: &UdpSocket, path: &Path, blk: usize, oack: Vec<(&str, String)>, buf: &mut [u8]) -> Result<(), Fail> {
-    let mut f = tokio::fs::File::create(path).await.map_err(|e| (2, e.to_string()))?;
+    // The data goes to a .part file that replaces the real one only when the whole file has arrived, so a transfer that fails (or is
+    // faked with a write request and an error) never destroys the good copy already there. The local port keeps two uploads of one name apart.
+    let port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+    let part = path.with_file_name(format!("{}.{port}.part", path.file_name().unwrap_or_default().to_string_lossy()));
+    let r = receive_into(sock, &part, path, blk, oack, buf).await;
+    if r.is_err() {
+        let _ = tokio::fs::remove_file(&part).await;
+    }
+    r
+}
+
+async fn receive_into(sock: &UdpSocket, part: &Path, path: &Path, blk: usize, oack: Vec<(&str, String)>, buf: &mut [u8]) -> Result<(), Fail> {
+    let mut f = tokio::fs::File::create(part).await.map_err(|e| (2, e.to_string()))?;
     let first = if oack.is_empty() { ack(0) } else { oack_pkt(&oack) };
     let mut n: u16 = 1;
     let mut got = exchange(sock, &first, buf, |p| p.len() >= 4 && p[..2] == [0, 3] && p[2..4] == 1u16.to_be_bytes()).await?;
@@ -208,6 +240,8 @@ async fn receive(sock: &UdpSocket, path: &Path, blk: usize, oack: Vec<(&str, Str
         f.write_all(&buf[4..got]).await.map_err(|e| (3, e.to_string()))?;
         if got - 4 < blk {
             f.flush().await.map_err(io)?;
+            drop(f);
+            tokio::fs::rename(part, path).await.map_err(io)?; // before the last ACK, so the device is told "done" only when it is
             let _ = sock.send(&ack(n)).await; // the last ACK is not waited for
             return Ok(());
         }
@@ -244,7 +278,7 @@ mod tests {
     async fn a_device_can_put_then_get_a_file_and_cannot_leave_the_folder() {
         let dir = std::env::temp_dir().join(format!("ssh-claude-tftp-test-{}", std::process::id()));
         let t = Tftp::default();
-        t.start(dir.clone(), 0).await.unwrap();
+        t.start(dir.clone(), 0, anyone()).await.unwrap();
         let server = format!("127.0.0.1:{}", t.status()["port"]);
         let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
@@ -268,6 +302,66 @@ mod tests {
 
         t.stop();
         assert_eq!(t.status(), json!({"on": false}));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_host_stands_for_its_address() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(resolves_to("10.1.2.3", ip("10.1.2.3")) && !resolves_to("10.1.2.3", ip("10.1.2.4")));
+        assert!(resolves_to("::ffff:10.1.2.3", ip("10.1.2.3")), "an IPv4 address that arrives mapped into IPv6 is still that address");
+        assert!(resolves_to("127.0.0.1", ip("127.0.0.1")) && !resolves_to("no such host.invalid", ip("10.1.2.3")));
+    }
+
+    #[tokio::test]
+    async fn an_address_that_is_not_allowed_is_refused_and_nothing_is_written() {
+        let dir = std::env::temp_dir().join(format!("ssh-claude-tftp-deny-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let t = Tftp::default();
+        let allow: Allow = Arc::new(|ip| ip != "127.0.0.1".parse::<IpAddr>().unwrap()); // the test client is the stranger
+        t.start(dir.clone(), 0, allow).await.unwrap();
+        std::fs::write(dir.join("a.cfg"), b"secret config").unwrap();
+        let server = format!("127.0.0.1:{}", t.status()["port"]);
+        let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        assert_eq!(get(&c, &server, b"\0\x01a.cfg\0octet\0").await.0[..4], [0, 5, 0, 2], "a read is refused");
+        assert_eq!(get(&c, &server, b"\0\x02b.cfg\0octet\0").await.0[..4], [0, 5, 0, 2], "a write is refused");
+        assert!(!dir.join("b.cfg").exists());
+        t.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_fails_leaves_the_file_that_was_there_and_no_part_file() {
+        let dir = std::env::temp_dir().join(format!("ssh-claude-tftp-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let t = Tftp::default();
+        t.start(dir.clone(), 0, anyone()).await.unwrap();
+        std::fs::write(dir.join("core.cfg"), b"yesterday's good backup").unwrap();
+        let server = format!("127.0.0.1:{}", t.status()["port"]);
+        let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        // a write request, one full block, then the device gives up: the old file must survive
+        let (a, peer) = get(&c, &server, b" core.cfg octet ").await;
+        assert_eq!(a, ack(0));
+        let mut data = b"  ".to_vec();
+        data.extend_from_slice(&[b'x'; 512]);
+        let (a, _) = get(&c, &peer.to_string(), &data).await;
+        assert_eq!(a, ack(1));
+        let (e, _) = get(&c, &peer.to_string(), b"   stop ").await; // the device's ERROR; the server answers with its own
+        assert_eq!(e[..2], [0, 5]);
+        assert_eq!(std::fs::read(dir.join("core.cfg")).unwrap(), b"yesterday's good backup");
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["core.cfg"], "no .part file is left behind");
+
+        // and a finished upload replaces it
+        let (a, peer) = get(&c, &server, b" core.cfg octet ").await;
+        assert_eq!(a, ack(0));
+        c.send_to(b"  new", peer).await.unwrap();
+        let mut b = [0u8; 16];
+        c.recv_from(&mut b).await.unwrap();
+        assert_eq!(std::fs::read(dir.join("core.cfg")).unwrap(), b"new");
+
+        t.stop();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

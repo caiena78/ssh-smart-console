@@ -352,7 +352,7 @@
   const save = (k, v) => { try { localStorage.setItem(KP + k, JSON.stringify(v)); } catch {} };
 
   // ---------- shells: the OS default unless the user picked another ----------
-  const settings = Object.assign({ shell: "", startDir: "", claudeDir: "", startup: "last", promptPath: "", fontSize: 14, showDesc: true, logDir: "", pasteConfirm: "multi", pasteDelay: 5, pasteUseDelay: false, idleLock: 15, hc: {} }, load("settings", {})); // replaced by the config file once it loads
+  const settings = Object.assign({ shell: "", startDir: "", claudeDir: "", startup: "last", promptPath: "", fontSize: 14, showDesc: true, logDir: "", pasteConfirm: "multi", pasteDelay: 5, pasteUseDelay: false, idleLock: 15, verifyHostKeys: true, hc: {} }, load("settings", {})); // replaced by the config file once it loads
   let shellInfo = { default: "", list: [], os: "" };
   const LABELS = { powershell: "PowerShell", pwsh: "PowerShell 7", cmd: "Command Prompt" };
   const labelFor = p => LABELS[(p || "").split(/[\\/]/).pop().replace(/\.exe$/i, "").toLowerCase()] || (p || "").split(/[\\/]/).pop().replace(/\.exe$/i, "") || "shell";
@@ -672,10 +672,23 @@
       flush(sshPending, r.id, t.term);
       activate(r.id);
     } catch (err) {
-      toast(serial ? String(err) : `Could not connect to ${cfg.host}: ${err}`, "error"); // the serial error already names the port
       t.term.dispose(); el.remove();
+      if (!serial && String(err).includes("host key has changed") && await replaceHostKey(cfg, err)) return connectInner(cfg, pw);
+      toast(serial ? String(err) : `Could not connect to ${cfg.host}: ${err}`, "error"); // the serial error already names the port
       if (activeSsh !== null) activate(activeSsh); else renderTabs();
     }
+  }
+
+  // A device answered with a different key than the one saved. Nothing was sent to it. Ask before trusting the new key.
+  async function replaceHostKey(cfg, err) {
+    let ok = false;
+    await modal({
+      title: `The key of ${cfg.host} has changed`,
+      body: h("div", { class: "form" }, h("pre", { style: "white-space:pre-wrap;user-select:text" }, String(err).replace(/^Error:\s*/, ""))),
+      actions: [{ label: "Cancel" }, { label: "Forget the old key and connect", kind: "primary", onClick: () => { ok = true; } }],
+    });
+    if (ok) await invoke("ssh_forget_host_key", { host: cfg.host, port: +cfg.port || 22 });
+    return ok;
   }
 
   async function askPassword(cfg) {
@@ -1157,6 +1170,8 @@
     const ldir = h("input", { type: "text", value: settings.logDir || "", placeholder: "~/ssh-claude-logs" });
     const pasteSel = h("select", {}, h("option", { value: "multi" }, "Pastes of more than one line"), h("option", { value: "always" }, "Every paste"), h("option", { value: "never" }, "Never: paste straight in"));
     pasteSel.value = settings.pasteConfirm || "multi";
+    const hostKeySel = h("select", {}, h("option", { value: "on" }, "Yes (recommended)"), h("option", { value: "off" }, "No: accept any key"));
+    hostKeySel.value = settings.verifyHostKeys === false ? "off" : "on";
     const startupSel = h("select", {},
       h("option", { value: "last" }, "The same terminals as last time"),
       h("option", { value: "none" }, "No terminal"),
@@ -1174,9 +1189,10 @@
         field("Open when the app starts", startupSel, "The terminal that opens when you launch the app, or none. \"The same terminals as last time\" reopens each terminal that was open when you quit, with its command (Claude included), but not what was on its screen.", true),
         field("Claude folder", cdir, "Where Claude terminals start. Claude only remembers that you trust a folder when it is not your home folder, so this defaults to ~/ssh-claude (created for you).", true),
         field("Show the paste box for", pasteSel, "A box showing what is about to be pasted into an SSH tab, where you can edit it first.", true),
+        field("Check SSH host keys", hostKeySel, "Remembers each device's key the first time you connect and refuses the connection if the key changes later, so a fake device cannot get your password. Turn it off only for lab gear whose keys keep changing.", true),
         field("Log folder", ldir, "Where session logs go when a session's log file name is left empty.", true),
         field("Start folder", dir, "Where new terminals open. Leave empty for your home folder. If the folder does not exist, the home folder is used.", true)),
-      actions: [{ label: "Cancel" }, { label: "Save", kind: "primary", onClick: () => { settings.startup = startupSel.value; settings.claudeDir = cdir.value.trim(); settings.pasteConfirm = pasteSel.value; settings.logDir = ldir.value.trim(); settings.startDir = dir.value.trim(); settings.shell = input.value.trim(); saveConfig(); updateStatus(); } }],
+      actions: [{ label: "Cancel" }, { label: "Save", kind: "primary", onClick: () => { settings.startup = startupSel.value; settings.claudeDir = cdir.value.trim(); settings.pasteConfirm = pasteSel.value; settings.verifyHostKeys = hostKeySel.value !== "off"; settings.logDir = ldir.value.trim(); settings.startDir = dir.value.trim(); settings.shell = input.value.trim(); saveConfig(); updateStatus(); } }],
     });
   }
 
@@ -1241,17 +1257,19 @@
     let st = await invoke("tftp_status");
     const dir = h("input", { type: "text", value: settings.tftpDir || "", placeholder: "Default: the tftp folder in the settings folder" });
     const port = h("input", { type: "text", value: String(settings.tftpPort || 69) });
+    const allow = h("input", { type: "text", value: settings.tftpAllow || "", placeholder: "for example 10.1.2.0/24, 10.5.0.9" });
     await modal({
       title: "TFTP server",
       body: h("div", { class: "form" },
         h("p", {}, st.on ? `ON: listening on UDP port ${st.port}, folder ${st.dir}` : "OFF. It starts only when you turn it on, and never by itself."),
         field("Folder", dir, "Files are served from this one folder, by plain name. Used when you turn it on.", true),
         field("UDP port", port, "Devices expect 69. A port below 1024 may need extra rights on macOS and Linux.", true),
-        h("p", {}, "TFTP has no login: while it is on, anything that can reach this computer on that port can read and replace the files in the folder. Claude can see whether it is on, but only you can turn it on or off.")),
+        field("Also allow these addresses", allow, "TFTP has no login, so only this computer, the devices of your open sessions (the address you connect to) and the addresses or ranges listed here, separated by commas, may use it. A device that sends TFTP from another address than you connect to (a loopback or source interface) must be listed. 0.0.0.0/0 allows every address.", true),
+        h("p", {}, "While it is on, an allowed device can read and replace the files in the folder. Claude can see whether it is on, but only you can turn it on or off.")),
       actions: [{ label: "Close" }, { label: st.on ? "Turn off" : "Turn on", kind: "primary", onClick: async () => {
         try {
-          settings.tftpDir = dir.value.trim(); settings.tftpPort = Number(port.value) || 69; saveConfig();
-          st = await invoke("tftp_set", { enabled: !st.on, dir: settings.tftpDir, port: settings.tftpPort });
+          settings.tftpDir = dir.value.trim(); settings.tftpPort = Number(port.value) || 69; settings.tftpAllow = allow.value.trim(); saveConfig();
+          st = await invoke("tftp_set", { enabled: !st.on, dir: settings.tftpDir, port: settings.tftpPort, allow: settings.tftpAllow.split(/[\s,]+/).filter(Boolean) });
           toast(st.on ? `TFTP server is on (UDP port ${st.port}).` : "TFTP server is off.", "info");
         } catch (e) { toast(String(e), "error"); return false; }
       } }],

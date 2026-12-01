@@ -99,6 +99,12 @@ fn aad(kdf: &Kdf, tag: &str) -> Vec<u8> {
     format!("ssh-claude-vault|{VERSION}|argon2id|{}|{}|{}|{}|{tag}", kdf.m_kib, kdf.t, kdf.p, kdf.salt).into_bytes()
 }
 
+/// Compare two secrets (a token, a password hash) in the same time wherever they differ, so the answer cannot be guessed byte by byte
+/// from how long it takes.
+pub fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
 /// A random 128-bit id for a credential, as hex.
 pub fn new_id() -> String {
     let mut b = [0u8; 16];
@@ -218,7 +224,14 @@ impl Unlocked {
         let master = derive(new_password, &kdf)?;
         self.wrap = seal(&master, &aad(&kdf, "wrap"), &self.data_key[..])?;
         self.kdf = kdf;
-        self.save()
+        self.save()?;
+        // save() kept the file as it was as vault.bak, and the OLD password still opens that: remove it, or the change protects nothing
+        let bak = self.path.with_extension("bak");
+        match std::fs::remove_file(&bak) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("The password was changed, but {} could not be deleted: {e}. The old password still opens that file, so delete it yourself.", bak.display())),
+        }
     }
 }
 
@@ -333,8 +346,10 @@ mod tests {
         let mut v = create(&path, PW, FAST).unwrap();
         v.content.credentials.push(cred("a1"));
         v.save().unwrap();
+        assert!(path.with_extension("bak").exists(), "saving keeps a backup, locked with the current password");
         v.change_password("a brand new passphrase").unwrap();
         drop(v);
+        assert!(!path.with_extension("bak").exists(), "the backup is locked with the OLD password, so it must go");
         assert!(unlock(&path, PW).is_err(), "old password must stop working");
         let v = unlock(&path, "a brand new passphrase").unwrap();
         assert_eq!(v.content.credentials[0].password, "hunter2-secret");

@@ -1,12 +1,18 @@
 // Phase 1 check: cargo run --example ssh_cli -- <host> <port> <user> <keyfile>
 #[path = "../src/ssh.rs"]
 mod ssh;
+#[path = "../src/hostkeys.rs"]
+#[allow(dead_code)]
+mod hostkeys;
+#[path = "../src/vault.rs"]
+#[allow(dead_code)]
+mod vault;
 use std::time::Duration;
 
 #[tokio::main]
 async fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let s = ssh::Session::connect(&a[1], a[2].parse().unwrap(), &a[3], ssh::Auth::Key { path: a[4].clone(), passphrase: None }, 40, 120, |_| {}, || {})
+    let s = ssh::Session::connect(&a[1], a[2].parse().unwrap(), &a[3], ssh::Auth::Key { path: a[4].clone(), passphrase: None }, 40, 120, None, |_| {}, || {})
         .await
         .expect("connect");
     assert!(s.wait_for("$", Duration::from_secs(20)).await, "no shell prompt:\n{}", s.screen());

@@ -8,20 +8,26 @@
 mod bridge;
 mod cli;
 mod discovery;
+mod hashicorp;
+mod hostkeys;
 mod lock;
 mod log;
 mod mcp;
 mod netbox;
+mod plugin_cmds;
 mod plugins;
 mod policy;
 mod prompt;
 mod remote;
+mod remote_cmds;
+mod secret_cmds;
 mod secrets;
 mod serial;
 mod shell;
 mod ssh;
 mod tftp;
 mod vault;
+mod vault_cmds;
 mod web;
 
 use portable_pty::{native_pty_system, MasterPty, PtySize};
@@ -34,6 +40,11 @@ use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use zeroize::Zeroizing;
+
+use plugin_cmds::*;
+use remote_cmds::*;
+use secret_cmds::*;
+use vault_cmds::*;
 
 const PORT: u16 = 8765;
 
@@ -92,7 +103,7 @@ struct App {
     vault: Arc<Mutex<Option<vault::Unlocked>>>, // Some = unlocked; dropping it wipes the secrets from memory
     last_touch: Arc<Mutex<Instant>>,            // last vault use or user activity, for auto-lock
     idle_mins: Arc<AtomicU64>,                  // auto-lock after this many idle minutes; 0 = never
-    hc: Arc<Mutex<Option<secrets::HcSession>>>, // the HashiCorp Vault sign-in (memory only)
+    hc: Arc<Mutex<Option<hashicorp::HcSession>>>, // the HashiCorp Vault sign-in (memory only)
     typed: Arc<Mutex<secrets::Typed>>,          // what the user typed into plugin password fields (memory only)
     policy: Mutex<policy::Policy>,               // the saved policy (the hub holds it compiled)
     policy_problem: Mutex<Option<String>>,       // why the saved policy file was not used, if so
@@ -109,93 +120,6 @@ fn emit_all(app: &tauri::AppHandle, event: &str, payload: Value) {
 
 fn touch(st: &App) {
     *st.last_touch.lock().unwrap() = Instant::now();
-}
-
-/// Run `f` on the open vault, or fail with "locked". Counts as activity.
-fn with_vault<T>(st: &App, f: impl FnOnce(&mut vault::Unlocked) -> Result<T, String>) -> Result<T, String> {
-    let mut guard = st.vault.lock().unwrap();
-    let v = guard.as_mut().ok_or("The vault is locked.")?;
-    touch(st);
-    f(v)
-}
-
-/// Username and auth for a connection. A vault login, when chosen, overrides the typed username and password;
-/// the secret never leaves this process.
-fn resolve_login(st: &App, credential: &str, user: String, key: &str, password: String) -> Result<(String, ssh::Auth), String> {
-    if credential.is_empty() {
-        let auth = if key.is_empty() { ssh::Auth::Password(password) } else { ssh::Auth::Key { path: key.into(), passphrase: None } };
-        return Ok((user, auth));
-    }
-    with_vault(st, |v| login_from(&v.content, credential, key))
-}
-
-/// What a vault login means for one connection. Sessions hold only the login's id, so this runs on every connect and
-/// always sees the current username, password and passphrase: change the login once and every session using it follows.
-fn login_from(content: &vault::Content, credential: &str, key: &str) -> Result<(String, ssh::Auth), String> {
-    let c = content.credentials.iter().find(|c| c.id == credential).ok_or("That login is no longer in the vault.")?;
-    let auth = if key.is_empty() {
-        ssh::Auth::Password(c.password.clone())
-    } else {
-        ssh::Auth::Key { path: key.into(), passphrase: Some(c.passphrase.clone()).filter(|p| !p.is_empty()) }
-    };
-    Ok((c.username.clone(), auth))
-}
-
-#[cfg(test)]
-mod login_tests {
-    use super::*;
-
-    fn cred(id: &str, user: &str, pw: &str, pass: &str) -> vault::Credential {
-        vault::Credential { id: id.into(), name: "n".into(), username: user.into(), password: pw.into(), passphrase: pass.into(), notes: String::new() }
-    }
-    fn content(creds: Vec<vault::Credential>) -> vault::Content {
-        vault::Content { credentials: creds, netbox: None, variables: vec![] }
-    }
-    fn password(a: &ssh::Auth) -> Option<&str> {
-        if let ssh::Auth::Password(p) = a { Some(p) } else { None }
-    }
-
-    #[test]
-    fn a_login_gives_its_username_and_password() {
-        let c = content(vec![cred("a", "netadmin", "pw-1", "")]);
-        let (user, auth) = login_from(&c, "a", "").unwrap();
-        assert_eq!((user.as_str(), password(&auth)), ("netadmin", Some("pw-1")));
-    }
-
-    #[test]
-    fn changing_the_login_once_changes_what_every_session_using_it_gets() {
-        let mut c = content(vec![cred("shared", "netadmin", "old-password", ""), cred("other", "someone", "x", "")]);
-        // Two different sessions use the same login; neither stores the password.
-        let before: Vec<_> = (0..2).map(|_| login_from(&c, "shared", "").unwrap()).collect();
-        assert!(before.iter().all(|(u, a)| u == "netadmin" && password(a) == Some("old-password")));
-        // The user edits the login in the vault.
-        c.credentials[0].password = "new-password".into();
-        c.credentials[0].username = "renamed-admin".into();
-        let after: Vec<_> = (0..2).map(|_| login_from(&c, "shared", "").unwrap()).collect();
-        assert!(after.iter().all(|(u, a)| u == "renamed-admin" && password(a) == Some("new-password")), "every session follows the edit");
-        // A session using a different login is untouched.
-        let (u, a) = login_from(&c, "other", "").unwrap();
-        assert_eq!((u.as_str(), password(&a)), ("someone", Some("x")));
-    }
-
-    #[test]
-    fn a_key_file_uses_the_passphrase_and_not_the_password() {
-        let c = content(vec![cred("k", "u", "pw", "key-passphrase"), cred("k2", "u", "pw", "")]);
-        match login_from(&c, "k", "/keys/id_ed25519").unwrap().1 {
-            ssh::Auth::Key { path, passphrase } => assert_eq!((path.as_str(), passphrase.as_deref()), ("/keys/id_ed25519", Some("key-passphrase"))),
-            _ => panic!("a key path must select key authentication"),
-        }
-        match login_from(&c, "k2", "/keys/id").unwrap().1 {
-            ssh::Auth::Key { passphrase, .. } => assert_eq!(passphrase, None, "an empty passphrase means none"),
-            _ => panic!(),
-        }
-    }
-
-    #[test]
-    fn a_deleted_login_is_reported_not_guessed() {
-        let c = content(vec![cred("a", "u", "pw", "")]);
-        assert_eq!(login_from(&c, "gone", "").err().as_deref(), Some("That login is no longer in the vault."));
-    }
 }
 
 fn config_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -258,9 +182,12 @@ async fn ssh_connect(
     let log_path = match &log { Some(o) => Some(start_log(&st, id, o, &label, &host)?), None => None };
     let (a1, a2, logs) = (app.clone(), app.clone(), st.logs.clone());
     let logs2 = logs.clone();
+    // Host keys are checked unless the saved setting says false. Read here, not taken from the caller, so a web page cannot switch it off.
+    let verify = config_load(app.clone()).map(|c| c["settings"]["verifyHostKeys"] != false).unwrap_or(true);
+    let keys = if verify { Some(hostkeys::HostKeys { file: config_dir(&app)?.join("known_hosts.json"), id: hostkeys::id(&host, port) }) } else { None };
     // shortcut: raw bytes go to the UI as a JSON number array; fine for a PoC, switch to a binary channel if slow.
     let s = ssh::Session::connect(
-        &host, port, &user, auth, rows, cols,
+        &host, port, &user, auth, rows, cols, keys,
         feeder(a1, logs, id),
         move || { logs2.lock().unwrap().remove(&id); emit_all(&a2, "ssh-closed", json!({"id": id})); },
     )
@@ -269,6 +196,12 @@ async fn ssh_connect(
     let name = st.hub.add(id, &label, format!("{user}@{host}:{port}"), Arc::new(s), (poff.trim().into(), pon.trim().into()));
     emit_all(&app, "ssh-opened", json!({"id": id, "name": name})); // every other window shows the new tab
     Ok(json!({"id": id, "name": name, "log": log_path}))
+}
+
+/// Forget the saved key of a host, after the user confirmed a changed key is expected (a replaced or reset device).
+#[tauri::command]
+fn ssh_forget_host_key(app: tauri::AppHandle, host: String, port: u16) -> Result<bool, String> {
+    hostkeys::forget(&config_dir(&app)?.join("known_hosts.json"), &hostkeys::id(&host, port))
 }
 
 fn session(st: &App, id: u32) -> Option<Arc<ssh::Session>> {
@@ -531,149 +464,6 @@ fn quit(app: tauri::AppHandle) {
     app.exit(0);
 }
 
-// ---------- vault ----------
-
-#[tauri::command]
-fn vault_status(app: tauri::AppHandle, st: State<App>) -> Result<Value, String> {
-    Ok(json!({"exists": config_dir(&app)?.join("vault.json").exists(), "unlocked": st.vault.lock().unwrap().is_some()}))
-}
-
-const SHORT_PASSWORD: &str = "Use at least 12 characters. Four or five random words work well.";
-
-// Async so the (deliberately slow) key derivation does not freeze the window.
-#[tauri::command]
-async fn vault_create(app: tauri::AppHandle, st: State<'_, App>, password: String) -> Result<(), String> {
-    let password = Zeroizing::new(password);
-    if password.chars().count() < 12 {
-        return Err(SHORT_PASSWORD.into());
-    }
-    let v = vault::create(&config_dir(&app)?.join("vault.json"), &password, vault::DEFAULT_COST)?;
-    *st.vault.lock().unwrap() = Some(v);
-    touch(&st);
-    Ok(())
-}
-
-#[tauri::command]
-async fn vault_unlock(app: tauri::AppHandle, st: State<'_, App>, password: String) -> Result<(), String> {
-    let password = Zeroizing::new(password);
-    let v = vault::unlock(&config_dir(&app)?.join("vault.json"), &password)?;
-    *st.vault.lock().unwrap() = Some(v);
-    touch(&st);
-    Ok(())
-}
-
-#[tauri::command]
-fn vault_lock(st: State<App>) {
-    *st.vault.lock().unwrap() = None; // dropping wipes the secrets
-}
-
-#[tauri::command]
-async fn vault_change_password(app: tauri::AppHandle, st: State<'_, App>, old: String, new: String) -> Result<(), String> {
-    let (old, new) = (Zeroizing::new(old), Zeroizing::new(new));
-    if new.chars().count() < 12 {
-        return Err(SHORT_PASSWORD.into());
-    }
-    vault::unlock(&config_dir(&app)?.join("vault.json"), &old).map_err(|_| "The current password is wrong.".to_string())?;
-    with_vault(&st, |v| v.change_password(&new))
-}
-
-/// The UI only ever sees names and usernames, never a password.
-#[tauri::command]
-fn vault_list(st: State<App>) -> Result<Vec<Value>, String> {
-    with_vault(&st, |v| {
-        Ok(v.content.credentials.iter().map(|c| json!({
-            "id": c.id, "name": c.name, "username": c.username, "notes": c.notes,
-            "hasPassword": !c.password.is_empty(), "hasPassphrase": !c.passphrase.is_empty(),
-        })).collect())
-    })
-}
-
-#[derive(serde::Deserialize)]
-struct CredIn {
-    id: Option<String>,
-    name: String,
-    username: String,
-    password: Option<String>,   // None = keep the stored one
-    passphrase: Option<String>, // None = keep the stored one
-    #[serde(default)]
-    notes: String,
-}
-
-#[tauri::command]
-fn vault_save_credential(st: State<App>, cred: CredIn) -> Result<String, String> {
-    if cred.name.trim().is_empty() || cred.username.trim().is_empty() {
-        return Err("Enter a name and a username.".into());
-    }
-    with_vault(&st, |v| {
-        let id = cred.id.clone().unwrap_or_else(vault::new_id);
-        match v.content.credentials.iter_mut().find(|c| c.id == id) {
-            Some(c) => {
-                c.name = cred.name.trim().into();
-                c.username = cred.username.trim().into();
-                if let Some(p) = cred.password { c.password = p; }
-                if let Some(p) = cred.passphrase { c.passphrase = p; }
-                c.notes = cred.notes;
-            }
-            None => v.content.credentials.push(vault::Credential {
-                id: id.clone(), name: cred.name.trim().into(), username: cred.username.trim().into(),
-                password: cred.password.unwrap_or_default(), passphrase: cred.passphrase.unwrap_or_default(), notes: cred.notes,
-            }),
-        }
-        v.save()?;
-        Ok(id)
-    })
-}
-
-#[tauri::command]
-fn vault_delete_credential(st: State<App>, id: String) -> Result<(), String> {
-    with_vault(&st, |v| {
-        v.content.credentials.retain(|c| c.id != id);
-        v.save()
-    })
-}
-
-/// For the user's own "show" and "copy" buttons. Nothing the AI can call ever reaches this.
-#[tauri::command]
-fn vault_reveal(st: State<App>, id: String, field: String) -> Result<String, String> {
-    with_vault(&st, |v| {
-        let c = v.content.credentials.iter().find(|c| c.id == id).ok_or("That login is not in the vault.")?;
-        match field.as_str() {
-            "password" => Ok(c.password.clone()),
-            "passphrase" => Ok(c.passphrase.clone()),
-            _ => Err("Unknown field.".into()),
-        }
-    })
-}
-
-#[tauri::command]
-fn vault_netbox_get(st: State<App>) -> Result<Value, String> {
-    with_vault(&st, |v| {
-        Ok(match &v.content.netbox {
-            Some(n) => json!({"url": n.url, "hasToken": !n.token.is_empty()}),
-            None => json!({"url": "", "hasToken": false}),
-        })
-    })
-}
-
-/// An empty URL removes the entry. `token` None keeps the stored token; the token is never sent back to the UI.
-#[tauri::command]
-fn vault_netbox_set(st: State<App>, url: String, token: Option<String>) -> Result<(), String> {
-    with_vault(&st, |v| {
-        let url = url.trim().trim_end_matches('/').to_string();
-        if url.is_empty() {
-            v.content.netbox = None;
-        } else {
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
-                return Err("The NetBox address must start with https://".into());
-            }
-            let old = v.content.netbox.take();
-            let token = token.filter(|t| !t.is_empty()).or_else(|| old.as_ref().map(|n| n.token.clone())).unwrap_or_default();
-            v.content.netbox = Some(vault::NetBox { url, token });
-        }
-        v.save()
-    })
-}
-
 // ---------- NetBox (read-only; the address and token come from the vault and never reach the window) ----------
 
 fn netbox_conn(st: &App) -> Result<netbox::Conn, String> {
@@ -699,148 +489,6 @@ async fn netbox_test(st: State<'_, App>) -> Result<String, String> {
 async fn netbox_fetch(st: State<'_, App>, query: String, include_vms: bool, vm_query: String) -> Result<Value, String> {
     let conn = netbox_conn(&st)?;
     tauri::async_runtime::spawn_blocking(move || netbox::fetch(&conn, &query, include_vms, &vm_query)).await.map_err(|e| e.to_string())?
-}
-
-// ---------- plugins (Python scripts in <config>/plugins; see plugins.rs) ----------
-
-fn plugin_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let d = config_dir(app)?.join("plugins");
-    let _ = std::fs::create_dir_all(&d);
-    Ok(d)
-}
-
-#[tauri::command]
-fn plugin_list(app: tauri::AppHandle) -> Result<Value, String> {
-    Ok(plugins::list(&plugin_dir(&app)?))
-}
-
-/// Runs one plugin for one session. Its manifest's data requests are fetched here (the NetBox token and every vault secret
-/// stay in this process; a plugin gets placeholders for secrets, see secrets.rs).
-#[tauri::command]
-async fn plugin_run(app: tauri::AppHandle, st: State<'_, App>, name: String, args: Value, session: String, host: String, kv: Option<String>,
-                    answers: Option<Value>, secrets: Option<Value>, into_args: Option<bool>) -> Result<Value, String> {
-    let dir = plugin_dir(&app)?;
-    let spec = plugins::data_spec(&dir, &name)?;
-    let conn = if spec.iter().any(|e| e["source"] == "netbox") {
-        Some(netbox_conn(&st).map_err(|e| format!("Plugin {name} reads NetBox: {e}"))?)
-    } else { None };
-    let (hc, vault, kv, typed, hub) = (st.hc.clone(), st.vault.clone(), kv.unwrap_or_else(|| "secret".into()), st.typed.clone(), st.hub.clone());
-    tauri::async_runtime::spawn_blocking(move || {
-        // What the user typed into password fields never reaches the plugin: it gets a placeholder and the app keeps the text.
-        let (mut args, mut answers) = (if args.is_object() { args } else { json!({}) }, answers.filter(|v| v.is_object()).unwrap_or_else(|| json!({})));
-        if let Some(sec) = secrets.as_ref().and_then(|v| v.as_object()).filter(|m| !m.is_empty()) {
-            let id = typed.lock().unwrap().put(sec)?;
-            let target = if into_args.unwrap_or(false) { &mut args } else { &mut answers };
-            for k in sec.keys() {
-                target[k] = json!(secrets::reference(&format!("ask/{id}"), k));
-            }
-        }
-        let scope = json!({"args": args, "answers": answers, "session": {"name": session, "host": host}, "config": plugins::config(&dir, &name)});
-        let data = plugins::gather(&spec, &scope, &mut |e| match (e["source"].as_str(), &conn) {
-            (Some("netbox"), Some(c)) => netbox::fetch_entry(c, e),
-            (Some("vault"), _) => {
-                let path = e["path"].as_str().unwrap_or("");
-                Ok(secrets::shape(&secret_doc(&hc, &vault, &kv, path)?.0, path, e))
-            }
-            (Some(other), _) => Err(format!("unknown source {other:?}. The ones that exist are \"netbox\" and \"vault\".")),
-            _ => Err("no source".into()),
-        })?;
-        let mut request = scope;
-        request["data"] = data;
-        let mut out = plugins::run(&dir, &name, &request)?;
-        if out.get("ask").is_some() { // the plugin wants a form filled in: the window shows it and runs the plugin again
-            return Ok(json!({"ask": out["ask"], "args": args, "answers": answers}));
-        }
-        // only placeholders the manifest lists, or that stand for something the user typed
-        secrets::check_declared_with(out["commands"].as_str().unwrap_or(""), &spec, &|id| typed.lock().unwrap().get(id).is_some())?;
-        // what the plugin built is held to the policy like anything else sent to a device; a block stops it here, with the rule shown
-        let engine = hub.policy();
-        let lines: Vec<String> = out["commands"].as_str().unwrap_or("").lines().map(String::from).collect();
-        let set = engine.evaluate_set(&lines, policy::Source::Plugin);
-        if set.action == policy::Action::Block {
-            let hits: Vec<&policy::Item> = set.items.iter().filter(|i| i.verdict.action == policy::Action::Block).collect();
-            hub.bridge.notify("policy_blocked", json!({"source": "plugin", "session": session, "plugin": name, "lines": hits.iter().map(|i| json!({"line": i.line, "rule": i.verdict.rule, "why": engine.describe(&i.verdict)})).collect::<Vec<_>>()}));
-            return Err(format!("Blocked by the user's policy: `{}` matched {}. Nothing was shown to send.", hits[0].line, engine.describe(&hits[0].verdict)));
-        }
-        out["policy"] = engine.json(&set);
-        out["args"] = args;
-        out["answers"] = answers;
-        Ok(out)
-    }).await.map_err(|e| e.to_string())?
-}
-
-/// The files of a plugin (so the AI can base a change on them).
-#[tauri::command]
-fn plugin_read(app: tauri::AppHandle, name: String) -> Result<Value, String> {
-    plugins::read(&plugin_dir(&app)?, &name)
-}
-
-/// Create or replace a plugin. The window only calls this after the user approved the code.
-#[tauri::command]
-fn plugin_write(app: tauri::AppHandle, name: String, files: serde_json::Map<String, Value>) -> Result<String, String> {
-    plugins::write(&plugin_dir(&app)?, &name, &files)
-}
-
-#[tauri::command]
-fn plugin_remove(app: tauri::AppHandle, name: String) -> Result<String, String> {
-    plugins::remove(&plugin_dir(&app)?, &name)
-}
-
-// ---------- remote servers (see remote.rs): another computer's sessions, in a window of their own ----------
-
-struct RemoteEntry {
-    conn: Arc<remote::Conn>,
-    stop: tokio::sync::watch::Sender<bool>,
-}
-
-const REMOTE_SHIM: &str = include_str!("../web/remote-shim.js");
-
-/// The certificate a server presents, for the first look before it is trusted. Sends nothing to the server.
-#[tauri::command]
-async fn remote_probe(host: String, port: u16) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || remote::probe(host.trim(), port)).await.map_err(|e| e.to_string())?
-}
-
-/// Sign in to a server (its password comes from this app's vault; only a server with the confirmed certificate is trusted) and open a
-/// window with the normal UI whose calls and events go to that server.
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-async fn remote_open(app: tauri::AppHandle, st: State<'_, App>, name: String, host: String, port: u16, user: String, credential: String, fingerprint: String) -> Result<Value, String> {
-    let (login_user, password) = with_vault(&st, |v| {
-        let c = v.content.credentials.iter().find(|c| c.id == credential).ok_or("That saved login is gone. Edit the server and enter its password again.")?;
-        Ok((c.username.clone(), Zeroizing::new(c.password.clone())))
-    })?;
-    let user = if user.trim().is_empty() { login_user } else { user.trim().to_string() };
-    let host = host.trim().to_string();
-    let conn = Arc::new(tauri::async_runtime::spawn_blocking(move || remote::connect(&host, port, &fingerprint, &user, &password)).await.map_err(|e| e.to_string())??);
-    let id = st.next_remote.fetch_add(1, Ordering::SeqCst);
-    let label = format!("remote-{id}");
-    let shim = REMOTE_SHIM.replace("/*CONFIG*/null", &json!({"id": id, "user": conn.user, "role": conn.role(), "name": name}).to_string());
-    let win = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("index.html".into()))
-        .title(format!("{name} (remote) - Smart SSH Console")).inner_size(1400.0, 900.0).initialization_script(&shim)
-        .build().map_err(|e| e.to_string())?;
-    let (stop, stop_rx) = tokio::sync::watch::channel(false);
-    let (a, l) = (app.clone(), label.clone());
-    tauri::async_runtime::spawn(remote::follow(conn.clone(), move |event, payload| {
-        let _ = a.emit_to(l.as_str(), "remote-event", json!({"event": event, "payload": payload}));
-    }, stop_rx));
-    st.remotes.lock().unwrap().insert(id, RemoteEntry { conn, stop });
-    let a = app.clone();
-    win.on_window_event(move |ev| {
-        if matches!(ev, tauri::WindowEvent::Destroyed) { // closing the window ends the connection; the server's sessions keep running
-            if let Some(e) = a.state::<App>().remotes.lock().unwrap().remove(&id) {
-                let _ = e.stop.send(true);
-            }
-        }
-    });
-    Ok(json!({"id": id, "label": label}))
-}
-
-/// One call from a remote window, sent to its server.
-#[tauri::command]
-async fn remote_invoke(st: State<'_, App>, id: u32, cmd: String, args: Value) -> Result<Value, String> {
-    let conn = st.remotes.lock().unwrap().get(&id).map(|r| r.conn.clone()).ok_or("This connection is closed.")?;
-    tauri::async_runtime::spawn_blocking(move || conn.invoke(&cmd, args)).await.map_err(|e| e.to_string())?
 }
 
 // ---------- the web interface (see web.rs): the same commands, behind a sign-in and a role check ----------
@@ -891,6 +539,7 @@ async fn web_dispatch(app: tauri::AppHandle, cmd: &str, a: Value, role: web::Rol
         "serial_break" => jv(serial_break(st, arg!(a, "id")).await?),
         "ssh_write" => jv(ssh_write(st, arg!(a, "id"), arg!(a, "data")).await?),
         "ssh_resize" => jv(ssh_resize(st, arg!(a, "id"), arg!(a, "rows"), arg!(a, "cols")).await?),
+        "ssh_forget_host_key" => jv(ssh_forget_host_key(app.clone(), arg!(a, "host"), arg!(a, "port"))?),
         "ssh_close" => { ssh_close(app.clone(), st, arg!(a, "id")); Ok(Value::Null) }
         "ssh_rename" => jv(ssh_rename(app.clone(), st, arg!(a, "id"), arg!(a, "name"))?),
         "log_start" => jv(log_start(st, arg!(a, "id"), arg!(a, "name"), arg!(a, "host"), arg!(a, "opts"))?),
@@ -1019,185 +668,6 @@ fn web_users_delete(web: State<Arc<web::Web>>, name: String) -> Result<(), Strin
 #[tauri::command]
 fn web_audit(web: State<Arc<web::Web>>) -> Vec<String> {
     web.audit_tail(200)
-}
-
-// ---------- HashiCorp Vault and secret placeholders (see secrets.rs) ----------
-
-/// A secret by path: HashiCorp Vault if signed in and reachable, else the copy in the local vault.
-fn secret_doc(hc: &Mutex<Option<secrets::HcSession>>, vault: &Mutex<Option<vault::Unlocked>>, kv: &str, path: &str) -> Result<(Value, secrets::Source), String> {
-    if !secrets::valid_path(path) {
-        return Err(format!("{path:?} is not a valid secret path."));
-    }
-    let session = hc.lock().unwrap().as_ref().filter(|s| s.valid()).cloned();
-    let why = match &session {
-        Some(s) => match secrets::kv_read(s, kv, path) {
-            Ok(d) => return Ok((d, secrets::Source { path: path.into(), from: "hashicorp".into(), synced: String::new() })),
-            Err(e) => e,
-        },
-        None => "You are not signed in to HashiCorp Vault in this app (Vault → HashiCorp Vault...; a login made in a terminal counts once you press \"Use my vault CLI login\").".to_string(),
-    };
-    let guard = vault.lock().unwrap();
-    match guard.as_ref() {
-        None => Err(format!("{why} The local vault is locked, so its copy cannot be used either.")),
-        Some(v) => match v.content.variables.iter().find(|x| x.path == path) {
-            Some(x) => Ok((serde_json::from_str(&x.data).map_err(|e| format!("The local copy of {path} is damaged: {e}"))?,
-                           secrets::Source { path: path.into(), from: "local".into(), synced: x.synced.clone() })),
-            None => Err(format!("{why} The local vault has no copy of {path}.")),
-        },
-    }
-}
-
-/// Non-secret defaults for the settings window, from the environment.
-#[tauri::command]
-fn hc_defaults() -> Value {
-    let get = |k: &str| std::env::var(k).unwrap_or_default();
-    json!({"addr": get("VAULT_ADDR"), "namespace": get("VAULT_NAMESPACE"), "kv": Some(get("VAULT_MOUNT")).filter(|m| !m.is_empty()).unwrap_or_else(|| "secret".into()), "path": get("VAULT_PATH")})
-}
-
-fn hc_state(st: &App) -> Value {
-    match st.hc.lock().unwrap().as_ref().filter(|s| s.valid()) {
-        Some(s) => json!({"signedIn": true, "who": s.who, "addr": s.addr, "minutesLeft": s.minutes_left()}),
-        None => json!({"signedIn": false}),
-    }
-}
-
-#[tauri::command]
-fn hc_status(st: State<App>) -> Value {
-    hc_state(&st)
-}
-
-/// Sign in with the vault CLI (OIDC) in a private browser window. Waits for the user to finish.
-#[tauri::command]
-async fn hc_login(st: State<'_, App>, addr: String, namespace: String, mount: String, role: String, browser: String) -> Result<Value, String> {
-    let s = tauri::async_runtime::spawn_blocking(move || secrets::login(&addr, &namespace, &mount, &role, &browser)).await.map_err(|e| e.to_string())??;
-    *st.hc.lock().unwrap() = Some(s);
-    Ok(hc_state(&st))
-}
-
-/// Use the login the user made with `vault login` in a terminal.
-#[tauri::command]
-async fn hc_use_cli(st: State<'_, App>, addr: String, namespace: String) -> Result<Value, String> {
-    let s = tauri::async_runtime::spawn_blocking(move || secrets::use_cli_login(&addr, &namespace)).await.map_err(|e| e.to_string())??;
-    *st.hc.lock().unwrap() = Some(s);
-    Ok(hc_state(&st))
-}
-
-#[tauri::command]
-async fn hc_logout(st: State<'_, App>) -> Result<(), String> {
-    let old = st.hc.lock().unwrap().take();
-    if let Some(s) = old {
-        let _ = tauri::async_runtime::spawn_blocking(move || secrets::revoke(&s)).await;
-    }
-    Ok(())
-}
-
-/// Fill the {{secret:...}} placeholders in text the user is about to paste. The values go to the terminal and nowhere else:
-/// they are also remembered so the AI never reads them back off the screen.
-#[tauri::command]
-async fn secret_resolve(st: State<'_, App>, text: String, allowed: Vec<String>, kv: String) -> Result<Value, String> {
-    let (hc, vault, hub, typed) = (st.hc.clone(), st.vault.clone(), st.hub.clone(), st.typed.clone());
-    let r = tauri::async_runtime::spawn_blocking(move || secrets::resolve(&text, &allowed, &mut |p| match p.strip_prefix("ask/") {
-        Some(id) => typed.lock().unwrap().get(id).map(|d| (d, secrets::Source { path: p.into(), from: "typed".into(), synced: String::new() }))
-            .ok_or_else(|| "What you typed in for this has expired. Run the plugin again.".to_string()),
-        None => secret_doc(&hc, &vault, &kv, p),
-    })).await.map_err(|e| e.to_string())??;
-    hub.add_secrets(r.values.clone());
-    Ok(json!({"text": r.text, "sources": r.sources.iter().map(|s| json!({"path": s.path, "from": s.from, "synced": s.synced})).collect::<Vec<_>>()}))
-}
-
-/// The local copies: path, the top-level names inside, when copied. Never the values.
-#[tauri::command]
-fn secret_list(st: State<App>) -> Result<Value, String> {
-    with_vault(&st, |v| Ok(Value::Array(v.content.variables.iter().map(|x| {
-        let keys: Vec<String> = serde_json::from_str::<Value>(&x.data).ok().and_then(|d| d.as_object().map(|o| o.keys().cloned().collect())).unwrap_or_default();
-        json!({"path": x.path, "keys": keys, "synced": x.synced})
-    }).collect())))
-}
-
-/// Add or replace a local copy from JSON typed in by the user.
-#[tauri::command]
-fn secret_set(st: State<App>, path: String, json: String) -> Result<(), String> {
-    let path = path.trim().to_string();
-    if !secrets::valid_path(&path) {
-        return Err("The path may use letters, digits and _ . - with / between parts, for example network/snmp.".into());
-    }
-    if json.len() > 200_000 || !serde_json::from_str::<Value>(&json).is_ok_and(|v| v.is_object()) {
-        return Err("The contents must be one JSON object, such as {\"users\": [...]}.".into());
-    }
-    with_vault(&st, |v| {
-        let item = vault::Variable { path: path.clone(), data: json.clone(), synced: "manual".into() };
-        match v.content.variables.iter_mut().find(|x| x.path == path) { Some(x) => *x = item, None => v.content.variables.push(item) }
-        v.save()
-    })
-}
-
-#[tauri::command]
-fn secret_delete(st: State<App>, path: String) -> Result<(), String> {
-    with_vault(&st, |v| {
-        let before = v.content.variables.len();
-        v.content.variables.retain(|x| x.path != path);
-        if v.content.variables.len() == before { return Err("There is no such copy.".into()); }
-        v.save()
-    })
-}
-
-/// Copy secrets from HashiCorp Vault into the local vault (while the network is up) so they can be used when it is not.
-#[tauri::command]
-async fn secret_sync(st: State<'_, App>, kv: String, paths: Vec<String>) -> Result<String, String> {
-    if paths.is_empty() {
-        return Err("Add the paths under \"Allowed paths\" in the HashiCorp Vault settings first.".into());
-    }
-    let hc = st.hc.clone();
-    let docs = tauri::async_runtime::spawn_blocking(move || {
-        let s = hc.lock().unwrap().as_ref().filter(|s| s.valid()).cloned().ok_or("Sign in to HashiCorp Vault first.")?;
-        paths.iter().map(|p| secrets::kv_read(&s, &kv, p).map(|d| (p.clone(), d))).collect::<Result<Vec<_>, String>>()
-    }).await.map_err(|e| e.to_string())??;
-    let now = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
-    with_vault(&st, |v| {
-        for (p, d) in &docs {
-            let item = vault::Variable { path: p.clone(), data: d.to_string(), synced: now.clone() };
-            match v.content.variables.iter_mut().find(|x| &x.path == p) { Some(x) => *x = item, None => v.content.variables.push(item) }
-        }
-        v.save()
-    })?;
-    Ok(format!("Copied {} secret{} into the local vault.", docs.len(), if docs.len() == 1 { "" } else { "s" }))
-}
-
-/// The layout (names and types, no values) of the secrets at `paths`, for an AI the user has just let look.
-#[tauri::command]
-async fn secret_layout(st: State<'_, App>, kv: String, paths: Vec<String>) -> Result<Value, String> {
-    let (hc, vault) = (st.hc.clone(), st.vault.clone());
-    tauri::async_runtime::spawn_blocking(move || {
-        Ok(Value::Object(paths.iter().map(|p| (p.clone(), match secret_doc(&hc, &vault, &kv, p) {
-            Ok((d, _)) => secrets::layout(&d),
-            Err(e) => json!({"error": e}),
-        })).collect()))
-    }).await.map_err(|e| e.to_string())?
-}
-
-/// Copies the encrypted vault file (still encrypted) to a place the user picks.
-#[tauri::command]
-async fn vault_backup(app: tauri::AppHandle) -> Result<bool, String> {
-    let source = config_dir(&app)?.join("vault.json");
-    if !source.exists() {
-        return Err("There is no vault to back up yet.".into());
-    }
-    let Some(file) = app.dialog().file().add_filter("Vault", &["json"]).set_file_name("ssh-claude-vault-backup.json").blocking_save_file() else {
-        return Ok(false);
-    };
-    std::fs::copy(source, file.into_path().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    Ok(true)
-}
-
-#[tauri::command]
-fn vault_set_idle(st: State<App>, minutes: u64) {
-    st.idle_mins.store(if minutes == 0 { 0 } else { minutes.clamp(1, 240) }, Ordering::Relaxed); // 0 = never
-}
-
-/// The UI reports user activity (throttled), so a vault you are actively using does not auto-lock.
-#[tauri::command]
-fn vault_touch(st: State<App>) {
-    touch(&st);
 }
 
 // ---------- the instructions Claude gets (an editable file) ----------
@@ -1466,10 +936,18 @@ fn tftp_status(st: State<App>) -> Value {
 }
 
 #[tauri::command]
-async fn tftp_set(app: tauri::AppHandle, st: State<'_, App>, enabled: bool, dir: String, port: u16) -> Result<Value, String> {
+async fn tftp_set(app: tauri::AppHandle, st: State<'_, App>, enabled: bool, dir: String, port: u16, allow: Vec<String>) -> Result<Value, String> {
     if enabled {
         let dir = if dir.trim().is_empty() { config_dir(&app)?.join("tftp") } else { PathBuf::from(dir.trim()) };
-        st.hub.tftp.start(dir, port).await?;
+        let nets = allow.iter().map(|a| a.trim()).filter(|a| !a.is_empty())
+            .map(|a| web::parse_cidr(a).ok_or_else(|| format!("{a:?} is not an address or range such as 10.1.2.3 or 10.1.2.0/24.")))
+            .collect::<Result<Vec<_>, String>>()?;
+        // TFTP has no login, so the source address is the only gate: this computer, the devices of the open sessions, and what the user listed
+        let hub = st.hub.clone();
+        let allow: tftp::Allow = Arc::new(move |ip| {
+            ip.is_loopback() || nets.iter().any(|n| web::cidr_contains(*n, ip)) || hub.session_hosts().iter().any(|h| tftp::resolves_to(h, ip))
+        });
+        st.hub.tftp.start(dir, port, allow).await?;
     } else {
         st.hub.tftp.stop();
     }
@@ -1616,16 +1094,16 @@ fn main() {
             next_remote: AtomicU32::new(1),
         })
         .invoke_handler(tauri::generate_handler![
-            ssh_connect, ssh_write, ssh_resize, ssh_close, ssh_rename, log_start, log_stop, set_active, set_pager, mcp_status,
+            ssh_connect, ssh_forget_host_key, ssh_write, ssh_resize, ssh_close, ssh_rename, log_start, log_stop, set_active, set_pager, mcp_status,
             serial_ports, serial_connect, serial_break, app_reply, set_app_control, tftp_status, tftp_set, app_info, open_repo, discovery_interfaces, discovery_status, discovery_start, discovery_stop,
             prompt_info, prompt_choose, prompt_use_default, prompt_reset, prompt_open, prompt_read, prompt_write,
             pty_start, pty_write, pty_resize, pty_kill, shells,
             config_load, config_save, export_sessions, import_sessions, quit,
-            vault_status, vault_create, vault_unlock, vault_lock, vault_change_password, vault_list,
-            vault_save_credential, vault_delete_credential, vault_reveal, vault_netbox_get, vault_netbox_set,
-            vault_backup, vault_set_idle, vault_touch, netbox_test, netbox_fetch, plugin_list, plugin_run, plugin_read, plugin_write, plugin_remove,
-            hc_defaults, hc_login, hc_use_cli, hc_status, hc_logout, secret_resolve, secret_list, secret_set, secret_delete, secret_sync, secret_layout,
-            ssh_list, ssh_snapshot, policy_get, policy_set, policy_test, policy_summary, policy_preset, remote_probe, remote_open, remote_invoke, web_status, web_configure, web_users_list, web_users_add, web_users_set, web_users_delete, web_audit
+            vault_cmds::vault_status, vault_cmds::vault_create, vault_cmds::vault_unlock, vault_cmds::vault_lock, vault_cmds::vault_change_password, vault_cmds::vault_list,
+            vault_cmds::vault_save_credential, vault_cmds::vault_delete_credential, vault_cmds::vault_reveal, vault_cmds::vault_netbox_get, vault_cmds::vault_netbox_set,
+            vault_cmds::vault_backup, vault_cmds::vault_set_idle, vault_cmds::vault_touch, netbox_test, netbox_fetch, plugin_cmds::plugin_list, plugin_cmds::plugin_run, plugin_cmds::plugin_read, plugin_cmds::plugin_write, plugin_cmds::plugin_remove,
+            secret_cmds::hc_defaults, secret_cmds::hc_login, secret_cmds::hc_use_cli, secret_cmds::hc_status, secret_cmds::hc_logout, secret_cmds::secret_resolve, secret_cmds::secret_list, secret_cmds::secret_set, secret_cmds::secret_delete, secret_cmds::secret_sync, secret_cmds::secret_layout,
+            ssh_list, ssh_snapshot, policy_get, policy_set, policy_test, policy_summary, policy_preset, remote_cmds::remote_probe, remote_open, remote_cmds::remote_invoke, web_status, web_configure, web_users_list, web_users_add, web_users_set, web_users_delete, web_audit
         ])
         .build(tauri::generate_context!())
         .expect("tauri failed")
@@ -1648,7 +1126,7 @@ mod web_tests {
         let src = include_str!("main.rs");
         let from = src.find("generate_handler![").unwrap() + "generate_handler![".len();
         let list = &src[from..from + src[from..].find(']').unwrap()];
-        list.split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect()
+        list.split(',').map(|c| c.trim().rsplit("::").next().unwrap_or("").to_string()).filter(|c| !c.is_empty()).collect() // `vault_cmds::vault_status` is vault_status
     }
 
     #[test]

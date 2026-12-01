@@ -65,7 +65,7 @@ pub fn required_role(cmd: &str) -> Option<Role> {
         "config_load" | "mcp_status" | "vault_status" | "hc_status" | "plugin_list" | "ssh_list" | "ssh_snapshot" | "policy_get" | "policy_test" | "policy_summary" | "policy_preset" | "web_me" | "app_info" => Viewer,
         "ssh_connect" | "serial_connect" | "serial_ports" | "serial_break" | "ssh_write" | "ssh_resize" | "ssh_close" | "ssh_rename"
         | "set_active" | "set_pager" | "plugin_run" | "plugin_read" | "secret_resolve" | "vault_list" | "vault_touch" => Operator,
-        "config_save" | "log_start" | "log_stop" | "policy_set" | "set_app_control" | "app_reply"
+        "config_save" | "ssh_forget_host_key" | "log_start" | "log_stop" | "policy_set" | "set_app_control" | "app_reply"
         | "vault_create" | "vault_unlock" | "vault_lock" | "vault_change_password" | "vault_save_credential" | "vault_delete_credential"
         | "vault_reveal" | "vault_netbox_get" | "vault_netbox_set" | "vault_set_idle" | "netbox_test" | "netbox_fetch"
         | "plugin_write" | "plugin_remove" | "hc_defaults" | "hc_login" | "hc_use_cli" | "hc_logout" | "secret_list" | "secret_set"
@@ -145,10 +145,6 @@ fn random_hex(n: usize) -> String {
     hex(&b)
 }
 
-fn same(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
-}
-
 fn argon(pw: &str, salt: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; 32];
     // OWASP's minimum for argon2id: 19 MiB, 2 passes, 1 lane
@@ -166,7 +162,7 @@ fn make_user(name: &str, password: &str, role: Role) -> User {
 
 fn check_password(u: &User, password: &str) -> bool {
     match (unhex(&u.salt), unhex(&u.hash)) {
-        (Some(salt), Some(hash)) => same(&argon(password, &salt), &hash),
+        (Some(salt), Some(hash)) => crate::vault::same(&argon(password, &salt), &hash),
         _ => false,
     }
 }
@@ -190,7 +186,7 @@ fn check_new_password(name: &str, p: &str) -> Result<(), String> {
 
 // ---------- which clients may connect ----------
 
-fn parse_cidr(s: &str) -> Option<(IpAddr, u8)> {
+pub(crate) fn parse_cidr(s: &str) -> Option<(IpAddr, u8)> {
     let s = s.trim();
     let (ip, len) = match s.split_once('/') {
         Some((a, l)) => (a.parse::<IpAddr>().ok()?, Some(l.parse::<u8>().ok()?)),
@@ -201,7 +197,7 @@ fn parse_cidr(s: &str) -> Option<(IpAddr, u8)> {
     (len <= max).then(|| (ip.to_canonical(), len))
 }
 
-fn cidr_contains(net: (IpAddr, u8), ip: IpAddr) -> bool {
+pub(crate) fn cidr_contains(net: (IpAddr, u8), ip: IpAddr) -> bool {
     let bits = |ip: IpAddr| -> Option<u128> {
         match ip { IpAddr::V4(v) => Some(u32::from(v) as u128), IpAddr::V6(v) => Some(u128::from(v)) }
     };
@@ -272,6 +268,12 @@ impl AuthState {
         self.by_ip.retain(|_, f| f.last.is_some_and(|l| l > old));
         self.by_user.retain(|_, f| f.last.is_some_and(|l| l > old));
     }
+    /// Start a session, dropping the expired ones first: an abandoned session is otherwise only removed when its own cookie is used again.
+    fn start(&mut self, sid: String, user: String) {
+        self.sessions.retain(|_, s| s.last.elapsed() <= IDLE && s.created.elapsed() <= LIFETIME);
+        let now = Instant::now();
+        self.sessions.insert(sid, Sess { user, created: now, last: now });
+    }
     fn succeeded(&mut self, ip: IpAddr, user: &str) {
         self.by_ip.remove(&ip);
         self.by_user.remove(user);
@@ -308,9 +310,13 @@ struct Shared {
     shutdown: tokio::sync::watch::Sender<u64>, // bumped when the server is stopped, so open event streams end at once
     cfg: Mutex<Config>,
     auth: Mutex<AuthState>,
+    hashing: tokio::sync::Semaphore, // limits password checks running at once: each one uses ~19 MiB and a core
     backend: Arc<dyn Backend>,
     dir: PathBuf,
 }
+
+/// Password checks allowed at the same time. A sign-in flood waits for these instead of using all the memory.
+const HASHES_AT_ONCE: usize = 4;
 
 struct Running {
     handle: axum_server::Handle,
@@ -507,7 +513,7 @@ impl Web {
     /// Load web.json from `dir` (nothing is started).
     pub fn new(dir: PathBuf, backend: Arc<dyn Backend>) -> Web {
         let cfg = std::fs::read_to_string(dir.join("web.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        Web { sh: Arc::new(Shared { shutdown: tokio::sync::watch::channel(0).0, cfg: Mutex::new(cfg), auth: Mutex::new(AuthState::default()), backend, dir }), running: Mutex::new(None) }
+        Web { sh: Arc::new(Shared { shutdown: tokio::sync::watch::channel(0).0, cfg: Mutex::new(cfg), auth: Mutex::new(AuthState::default()), hashing: tokio::sync::Semaphore::new(HASHES_AT_ONCE), backend, dir }), running: Mutex::new(None) }
     }
 
     pub fn enabled(&self) -> bool {
@@ -660,9 +666,18 @@ async fn login_h(State(sh): State<Arc<Shared>>, ConnectInfo(peer): ConnectInfo<S
     if password.len() > 200 || user.len() > 100 {
         return plain(StatusCode::BAD_REQUEST, "Too long.");
     }
-    if let Some(wait) = sh.auth.lock().unwrap().locked(ip, &user) {
+    let too_many = |wait: u64| {
         sh.audit(&ip.to_string(), &user, "sign-in refused: too many failures");
-        return plain(StatusCode::TOO_MANY_REQUESTS, &format!("Too many failed sign-ins. Try again in {wait} seconds."));
+        plain(StatusCode::TOO_MANY_REQUESTS, &format!("Too many failed sign-ins. Try again in {wait} seconds."))
+    };
+    if let Some(wait) = sh.auth.lock().unwrap().locked(ip, &user) {
+        return too_many(wait);
+    }
+    // Wait for a turn at the hashing, and look again once it comes: a flood that all passed the check above is refused here, as soon
+    // as its own failures have locked it, instead of every request paying for a hash. The turn is kept until the result is recorded.
+    let Ok(_turn) = sh.hashing.acquire().await else { return plain(StatusCode::SERVICE_UNAVAILABLE, "The server is stopping.") };
+    if let Some(wait) = sh.auth.lock().unwrap().locked(ip, &user) {
+        return too_many(wait);
     }
     // always do the hashing work, so a wrong user name takes as long as a wrong password
     let found = sh.cfg.lock().unwrap().users.iter().find(|u| u.name == user && !u.disabled).cloned();
@@ -683,7 +698,7 @@ async fn login_h(State(sh): State<Arc<Shared>>, ConnectInfo(peer): ConnectInfo<S
     };
     let _ = sh.save();
     let sid = random_hex(32);
-    sh.auth.lock().unwrap().sessions.insert(sid.clone(), Sess { user: user.clone(), created: Instant::now(), last: Instant::now() });
+    sh.auth.lock().unwrap().start(sid.clone(), user.clone());
     sh.audit(&ip.to_string(), &user, "signed in");
     let mut r = Json(json!({"user": user, "role": role.name()})).into_response();
     r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&format!("{COOKIE}={sid}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200")).unwrap());
@@ -961,6 +976,20 @@ mod tests {
     }
 
     #[test]
+    fn signing_in_drops_the_sessions_that_have_expired() {
+        let mut a = AuthState::default();
+        let ago = |secs: u64| Instant::now() - Duration::from_secs(secs);
+        let sess = |created: Instant, last: Instant| Sess { user: "u".into(), created, last };
+        a.sessions.insert("idle".into(), sess(ago(3600 * 3), ago(3600 * 3)));             // not used for longer than IDLE
+        a.sessions.insert("old".into(), sess(ago(3600 * 13), ago(5)));                    // older than LIFETIME, even though in use
+        a.sessions.insert("live".into(), sess(ago(60), ago(5)));
+        a.start("new".into(), "u".into());
+        let mut ids: Vec<_> = a.sessions.keys().cloned().collect();
+        ids.sort();
+        assert_eq!(ids, ["live", "new"]);
+    }
+
+    #[test]
     fn cookies_are_read_by_name() {
         let mut h = HeaderMap::new();
         h.insert(header::COOKIE, HeaderValue::from_static("a=1; sshc_sid=abc123; b=2"));
@@ -1035,6 +1064,25 @@ mod tests {
 
     fn sid(set: &Option<String>) -> String {
         set.as_ref().unwrap().split(';').next().unwrap().trim_start_matches(&format!("{COOKIE}=")).to_string()
+    }
+
+    #[test]
+    fn a_flood_of_wrong_passwords_is_cut_off_instead_of_every_request_paying_for_a_hash() {
+        let (w, d) = web("flood");
+        w.users_add("root", "a long admin password", Role::Admin).unwrap();
+        let addr = tauri::async_runtime::block_on(w.start_on("127.0.0.1:0".parse().unwrap())).unwrap();
+        let (base, a) = (format!("https://127.0.0.1:{}", addr.port()), client());
+        // 16 at once from one address, all passing the first lockout check. At most HASHES_AT_ONCE run together, and the requests
+        // that wait their turn find the address locked (5 failures) when it comes.
+        let codes: Vec<u16> = std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..16).map(|_| s.spawn(|| http(&a, &base, "POST", "/api/login", None, true, Some(json!({"user": "root", "password": "wrong password"}))).0)).collect();
+            jobs.into_iter().map(|j| j.join().unwrap()).collect()
+        });
+        assert!(codes.iter().all(|c| *c == 401 || *c == 429), "{codes:?}");
+        let (hashed, refused) = (codes.iter().filter(|c| **c == 401).count(), codes.iter().filter(|c| **c == 429).count());
+        assert!(hashed >= 5 && refused >= 16 - 8, "hashed {hashed}, refused {refused}: {codes:?}");
+        w.stop();
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

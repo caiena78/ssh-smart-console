@@ -256,6 +256,11 @@ pub fn gather(spec: &[Value], scope: &Value, fetch: &mut dyn FnMut(&Value) -> Re
 
 // ---------- running ----------
 
+/// The only environment variables a plugin inherits: what Python needs to start and find its files. A plugin is still code running as
+/// the user, so it can read any file the user can (a token file in the home folder, for one); this keeps secrets out of its environment,
+/// it is not a sandbox.
+const KEEP_ENV: [&str; 14] = ["PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "HOME", "LANG"];
+
 /// Run one plugin. `request` is what goes to its stdin. Returns {"commands": "text, one per line", "notes": "..."}.
 pub fn run(dir: &Path, name: &str, request: &Value) -> Result<Value, String> {
     let (_, script) = manifest(dir, name)?;
@@ -269,8 +274,13 @@ pub fn run(dir: &Path, name: &str, request: &Value) -> Result<Value, String> {
     for exe in ["python", "py", "python3"] {
         let mut cmd = Command::new(exe);
         cmd.args(["-X", "utf8"]).arg(&script).current_dir(script.parent().unwrap_or(dir))
-            .env_remove("NETBOX_TOKEN").env_remove("SSH_CLAUDE_TOKEN") // a plugin gets only what the request carries
+            .env_clear() // a plugin gets only what the request carries: not VAULT_TOKEN, cloud keys or anything else in the environment
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        for k in KEEP_ENV {
+            if let Some(v) = std::env::var_os(k) {
+                cmd.env(k, v);
+            }
+        }
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000); // no console window
         match cmd.spawn() {
@@ -544,6 +554,21 @@ mod tests {
         assert!(e.contains("\"site\"") && e.contains("device.site.id"), "{e}");
         let e = gather(&spec[..1], &scope, &mut |_| Err("boom".into())).unwrap_err();
         assert_eq!(e, "Data request \"device\": boom");
+    }
+
+    #[test]
+    fn a_plugin_does_not_inherit_the_environment_but_python_still_starts() {
+        let d = tmp("env");
+        std::fs::create_dir_all(d.join("envcheck")).unwrap();
+        std::fs::write(d.join("envcheck/plugin.json"), "{}").unwrap();
+        std::fs::write(d.join("envcheck/main.py"), "import os, json, sys\nsys.stdin.read()\n\
+            print(json.dumps({\"commands\": [\",\".join(sorted(k for k in os.environ if k.startswith(\"SSHC_TEST_\"))) or \"none\", \"path=\" + str(bool(os.environ.get(\"PATH\")))]}))\n").unwrap();
+        std::env::set_var("SSHC_TEST_SECRET", "hunter2"); // a name no other test reads
+        with_python(run(&d, "envcheck", &json!({"args": {}, "session": {"name": "a", "host": "b"}})), |r| {
+            assert_eq!(r.unwrap()["commands"], "none\npath=True", "the secret is not in the plugin's environment");
+        });
+        std::env::remove_var("SSHC_TEST_SECRET");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

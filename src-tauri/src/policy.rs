@@ -104,6 +104,11 @@ const CONTROL: &str = r"[\x00-\x08\x0B-\x1F\x7F-\x9F]";
 /// The old read-only gate: show, display or ping, with nothing that chains, redirects or substitutes, and no control characters.
 const READ_ONLY: &str = r"^(show|display|ping)\b[^;&`$<>\x00-\x1F\x7F-\x9F]*$";
 
+/// A pipe into a command that writes the output to a file or a URL: Cisco `| redirect tftp://host/x`, `| append flash:x`, `| tee x`,
+/// Junos `| save x`. These start with `show`, so the read-only rule below would otherwise let them run unasked and copy a config to
+/// another host. A device accepts a unique prefix of each word (`| redir`, `| app`, `| a`), so the prefixes are matched too.
+const PIPE_WRITES: &str = r"\|\s*(a|ap\w*|red\w*|te\w*|sav\w*)\b";
+
 fn rule(id: &str, action: Action, kind: Kind, pattern: &str, source: Applies, note: &str) -> Rule {
     Rule { id: id.into(), enabled: true, action, kind, pattern: pattern.into(), source, note: note.into() }
 }
@@ -115,6 +120,9 @@ impl Policy {
                  "Control characters could hide what is really sent, and the review box cannot show them."),
             rule("secret-placeholders", Action::Block, Kind::Glob, "*{{secret:*", Applies::Ai,
                  "The app fills in secrets only when the user pastes. The AI sends commands with placeholders through propose_commands."),
+            // before read-only-commands: the first matching rule decides
+            rule("pipe-writes", Action::Confirm, Kind::Regex, PIPE_WRITES, Applies::Any,
+                 "A pipe that saves the output to a file or URL (redirect, append, tee, save) can copy a config to another host or write to the device's flash, so it is asked about even after show."),
             rule("read-only-commands", Action::Allow, Kind::Regex, READ_ONLY, Applies::Any,
                  "show, display and ping, with no ; & ` $ < > in them, are read-only and run at once."),
         ]
@@ -128,7 +136,12 @@ impl Policy {
             "readwrite" => (Action::Allow, "Read/write: anything else runs without review."),
             _ => return None,
         };
-        Some(Policy { rules: Policy::base(), default, default_note: note.into(), rev: 0 })
+        let mut rules = Policy::base();
+        if name == "readonly" {
+            // read-only means no writes at all, so a writing pipe is refused instead of asked about
+            rules.iter_mut().filter(|r| r.id == "pipe-writes").for_each(|r| r.action = Action::Block);
+        }
+        Some(Policy { rules, default, default_note: note.into(), rev: 0 })
     }
 
     pub fn review() -> Policy {
@@ -201,12 +214,12 @@ fn normalize(line: &str) -> String {
     out
 }
 
-/// show, display or ping and nothing that chains or redirects: used to decide when the pager is managed around a command.
-#[cfg(test)]
+/// show, display or ping and nothing that chains, redirects or substitutes. The one definition: the built-in allow rule uses this same
+/// pattern, and the app asks here when it decides whether to manage the pager around a command (whether a command may be sent at all
+/// is the policy's decision, not this).
 pub fn is_read_only(cmd: &str) -> bool {
-    let c = cmd.trim().to_lowercase();
-    let first = c.split_whitespace().next().unwrap_or("");
-    ["show", "display", "ping"].contains(&first) && !c.chars().any(|ch| ch.is_control() || ";&`$<>".contains(ch))
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| RegexBuilder::new(READ_ONLY).case_insensitive(true).build().expect("the built-in pattern compiles")).is_match(&normalize(cmd))
 }
 
 // ---------- checking lines ----------
@@ -388,17 +401,40 @@ mod tests {
         let j = e.json(&set);
         assert_eq!((j["action"].as_str(), j["lines"][1]["action"].as_str(), j["lines"][0]["rule"]["id"].as_str()), (Some("confirm"), Some("confirm"), Some("read-only-commands")));
         assert!(j["lines"][1]["why"].as_str().unwrap().contains("no rule matched"));
-        assert!(e.describe(&set.items[0].verdict).starts_with("rule 3 (allow, regex"));
+        assert!(e.describe(&set.items[0].verdict).starts_with("rule 4 (allow, regex"));
+    }
+
+    #[test]
+    fn a_pipe_that_writes_a_file_is_asked_about_even_after_show_and_refused_in_read_only() {
+        let (review, readonly) = (Policy::review().compile().unwrap(), Policy::preset("readonly").unwrap().compile().unwrap());
+        let writes = ["show run | redirect tftp://10.9.9.9/x", "show run | append flash:x", "show run | tee flash:x", "show run | tee append flash:x", "SHOW RUN | REDIRECT x",
+            "show run|redirect x", "show run | include vlan | redirect x", "show run | redir x", "show run | app x", "show run | a x", "show config | save /var/tmp/x"];
+        for c in writes {
+            assert_eq!(act(&review, c), Action::Confirm, "{c}");
+            assert_eq!(act(&readonly, c), Action::Block, "{c}");
+        }
+        // reading pipes still run with no box
+        for c in ["show run | include vlan", "show run | begin interface", "show run | section ospf", "show run | exclude !", "show ip route | count", "show version"] {
+            assert_eq!(act(&review, c), Action::Allow, "{c}");
+        }
+        assert_eq!(review.evaluate("show run | redirect x", Source::Ai).rule.map(|r| r.id).as_deref(), Some("pipe-writes"), "the user is told which rule asked");
     }
 
     #[test]
     fn the_built_in_review_policy_is_the_old_read_only_gate_plus_a_confirm_for_everything_else() {
         let review = Policy::review().compile().unwrap();
+        // the old read-only check, written out in full: what the starting rules must still do
+        let old_read_only = |cmd: &str| {
+            let c = cmd.trim().to_lowercase();
+            let first = c.split_whitespace().next().unwrap_or("");
+            ["show", "display", "ping"].contains(&first) && !c.chars().any(|ch| ch.is_control() || ";&`$<>".contains(ch))
+        };
         let corpus = ["show version", "SHOW run", "display x", "ping 1.1.1.1", "show run | include a", "show x; reload", "show x && y", "show `x`", "show $x", "show x > f",
             "showtech", "show\tversion", "show", "  show  version  ", "conf t", "reload", "sh run", "show x\u{7}", "ping\u{a0}x", "show;reload", "ping -n 3 10.1.1.1", "write memory", "show ip int | begin Vlan"];
         for c in corpus {
             let v = review.evaluate(c, Source::Ai);
-            assert_eq!(v.action == Action::Allow, is_read_only(c), "{c:?} -> {v:?}");
+            assert_eq!(v.action == Action::Allow, old_read_only(c), "{c:?} -> {v:?}");
+            assert_eq!(is_read_only(c), old_read_only(c), "the one definition agrees with the old check: {c:?}");
             if v.action != Action::Allow {
                 // control characters were refused outright in Review mode; everything else that was not read-only was confirmed
                 let control = c.chars().any(|ch| ch.is_control() && ch != '\t');
@@ -414,9 +450,9 @@ mod tests {
         // the AI cannot send a placeholder the app fills in; a plugin builds them on purpose
         for p in ["review", "readonly", "readwrite"] {
             let e = Policy::preset(p).unwrap().compile().unwrap();
-            assert_eq!(e.evaluate("snmp-server community {{secret:network/snmp#a}} RO", Source::Ai).action, Action::Block, "{p}");
+            assert_eq!(e.evaluate("set token {{secret:team/service#a}} RO", Source::Ai).action, Action::Block, "{p}");
         }
-        assert_ne!(Policy::review().compile().unwrap().evaluate("snmp-server community {{secret:network/snmp#a}} RO", Source::Plugin).action, Action::Block);
+        assert_ne!(Policy::review().compile().unwrap().evaluate("set token {{secret:team/service#a}} RO", Source::Plugin).action, Action::Block);
     }
 
     #[test]
@@ -448,6 +484,6 @@ mod tests {
         assert_eq!((empty.rules.len(), empty.default), (0, Action::Confirm), "an empty file confirms everything");
         // the AI is told the policy in plain words, enabled rules only
         let s = Policy::review().compile().unwrap().summary();
-        assert_eq!((s["default"].as_str(), s["rules"].as_array().unwrap().len(), s["rules"][1]["appliesTo"].as_str()), (Some("confirm"), 3, Some("AI")));
+        assert_eq!((s["default"].as_str(), s["rules"].as_array().unwrap().len(), s["rules"][1]["appliesTo"].as_str()), (Some("confirm"), 4, Some("AI")));
     }
 }

@@ -110,6 +110,7 @@ Files are plain names in that one folder (no sub-folders). A file the device wri
             .filter(|e| e.path().is_file()).map(|e| format!("{} ({} bytes)", e.file_name().to_string_lossy(), e.metadata().map(|m| m.len()).unwrap_or(0))).collect();
         out.push_str(&format!("Files now: {}
 ", if files.is_empty() { "(none)".into() } else { files.join(", ") }));
+        out.push_str("Only this computer, the addresses of the open sessions and the addresses the user listed may use it. A device that sends TFTP from a different address than the one you use for SSH (a loopback or source interface) is refused with an Access violation: tell the user to add that address under View, TFTP server.\n");
         out.push_str("Address each session should use to reach this computer:
 ");
         for s in self.sessions_info().iter().filter(|s| s["closed"] != true && !s["host"].as_str().unwrap_or("").is_empty()) {
@@ -238,6 +239,11 @@ Files are plain names in that one folder (no sub-folders). A file the device wri
         }).collect()
     }
 
+    /// The hosts (addresses or names) of the open SSH sessions, for the TFTP server's list of who may use it.
+    pub fn session_hosts(&self) -> Vec<String> {
+        self.sessions_info().iter().filter(|s| s["closed"] != true).filter_map(|s| s["host"].as_str().filter(|h| !h.is_empty()).map(String::from)).collect()
+    }
+
     pub fn snapshot(&self, id: u32) -> Option<(Vec<u8>, u16, u16)> {
         self.sessions.lock().unwrap().iter().find(|e| e.id == id).map(|e| e.session.snapshot())
     }
@@ -300,11 +306,14 @@ Files are plain names in that one folder (no sub-folders). A file the device wri
             cmds = after;
         }
         // The pager is only managed around read-only commands. Changes (and configuration mode, where "terminal length" is invalid) get none.
-        let all_read = cmds.iter().all(|c| allowed(c));
+        let all_read = cmds.iter().all(|c| policy::is_read_only(c));
         let (poff, pon) = if all_read { (off, on) } else { (String::new(), String::new()) };
         let mut out = note;
         for (i, c) in cmds.iter().enumerate() {
-            let r = session.run(c, &poff, &pon, Duration::from_millis(max_wait_ms)).await.map_err(|e| format!("{out}Stopped at line {} of {} ({c}): {e}", i + 1, cmds.len()))?;
+            // A change can sit silent while the device works (copy run start, write memory): wait for the prompt, for up to a minute at least.
+            let sent = if all_read { session.run(c, &poff, &pon, Duration::from_millis(max_wait_ms)).await }
+                       else { session.run_patient(c, &poff, &pon, Duration::from_millis(max_wait_ms.max(60_000))).await };
+            let r = sent.map_err(|e| format!("{out}Stopped at line {} of {} ({c}): {e}", i + 1, cmds.len()))?;
             out.push_str(&r);
             if !r.ends_with('\n') {
                 out.push('\n');
@@ -352,14 +361,6 @@ fn looks_failed(output: &str) -> bool {
     output.lines().any(|l| l.trim_start().starts_with('%'))
 }
 
-/// Is this a read-only command (show, display, ping; nothing that chains or redirects)? Only used to decide when the pager is managed
-/// around a command: whether it may be sent at all is the policy's decision (policy.rs).
-pub fn allowed(cmd: &str) -> bool {
-    let c = cmd.trim().to_lowercase();
-    let first = c.split_whitespace().next().unwrap_or("");
-    ["show", "display", "ping"].contains(&first) && !c.chars().any(|ch| ch.is_control() || ";&`$<>".contains(ch))
-}
-
 /// `ready` flips to true once the port is bound, so the UI can show whether AI tools can connect.
 pub async fn serve(hub: Arc<Hub>, port: u16, ready: Arc<AtomicBool>) -> std::io::Result<()> {
     let app = Router::new()
@@ -375,14 +376,9 @@ pub async fn serve(hub: Arc<Hub>, port: u16, ready: Arc<AtomicBool>) -> std::io:
     axum::serve(listener, app).await
 }
 
-/// Constant-time compare, so the token can't be guessed byte by byte from response timing.
-fn same(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
-}
-
 async fn auth(State(h): State<Arc<Hub>>, req: Request<axum::body::Body>, next: Next) -> Response {
     let ok = req.headers().get("authorization").and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer ")).is_some_and(|t| same(t.as_bytes(), h.token.as_bytes()));
+        .and_then(|v| v.strip_prefix("Bearer ")).is_some_and(|t| crate::vault::same(t.as_bytes(), h.token.as_bytes())); // constant time: the token cannot be guessed from response timing
     if ok { next.run(req).await } else { (StatusCode::UNAUTHORIZED, "missing or wrong token (the app's terminals set SSH_CLAUDE_TOKEN)").into_response() }
 }
 
@@ -635,9 +631,9 @@ mod tests {
     async fn secrets_the_app_typed_are_blanked_for_the_ai_and_placeholders_are_not_sendable_by_it() {
         let h = Hub::new("t".into());
         h.add_secrets(vec!["Sup3rS3cret".into(), "ab".into(), "Sup3rS3cret".into()]);
-        assert_eq!(h.scrub("snmp-server user x auth sha Sup3rS3cret ab".into()), "snmp-server user x auth sha [secret] ab", "short values are left alone");
+        assert_eq!(h.scrub("set user x key Sup3rS3cret ab".into()), "set user x key [secret] ab", "short values are left alone");
         assert_eq!(h.secrets.lock().unwrap().len(), 1, "no duplicates");
-        let e = h.run_batch(None, vec!["snmp-server community {{secret:network/snmp#a.b}} RO".into()], 1000).await.unwrap_err();
+        let e = h.run_batch(None, vec!["set token {{secret:team/service#a.b}} RO".into()], 1000).await.unwrap_err();
         assert!(e.contains("propose_commands"), "{e}");
     }
 
@@ -656,7 +652,7 @@ mod tests {
         let h = Hub::new("t".into());
         assert!(h.app("tftp_status", json!({})).await.unwrap().starts_with("TFTP server: OFF"));
         assert!(h.app("tftp_on", json!({})).await.is_err());
-        h.tftp.start(std::env::temp_dir().join(format!("ssh-claude-tftp-hub-{}", std::process::id())), 0).await.unwrap();
+        h.tftp.start(std::env::temp_dir().join(format!("ssh-claude-tftp-hub-{}", std::process::id())), 0, crate::tftp::anyone()).await.unwrap();
         assert!(h.app("tftp_status", json!({})).await.unwrap().starts_with("TFTP server: ON"));
         h.tftp.stop();
     }
@@ -671,11 +667,11 @@ mod tests {
     #[test]
     fn gate() {
         for ok in ["show version", "SHOW ip int brief", "show run | include vlan", "ping 10.0.0.1", "display cur"] {
-            assert!(allowed(ok), "{ok}");
+            assert!(policy::is_read_only(ok), "{ok}");
         }
         for bad in ["", "conf t", "showtech", "show x; conf t", "show x && reload", "show x\rconf t",
                     "show x > flash:f", "show `id`", "show $(id)", "\u{3}"] {
-            assert!(!allowed(bad), "{bad:?}");
+            assert!(!policy::is_read_only(bad), "{bad:?}");
         }
     }
 }
