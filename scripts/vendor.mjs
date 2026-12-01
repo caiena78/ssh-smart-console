@@ -1,5 +1,6 @@
 // Copy xterm UMD bundles next to index.html so no bundler is needed.
-import { copyFileSync } from "node:fs";
+import { copyFileSync, mkdirSync } from "node:fs";
+mkdirSync("ui/vendor", { recursive: true });
 const n = "node_modules/@xterm/";
 copyFileSync(n + "xterm/lib/xterm.js", "ui/vendor/xterm.js");
 copyFileSync(n + "xterm/css/xterm.css", "ui/vendor/xterm.css");
