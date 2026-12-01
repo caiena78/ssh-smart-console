@@ -1075,6 +1075,68 @@ Read these before using it on real equipment.
 
 ## Deployment
 
+### macOS setup (from a fresh Mac)
+
+Everything needed to build and run the app on a Mac that has nothing installed. The macOS build is untested (see [Requirements](#requirements)), so expect to fix problems on the first try. Both Apple Silicon and Intel Macs work the same way; the only difference is where Homebrew installs itself.
+
+1. **Xcode Command Line Tools** (the compiler, linker and `git`). A dialog opens; accept it and wait for it to finish. You do not need the full Xcode app.
+
+   ```bash
+   xcode-select --install
+   ```
+
+2. **Homebrew** (the Mac package manager):
+
+   ```bash
+   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+   ```
+
+   On an **Apple Silicon** Mac (M1 and later) Homebrew lives in `/opt/homebrew`, which is not on your PATH yet. Add it, then check it works. (On an Intel Mac it installs to `/usr/local`, which is already on the PATH, so skip the first line.)
+
+   ```bash
+   echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> ~/.zprofile && eval "$(/opt/homebrew/bin/brew shellenv)"
+   brew --version
+   ```
+
+3. **Rust**, with `rustup` (the official installer; choose the default install when asked):
+
+   ```bash
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   source "$HOME/.cargo/env"
+   rustc --version && cargo --version
+   ```
+
+4. **Node.js** (the project was developed with v24; any recent version should do):
+
+   ```bash
+   brew install node
+   node --version && npm --version
+   ```
+
+5. **Get the code, install, and run it:**
+
+   ```bash
+   git clone https://github.com/caiena78/ssh-smart-console.git
+   cd ssh-smart-console
+   npm install
+   npm run dev
+   ```
+
+   The first run compiles everything and takes several minutes.
+
+Nothing else is needed to build it. Unlike Linux, the Mac needs no WebKit or OpenSSL packages: the window uses the system's own web view, and the NetBox client uses the system certificate store. A USB serial adapter needs no extra driver for most devices (a few adapter brands need the maker's driver).
+
+**Optional extras:**
+
+| For | Install |
+|---|---|
+| **Plugins** (Python scripts) | `python3` is included with the Command Line Tools. Or `brew install python`. The app tries `python`, `py` and `python3`, in that order. |
+| **HashiCorp Vault sign-in** | `brew tap hashicorp/tap && brew install hashicorp/tap/vault` (the app runs the `vault` command). |
+| **Claude in the app's terminal** | The `claude` command on your PATH (see the Claude Code documentation for installing it). |
+| **Neighbor discovery (CDP/LLDP)** | Nothing to install: it uses the Mac's built-in packet capture library. Capturing packets may need extra permission on macOS (access to the `/dev/bpf` devices, or running with administrator rights); this has not been tested. |
+
+**To build an installer:** `npm run bundle` makes a `.dmg` in `deploy/installers/`. It is unsigned, so on another Mac the first launch needs a right-click on the app, then **Open** (macOS Gatekeeper blocks unsigned programs otherwise). See [Installers for each platform](#installers-for-each-platform).
+
 ### Commands
 
 ```powershell
