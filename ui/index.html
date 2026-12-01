@@ -138,6 +138,9 @@
     #main.nopanel #panel, #main.nopanel #hsplit { display: none; }
     #main.nopanel #sshwrap { flex: 1 1 0 !important; }
     #body.nosidebar #side, #body.nosidebar #vsplit { display: none; }
+    .headbtns { display: flex; align-items: center; }
+    #showSide { align-self: center; margin: 0 2px 0 6px; flex: none; }
+    #body:not(.nosidebar) #showSide { display: none; } /* only when the sessions panel is hidden: the way to bring it back */
 
     /* status bar */
     #status { display: flex; align-items: center; gap: 4px; height: 26px; flex: none; padding: 0 6px; background: var(--bg1); border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
@@ -271,6 +274,7 @@
   <symbol id="i-server" viewBox="0 0 16 16"><rect x="2.5" y="3" width="11" height="4" rx="1"/><rect x="2.5" y="9" width="11" height="4" rx="1"/><path d="M5 5h.01M5 11h.01"/></symbol>
   <symbol id="i-sliders" viewBox="0 0 16 16"><path d="M3 5h6M12 5h1M3 11h1M7 11h6"/><circle cx="10.5" cy="5" r="1.5"/><circle cx="5.5" cy="11" r="1.5"/></symbol>
   <symbol id="i-panel" viewBox="0 0 16 16"><rect x="2.5" y="3" width="11" height="10" rx="1.5"/><path d="M2.5 9.5h11"/></symbol>
+  <symbol id="i-side" viewBox="0 0 16 16"><rect x="2.5" y="3" width="11" height="10" rx="1.5"/><path d="M6.5 3v10"/></symbol>
   <symbol id="i-copy" viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5v-1A1.5 1.5 0 0 0 9 3H4.5A1.5 1.5 0 0 0 3 4.5V9a1.5 1.5 0 0 0 1.5 1.5h1"/></symbol>
   <symbol id="i-lock" viewBox="0 0 16 16"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></symbol>
   <symbol id="i-unlock" viewBox="0 0 16 16"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 4.8-1"/></symbol>
@@ -283,13 +287,14 @@
   <nav id="menubar" aria-label="Application menu"></nav>
   <div id="body">
     <aside id="side">
-      <div class="head"><span>Sessions</span><button class="icon" id="addSession" title="New session (Ctrl+Shift+N)"></button></div>
+      <div class="head"><span>Sessions</span><span class="headbtns"><button class="icon" id="hideSide" title="Hide the sessions panel (Ctrl+Shift+B)"></button><button class="icon" id="addSession" title="New session (Ctrl+Shift+N)"></button></span></div>
       <div class="search"><span class="ic"><svg viewBox="0 0 16 16"><use href="#i-search"/></svg></span><input id="filter" type="text" placeholder="Find a session" /></div>
       <div id="list"></div>
     </aside>
     <div id="vsplit" class="split" title="Drag to resize"></div>
     <main id="main">
       <div id="tabbar">
+        <button class="icon" id="showSide" title="Show the sessions panel (Ctrl+Shift+B)"></button>
         <div id="tabs"></div>
         <button class="icon" id="newTab" title="New session (Ctrl+Shift+N)"></button>
         <span class="spacer"></span>
@@ -379,6 +384,8 @@
   const led = state => h("i", { class: "led " + (state || "") });
 
   $("addSession").append(ic("plus"));
+  $("hideSide").append(ic("side"));
+  $("showSide").append(ic("side"));
   $("newTab").append(ic("plus"));
   $("newTermBtn").append(ic("plus"));
   $("termMenuBtn").append(ic("down"));
@@ -451,7 +458,7 @@
     black: "#1a2027", red: "#ef5b5b", green: "#35d07f", yellow: "#f0b429", blue: "#5b9cf5", magenta: "#c58af9", cyan: "#4cc9f0", white: "#d9e0e7",
     brightBlack: "#5c6773", brightRed: "#ff7b7b", brightGreen: "#5ee89f", brightYellow: "#ffd166", brightBlue: "#82b4ff", brightMagenta: "#dba8ff", brightCyan: "#7fdcf7", brightWhite: "#ffffff",
   };
-  const isShortcut = e => e.ctrlKey && !e.altKey && (e.code === "Backquote" || e.code === "PageUp" || e.code === "PageDown" || (e.shiftKey && (e.code === "KeyN" || e.code === "KeyT")));
+  const isShortcut = e => e.ctrlKey && !e.altKey && (e.code === "Backquote" || e.code === "PageUp" || e.code === "PageDown" || (e.shiftKey && (e.code === "KeyN" || e.code === "KeyT" || e.code === "KeyB")));
 
   // VS Code style: Ctrl+C copies when text is selected (else it is sent); Ctrl+Shift+C always copies.
   function mkTerm(el, fixed = false) { // fixed: a joined session keeps its own size, so the window does not refit it
@@ -486,6 +493,7 @@
     $("main").classList.toggle("nopanel", !layout.panel);
   }
   function toggleSidebar() { layout.sidebar = !layout.sidebar; save("layout", layout); applyLayout(); }
+  $("hideSide").onclick = $("showSide").onclick = toggleSidebar; // the panel's own button hides it, the tab bar's brings it back; the choice is remembered
 
   // What was closed this run, so File > Reopen can bring it back. Terminals reopen fresh (their output is gone);
   // sessions reconnect and ask for the password again if they need one.
@@ -2923,7 +2931,7 @@
     ],
     View: () => [
       ["panel", layout.panel ? "Hide terminal panel" : "Show terminal panel", "", togglePanel, "Ctrl+`"],
-      ["", layout.sidebar ? "Hide sessions sidebar" : "Show sessions sidebar", "", toggleSidebar],
+      ["side", layout.sidebar ? "Hide sessions panel" : "Show sessions panel", "", toggleSidebar, "Ctrl+Shift+B"],
       "-",
       ["sliders", "Colors and fonts...", "Change the colors, fonts and text size", lookWindow],
       ["sliders", "Terminal shell...", "", shellSettings],
@@ -2962,6 +2970,7 @@
     if (e.code === "Backquote") e.shiftKey ? newShell() : togglePanel();
     else if (e.code === "KeyN") editSession(-1);
     else if (e.code === "KeyT") reopenTerm();
+    else if (e.code === "KeyB") toggleSidebar();
     else cycleSsh(e.code === "PageDown" ? 1 : -1);
   });
 

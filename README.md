@@ -113,6 +113,7 @@ The first run compiles everything, which takes several minutes. Later runs take 
 - **Terminal panel.** The **+** opens a terminal in your default shell. The arrow beside it offers Claude, another command, and any other shell on your machine. Double-click a terminal in the list to rename it.
 - **Status bar.** Shows the active session and its pager setting (click it to change), the vault state (click to lock or unlock), and whether the AI server is listening.
 - **Dividers.** Drag the lines between panes to resize. Sizes and the hidden or shown state of the sidebar and terminal panel are remembered.
+- **Collapsing the sessions panel.** The button at the top of the sessions panel (beside **+**) hides it, and the tabs get the whole width. While it is hidden, a matching button at the left end of the tab bar brings it back. **Ctrl+Shift+B** and **View → Hide sessions panel** do the same, and the choice is remembered. (It is Ctrl+Shift+B, not Ctrl+B, because Ctrl+B moves the cursor back on a switch's command line.)
 
 ### Right-click menu on a saved session (sidebar)
 
@@ -168,7 +169,7 @@ SecureCRT items that are not here, because the app has no such thing yet: Lock, 
 | | Auto-lock time | 5, 15, 30, 60 or 120 minutes of idle time, or Never |
 | | Back up vault | Copy the encrypted vault file somewhere |
 | **View** | Hide/Show terminal panel | |
-| | Hide/Show sessions sidebar | |
+| | Hide/Show sessions panel | Ctrl+Shift+B |
 | | Terminal shell | Choose which shell new terminals use |
 | **Help** | How the AI uses your sessions | A summary of this README's AI section |
 | | About... | The version and a link to the GitHub page |
@@ -1009,6 +1010,7 @@ Install the web-view packages your distribution needs for Tauri apps (for Debian
 | Keys | Action |
 |---|---|
 | **Ctrl+Shift+N** | New session |
+| **Ctrl+Shift+B** | Hide or show the sessions panel |
 | **Ctrl+\`** | Hide or show the terminal panel |
 | **Ctrl+Shift+\`** | New terminal |
 | **Ctrl+Shift+T** | Reopen the terminal you closed |
@@ -1189,7 +1191,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 
 ### Version
 
-The version is **0.2.0** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.2" is written 0.2.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.2.1`) to start the release workflow.
+The version is **0.2.1** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.2" is written 0.2.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.2.2`) to start the release workflow.
 
 ### Installers for each platform
 
@@ -1212,7 +1214,7 @@ npm run bundle     # builds the app and makes the installers for this computer
 - **`sshctl` is not on your PATH after installing.** Run it from the app's own terminals, or add the install folder to PATH. It stays a separate program on purpose: the Windows app is a GUI program, and a GUI program cannot reliably send its output to a pipe or file the way `sshctl send "show run" > run.txt` needs.
 - **Only the Windows installers have been built and checked.** The macOS and Linux ones have never been run; expect to fix build problems on the first try. Also, I confirmed the Windows installers are produced, but have not installed one to confirm `sshctl.exe` lands beside the app.
 - **Unsigned.** See the warning below about code signing.
-- **Building all platforms on GitHub.** `.github/workflows/release.yml` builds Windows, macOS (Apple Silicon and Intel) and Linux on their own runners. A pull request or a manual run (Actions tab → Build and release → Run workflow) builds and keeps the installers as run artifacts for 7 days. Pushing a tag such as `git tag v0.2.0 && git push origin v0.2.0` also creates a **draft** GitHub release with every installer and a standalone `sshctl` per platform; review it and publish it yourself. Keep the tag the same as the version (see [Version](#version)).
+- **Building all platforms on GitHub.** `.github/workflows/release.yml` builds Windows, macOS (Apple Silicon and Intel) and Linux on their own runners. A pull request or a manual run (Actions tab → Build and release → Run workflow) builds and keeps the installers as run artifacts for 7 days. Pushing a tag such as `git tag v0.2.1 && git push origin v0.2.1` also creates a **draft** GitHub release with every installer and a standalone `sshctl` per platform; review it and publish it yourself. Keep the tag the same as the version (see [Version](#version)).
 
 Before you give it to other people, know that:
 
