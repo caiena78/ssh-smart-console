@@ -579,6 +579,7 @@
   listen("ssh-opened", wantReconcile);
   listen("ssh-renamed", wantReconcile);
   listen("web-resync", wantReconcile);
+  listen("scope-changed", wantReconcile); // who sees what was changed: look again at which sessions this window may have
 
 
   function renderTabs() {
@@ -1065,9 +1066,10 @@
   let activeTerm = null;
   let ptyStarting = 0;
   let rememberTerms = false; // set once the start-up terminals are open, so the list kept for next time is not overwritten half-restored
-  listen("pty-data", e => { if (WEB && !ptyStarting && !terms.has(e.payload.id)) return; route(terms, termPending, e.payload.id, e.payload.data); }); // another window's terminal is not ours
+  listen("pty-data", e => route(terms, termPending, e.payload.id, e.payload.data)); // a terminal another window started is joined by reconcileTerms; its output waits until then
   listen("pty-exit", e => {
     const t = terms.get(e.payload.id);
+    if (!t) delete termPending[e.payload.id];
     if (t) { t.dead = true; t.term.write("\r\n\x1b[2m[process exited, close this terminal with the x]\x1b[0m\r\n"); renderTerms(); }
   });
 
@@ -1087,14 +1089,15 @@
     }
     $("termEmpty").hidden = terms.size > 0;
     // what is open now, for "Same terminals as last time". Dead ones stay in the list: quitting kills every terminal, and that must not empty it.
-    if (rememberTerms) save("lastTerms", [...terms.values()].map(t => ({ command: t.command, title: t.title, kind: t.kind, shell: t.shell, active: t.id === activeTerm })));
+    if (rememberTerms) save("lastTerms", [...terms.values()].filter(t => !t.attached).map(t => ({ command: t.command, title: t.title, kind: t.kind, shell: t.shell, active: t.id === activeTerm })));
   }
   function activateTerm(id) {
     const t = terms.get(id);
     if (!t) return;
     activeTerm = id;
     for (const o of terms.values()) o.el.style.display = o.id === id ? "block" : "none";
-    t.fit.fit(); t.term.focus();
+    if (!t.attached) t.fit.fit(); // a joined terminal keeps the size it has, so the other window's view is not disturbed
+    t.term.focus();
     renderTerms();
   }
   function killTerm(id) {
@@ -1130,6 +1133,55 @@
       if (activeTerm !== null) activateTerm(activeTerm); else renderTerms();
     } finally { ptyStarting--; }
   }
+  // ---- terminals shared between windows: the desktop window and every web page (admins) can join the terminals the others started,
+  // unless the web interface is set so that each person sees only their own (see scope.rs)
+  const ptyTitle = i => {
+    const c = (i.command || "").trim();
+    const base = /^claude\b/.test(c) ? "Claude" : c ? c.split(/\s+/)[0] : labelFor(i.shell || shellInfo.default);
+    const owner = i.owner || (WEB ? "desktop" : "");
+    return owner ? `${base} (${owner})` : base;
+  };
+  // Join a terminal another window started: start from its screen as it is now, then follow the live output and type into it.
+  async function attachTerm(info) {
+    const el = h("div", { class: "termdiv fixed" });
+    el.style.display = "none";
+    $("terms").append(el);
+    const t = mkTerm(el, true);
+    let snap;
+    try { snap = await invoke("pty_snapshot", { id: info.id }); } catch { t.term.dispose(); el.remove(); delete termPending[info.id]; return; }
+    if (terms.has(info.id)) { t.term.dispose(); el.remove(); return; }
+    t.term.resize(snap.cols, snap.rows);
+    t.term.write(snap.data);
+    const kind = /^claude\b/.test((info.command || "").trim()) ? "claude" : "shell";
+    terms.set(info.id, { id: info.id, title: ptyTitle(info), kind, command: info.command, shell: info.shell, el, ...t, dead: !!info.dead, attached: true });
+    if (info.dead) t.term.write("\r\n\x1b[2m[process exited, close this terminal with the x]\x1b[0m\r\n");
+    else t.term.onData(d => quiet(invoke("pty_write", { id: info.id, data: d })));
+    flush(termPending, info.id, t.term);
+    renderTerms();
+    if (activeTerm === null) activateTerm(info.id);
+  }
+  function dropTerm(id) {
+    const t = terms.get(id);
+    if (!t) return;
+    t.term.dispose(); t.el.remove(); terms.delete(id); delete termPending[id];
+    if (activeTerm === id) { activeTerm = null; const next = [...terms.keys()].pop(); if (next !== undefined) activateTerm(next); }
+  }
+  let termReconcileTimer = null;
+  const wantReconcileTerms = () => { clearTimeout(termReconcileTimer); termReconcileTimer = setTimeout(reconcileTerms, 150); };
+  async function reconcileTerms() { // join the terminals this window may see and does not have; drop joined ones that are gone or no longer visible
+    if (WEB && !can("admin")) return; // terminals are for admins
+    if (ptyStarting) { wantReconcileTerms(); return; }
+    let list;
+    try { list = await invoke("pty_list"); } catch { return; }
+    const ids = new Set(list.map(i => i.id));
+    for (const i of list) if (!terms.has(i.id)) await attachTerm(i);
+    for (const t of [...terms.values()]) if (t.attached && !ids.has(t.id)) dropTerm(t.id);
+    renderTerms();
+  }
+  listen("pty-opened", wantReconcileTerms);
+  listen("web-resync", wantReconcileTerms);
+  listen("scope-changed", wantReconcileTerms);
+
   // --mcp-config connects Claude to the app's ssh MCP server; the prompt file tells it what that server is for.
   // Claude will not remember "trust this folder" for a home folder, so its terminals start in their own folder.
   const CLAUDE_DIR = "~/ssh-claude";
@@ -2643,6 +2695,16 @@
     open.value = st.open ? "open" : "list";
     const allow = h("textarea", { class: "revbox", rows: "4", spellcheck: "false", style: "min-height:70px", placeholder: "10.1.2.3\n10.20.0.0/16" });
     allow.value = (st.allow || []).join("\n");
+    const vis = h("select", {},
+      h("option", { value: "shared" }, "Everyone sees the same sessions and terminals"),
+      h("option", { value: "own-desktop" }, "Each web user sees only their own; this window sees all"),
+      h("option", { value: "own-admins" }, "Each web user sees only their own; admins and this window see all"),
+      h("option", { value: "own-strict" }, "Everyone, this window included, sees only their own"));
+    vis.value = st.visibility || "shared";
+    vis.onchange = async () => { // applies at once: no restart, nobody is signed out
+      try { st = await invoke("web_set_visibility", { mode: vis.value }); toast("Saved. It takes effect now.", "ok"); }
+      catch (e) { toast(String(e), "error"); vis.value = st.visibility || "shared"; }
+    };
     const sync = () => { allow.disabled = open.value === "open"; };
     open.onchange = sync; sync();
     const an = h("input", { type: "text", placeholder: "admin user name", autocomplete: "off" });
@@ -2662,9 +2724,10 @@
         h("p", {}, "Lets people use this app from a browser, with the same sessions you have open here. It is off until you turn it on, and uses HTTPS with a certificate this app makes."), status,
         h("label", { class: "check wide" }, on, h("span", {}, "Turn the web interface on")),
         field("Listen on", bind, "127.0.0.1 = only this computer. 0.0.0.0 = every network interface of this computer.", true), field("Port", port),
+        field("Who sees which sessions and terminals", vis, "A session or terminal belongs to whoever opened it (this window counts as one person). It changes at once, without restarting the web interface, and Claude in a terminal follows it: it reaches only the sessions that person may see.", true),
         field("Who may connect", open, "", true), field("Allowed addresses", allow, "One per line: an address (10.1.2.3) or a range (10.20.0.0/16). Ignored when every address may connect.", true),
         ...first,
-        h("p", { class: "hint" }, "Everyone who signs in shares your open sessions. Operators can only open sessions you have saved. Passwords you type for a connection stay on this computer.")),
+        h("p", { class: "hint" }, "By default everyone who signs in shares your open sessions and terminals; the setting above changes that. Operators can only open sessions you have saved. Passwords you type for a connection stay on this computer.")),
       actions: [{ label: "Close" }, { label: "Users and log...", value: "users" },
         { label: "Apply", kind: "primary", onClick: async () => {
           if (!st.hasAdmin && on.checked && ap.value !== ap2.value) { toast("The two passwords are different.", "error"); return false; }
@@ -2916,6 +2979,7 @@
     if (!WEB || can("admin")) { try { const si = await invoke("shells"); if (si) shellInfo = si; } catch {} }
     updateStatus();
     await reconcile(); // join the sessions that are already open
+    await reconcileTerms(); // and the terminals
     // The desktop opens a terminal on launch. A browser opens nothing for you: open the terminal (admins) yourself when you want it.
     if (!WEB) requestAnimationFrame(async () => {
       const s = settings.startup || "default";

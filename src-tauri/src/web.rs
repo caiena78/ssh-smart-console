@@ -5,6 +5,7 @@
 // copied. Every call passes through required_role(): a command not listed there does not exist for the web (quit, file dialogs).
 // Users and roles are kept in web.json (passwords only as argon2id hashes); sign-in is rate limited; sessions are cookies
 // (HttpOnly, Secure, SameSite=Strict); which client addresses may connect is the user's choice (a list, or open to all).
+use crate::scope::Mode;
 use argon2::{Algorithm, Argon2, Params, Version};
 use axum::{
     extract::{
@@ -70,7 +71,7 @@ pub fn required_role(cmd: &str) -> Option<Role> {
         | "vault_reveal" | "vault_netbox_get" | "vault_netbox_set" | "vault_set_idle" | "netbox_test" | "netbox_fetch"
         | "plugin_write" | "plugin_remove" | "hc_defaults" | "hc_login" | "hc_use_cli" | "hc_logout" | "secret_list" | "secret_set"
         | "secret_delete" | "secret_sync" | "secret_layout" | "prompt_info" | "prompt_use_default" | "prompt_reset" | "prompt_read"
-        | "prompt_write" | "pty_start" | "pty_write" | "pty_resize" | "pty_kill" | "shells"
+        | "prompt_write" | "pty_start" | "pty_write" | "pty_resize" | "pty_kill" | "pty_list" | "pty_snapshot" | "shells"
         | "web_users_list" | "web_users_add" | "web_users_set" | "web_users_delete" | "web_audit" => Admin,
         // these open a file dialog or an editor on the computer the app runs on, or end the app
         "quit" | "export_sessions" | "import_sessions" | "vault_backup" | "prompt_choose" | "prompt_open" => return None,
@@ -81,9 +82,9 @@ pub fn required_role(cmd: &str) -> Option<Role> {
 /// Who may see an event the app emits.
 pub fn event_visible(role: Role, event: &str) -> bool {
     match event {
-        "ssh-data" | "ssh-closed" | "ssh-opened" | "ssh-renamed" | "log-error" | "web-resync" | "config-changed" | "policy-changed" => true,
+        "ssh-data" | "ssh-closed" | "ssh-opened" | "ssh-renamed" | "log-error" | "web-resync" | "config-changed" | "policy-changed" | "scope-changed" => true,
         "vault-locked" | "prompt-problem" => role >= Role::Operator,
-        "pty-data" | "pty-exit" | "app-request" => role >= Role::Admin,
+        "pty-data" | "pty-exit" | "pty-opened" | "app-request" => role >= Role::Admin,
         _ => false,
     }
 }
@@ -119,6 +120,9 @@ pub struct Config {
     pub allow: Vec<String>,
     #[serde(default)]
     pub users: Vec<User>,
+    /// Who sees which sessions and terminals; see scope.rs. Changeable while the server runs.
+    #[serde(default)]
+    pub visibility: Mode,
 }
 
 fn default_bind() -> String { "127.0.0.1".into() }
@@ -126,7 +130,7 @@ fn default_port() -> u16 { 8443 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { enabled: false, bind: default_bind(), port: default_port(), open: false, allow: vec![], users: vec![] }
+        Config { enabled: false, bind: default_bind(), port: default_port(), open: false, allow: vec![], users: vec![], visibility: Mode::default() }
     }
 }
 
@@ -286,7 +290,10 @@ pub type Fut = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
 
 pub trait Backend: Send + Sync + 'static {
     /// Run one app command (already checked against the caller's role).
-    fn invoke(&self, cmd: &str, args: Value, role: Role) -> Fut;
+    fn invoke(&self, cmd: &str, args: Value, role: Role, user: &str) -> Fut;
+    /// Whether an event is for this user: events about a session or terminal go to the people who may see it (scope.rs). The role
+    /// check (event_visible) has already been made.
+    fn event_allowed(&self, user: &str, role: Role, name: &str, payload: &Value) -> bool;
     /// A file of the UI, by path ("index.html", "vendor/xterm.js"), and its content type.
     fn asset(&self, path: &str) -> Option<(Vec<u8>, String)>;
 }
@@ -460,7 +467,7 @@ impl Web {
         let fingerprint = cert_paths(&self.sh.dir).0.exists().then(|| fingerprint_of(&self.sh.dir)).flatten();
         json!({"enabled": cfg.enabled, "running": running.is_some(), "addr": running.as_ref().map(|r| r.addr.to_string()),
                "bind": cfg.bind, "port": cfg.port, "open": cfg.open, "allow": cfg.allow, "users": cfg.users.len(),
-               "hasAdmin": Shared::enabled_admins(&cfg) > 0, "signedIn": signed_in, "fingerprint": fingerprint})
+               "hasAdmin": Shared::enabled_admins(&cfg) > 0, "signedIn": signed_in, "fingerprint": fingerprint, "visibility": cfg.visibility.name()})
     }
 }
 
@@ -518,6 +525,17 @@ impl Web {
 
     pub fn enabled(&self) -> bool {
         self.sh.cfg.lock().unwrap().enabled
+    }
+
+    /// Who sees which sessions and terminals (see scope.rs).
+    pub fn visibility(&self) -> Mode {
+        self.sh.cfg.lock().unwrap().visibility
+    }
+
+    /// Change it, and save it. The server keeps running: it takes effect at once.
+    pub fn set_visibility(&self, m: Mode) -> Result<(), String> {
+        self.sh.cfg.lock().unwrap().visibility = m;
+        self.sh.save()
     }
 
     /// Apply the desktop window's choices; start or stop the server to match. The first time, `first_admin` (name, password) is required.
@@ -786,7 +804,7 @@ async fn invoke_h(State(sh): State<Arc<Shared>>, ConnectInfo(peer): ConnectInfo<
     let name_arg = args["name"].as_str().unwrap_or("").to_string();
     let out = match web_users_cmd(&WebUsers { sh: &sh }, &cmd, &args) {
         Some(r) => r,
-        None => sh.backend.invoke(&cmd, args, role).await,
+        None => sh.backend.invoke(&cmd, args, role, &user).await,
     };
     if audited(&cmd) {
         let how = if out.is_ok() { "ok" } else { "failed" };
@@ -800,7 +818,7 @@ async fn invoke_h(State(sh): State<Arc<Shared>>, ConnectInfo(peer): ConnectInfo<
 }
 
 async fn ws_h(State(sh): State<Arc<Shared>>, headers: HeaderMap, ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>) -> Response {
-    let Some((_, role, sid)) = sh.who(&headers) else { // signed in first: nothing is said to a client that is not
+    let Some((user, role, sid)) = sh.who(&headers) else { // signed in first: nothing is said to a client that is not
         return plain(StatusCode::UNAUTHORIZED, "Signed out.");
     };
     let Ok(ws) = ws else {
@@ -822,7 +840,7 @@ async fn ws_h(State(sh): State<Arc<Shared>>, headers: HeaderMap, ws: Result<WebS
                 _ = down.changed() => break, // the web interface was turned off
                 ev = rx.recv() => match ev {
                     Ok((name, payload)) => {
-                        if event_visible(role, &name) && sock.send(Message::Text(json!({"event": name, "payload": payload}).to_string().into())).await.is_err() { break; }
+                        if event_visible(role, &name) && sh.backend.event_allowed(&user, role, &name, &payload) && sock.send(Message::Text(json!({"event": name, "payload": payload}).to_string().into())).await.is_err() { break; }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => { // too slow: tell the page to ask for the sessions' state again
                         if sock.send(Message::Text(json!({"event": "web-resync", "payload": null}).to_string().into())).await.is_err() { break; }
@@ -876,7 +894,8 @@ mod tests {
 
     struct Stub;
     impl Backend for Stub {
-        fn invoke(&self, cmd: &str, args: Value, _role: Role) -> Fut {
+        fn event_allowed(&self, _: &str, _: Role, _: &str, _: &Value) -> bool { true }
+        fn invoke(&self, cmd: &str, args: Value, _role: Role, _user: &str) -> Fut {
             let cmd = cmd.to_string();
             Box::pin(async move { if cmd == "vault_unlock" { Err("it failed".into()) } else { Ok(json!({"cmd": cmd, "args": args})) } })
         }
@@ -973,6 +992,18 @@ mod tests {
         // many addresses guessing one user name are caught by the per-user limit
         for i in 0..20u8 { a.failed(format!("10.9.0.{i}").parse().unwrap(), "victim"); }
         assert!(a.locked("10.9.9.9".parse().unwrap(), "victim").is_some());
+    }
+
+    #[test]
+    fn who_sees_what_is_saved_and_changes_without_a_restart() {
+        let (w, d) = web("visibility");
+        assert_eq!(w.visibility(), Mode::Shared, "shared is the default");
+        w.set_visibility(Mode::OwnAdmins).unwrap();
+        assert_eq!((w.visibility(), w.status()["visibility"].as_str()), (Mode::OwnAdmins, Some("own-admins")));
+        assert_eq!(Web::new(d.clone(), Arc::new(Stub)).visibility(), Mode::OwnAdmins, "it survives a restart");
+        std::fs::write(d.join("web.json"), r#"{"enabled": false}"#).unwrap();
+        assert_eq!(Web::new(d.clone(), Arc::new(Stub)).visibility(), Mode::Shared, "a config from before this setting existed is shared");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

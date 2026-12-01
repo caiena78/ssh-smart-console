@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 use crate::policy::{self, Action, Source};
 use std::sync::{atomic::{AtomicBool, AtomicU32, Ordering}, Arc, Mutex, RwLock};
 use std::time::Duration;
+use std::collections::HashMap;
+use crate::scope::{self, Kind, Mode, Viewer};
 
 /// What the user decided in the review box: the command to send (and whether they changed it), or why nothing is sent.
 fn review_outcome(reply: Result<Value, String>, original: &str) -> Result<(String, bool), String> {
@@ -36,13 +38,14 @@ struct Entry {
 
 pub struct Hub {
     sessions: Mutex<Vec<Entry>>,
-    active: Mutex<Option<u32>>, // lock order: sessions, then active
+    active: Mutex<HashMap<String, u32>>, // the default tab: one per viewer, or one for everyone when shared; lock order: sessions, then active
     next: AtomicU32,
     pub tftp: crate::tftp::Tftp, // the built-in TFTP server; the user turns it on and off, the AI only reads its state
     policy: RwLock<Arc<policy::Engine>>, // what the AI and plugins may send: see policy.rs
     secrets: Mutex<Vec<String>>, // values the app filled in from a vault; never shown to the AI
     pub bridge: Bridge,
-    token: String,
+    pub scope: scope::Scope, // who owns each session and terminal, and who may see what
+    tokens: Mutex<Vec<(String, Viewer, Option<u32>)>>, // AI tokens: the app's own (the desktop window), and one per terminal a web user started
 }
 
 /// Actions that only look. Everything else changes the app and waits for the user to approve it in the window.
@@ -60,13 +63,13 @@ fn unique_name(others: &[&str], name: &str) -> String {
     unique
 }
 
-fn names(v: &[Entry]) -> String {
+fn names(v: &[&Entry]) -> String {
     if v.is_empty() { "(none)".into() } else { v.iter().map(|e| e.name.clone()).collect::<Vec<_>>().join(", ") }
 }
 
 impl Hub {
     pub fn new(token: String) -> Self {
-        Self { sessions: Mutex::new(vec![]), tftp: Default::default(), active: Mutex::new(None), next: AtomicU32::new(1), policy: RwLock::new(Arc::new(policy::Policy::review().compile().expect("the built-in policy compiles"))), secrets: Mutex::new(vec![]), bridge: Bridge::new(), token } // starts in Review
+        Self { sessions: Mutex::new(vec![]), tftp: Default::default(), active: Mutex::new(HashMap::new()), next: AtomicU32::new(1), policy: RwLock::new(Arc::new(policy::Policy::review().compile().expect("the built-in policy compiles"))), secrets: Mutex::new(vec![]), bridge: Bridge::new(), scope: Default::default(), tokens: Mutex::new(vec![(token, Viewer::desktop(), None)]) } // starts in Review
     }
 
     pub fn policy(&self) -> Arc<policy::Engine> {
@@ -139,8 +142,12 @@ Files are plain names in that one folder (no sub-folders). A file the device wri
         self.secrets.lock().unwrap().iter().fold(s, |t, v| t.replace(v.as_str(), "[secret]"))
     }
 
+    /// A new session id. Its owner is the current viewer from this moment on, so what the session prints while it is still connecting
+    /// (the login banner) already goes only to the people who may see it.
     pub fn alloc_id(&self) -> u32 {
-        self.next.fetch_add(1, Ordering::SeqCst)
+        let id = self.next.fetch_add(1, Ordering::SeqCst);
+        self.scope.register(Kind::Ssh, id, &scope::viewer().name);
+        id
     }
 
     /// Register a session; returns its final name (made unique, so the AI can address it unambiguously).
@@ -148,7 +155,9 @@ Files are plain names in that one folder (no sub-folders). A file the device wri
         let mut v = self.sessions.lock().unwrap();
         let unique = unique_name(&v.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), name);
         v.push(Entry { id, name: unique.clone(), info, session, pager });
-        self.active.lock().unwrap().get_or_insert(id);
+        let owner = scope::viewer().name; // whoever opens a session owns it
+        self.scope.register(Kind::Ssh, id, &owner);
+        self.active.lock().unwrap().entry(self.akey_of(&owner)).or_insert(id);
         unique
     }
 
@@ -161,7 +170,7 @@ Files are plain names in that one folder (no sub-folders). A file the device wri
         let mut v = self.sessions.lock().unwrap();
         let others: Vec<&str> = v.iter().filter(|e| e.id != id).map(|e| e.name.as_str()).collect();
         let unique = unique_name(&others, name);
-        let e = v.iter_mut().find(|e| e.id == id).ok_or("That session is not open.")?;
+        let e = v.iter_mut().find(|e| e.id == id && self.scope.visible_now(Kind::Ssh, id)).ok_or("That session is not open.")?;
         e.name = unique.clone();
         Ok(unique)
     }
@@ -169,36 +178,62 @@ Files are plain names in that one folder (no sub-folders). A file the device wri
     pub fn remove(&self, id: u32) {
         let mut v = self.sessions.lock().unwrap();
         v.retain(|e| e.id != id);
-        let mut a = self.active.lock().unwrap();
-        if *a == Some(id) {
-            *a = v.last().map(|e| e.id);
-        }
+        self.active.lock().unwrap().retain(|_, cur| *cur != id); // whoever had it as the default tab falls back to their latest
     }
 
     pub fn get(&self, id: u32) -> Option<Arc<Session>> {
-        self.sessions.lock().unwrap().iter().find(|e| e.id == id).map(|e| e.session.clone())
+        self.sessions.lock().unwrap().iter().find(|e| e.id == id && self.scope.visible_now(Kind::Ssh, id)).map(|e| e.session.clone())
     }
 
     pub fn set_active(&self, id: u32) {
-        *self.active.lock().unwrap() = Some(id);
+        if self.scope.visible_now(Kind::Ssh, id) {
+            self.active.lock().unwrap().insert(self.akey(), id);
+        }
+    }
+
+    /// Whose default tab: the current viewer's, or everyone's when sessions are shared.
+    fn akey_of(&self, name: &str) -> String {
+        if self.scope.mode() == Mode::Shared { String::new() } else { name.to_string() }
+    }
+    fn akey(&self) -> String {
+        self.akey_of(&scope::viewer().name)
+    }
+
+    /// An AI token for a terminal a web user started: whoever holds it is that user, so their Claude reaches only what they may see.
+    pub fn add_token(&self, token: String, v: Viewer, pty: u32) {
+        self.tokens.lock().unwrap().push((token, v, Some(pty)));
+    }
+    pub fn remove_tokens_of(&self, pty: u32) {
+        self.tokens.lock().unwrap().retain(|t| t.2 != Some(pty));
+    }
+    /// Who a token belongs to. Every token is compared, in constant time each, so none can be guessed from response timing.
+    fn viewer_for(&self, token: &str) -> Option<Viewer> {
+        self.tokens.lock().unwrap().iter().fold(None, |found, (t, v, _)| if crate::vault::same(t.as_bytes(), token.as_bytes()) { Some(v.clone()) } else { found })
+    }
+
+    /// The hosts (addresses or names) of the open SSH sessions, whoever owns them, for the TFTP server's list of who may use it.
+    pub fn session_hosts(&self) -> Vec<String> {
+        self.info(true).iter().filter(|s| s["closed"] != true).filter_map(|s| s["host"].as_str().filter(|h| !h.is_empty()).map(String::from)).collect()
     }
 
     pub fn set_pager(&self, id: u32, off: String, on: String) {
-        if let Some(e) = self.sessions.lock().unwrap().iter_mut().find(|e| e.id == id) {
+        if let Some(e) = self.sessions.lock().unwrap().iter_mut().find(|e| e.id == id && self.scope.visible_now(Kind::Ssh, id)) {
             e.pager = (off, on);
         }
     }
 
     fn resolve(&self, which: Option<&str>) -> Result<(Arc<Session>, (String, String), String), String> {
         let v = self.sessions.lock().unwrap();
+        let mine: Vec<&Entry> = v.iter().filter(|e| self.scope.visible_now(Kind::Ssh, e.id)).collect(); // only what the asker may see
         let e = match which.map(str::trim).filter(|w| !w.is_empty()) {
-            Some(w) => v
+            Some(w) => *mine
                 .iter()
                 .find(|e| e.name.eq_ignore_ascii_case(w) || e.id.to_string() == w)
-                .ok_or_else(|| format!("no session named {w:?}. Open sessions: {}", names(&v)))?,
+                .ok_or_else(|| format!("no session named {w:?}. Open sessions: {}", names(&mine)))?,
             None => {
-                let a = *self.active.lock().unwrap();
-                a.and_then(|a| v.iter().find(|e| e.id == a))
+                let a = self.active.lock().unwrap().get(&self.akey()).copied();
+                *a.and_then(|a| mine.iter().find(|e| e.id == a))
+                    .or_else(|| mine.last())
                     .ok_or("no SSH session is open: ask the user to connect first")?
             }
         };
@@ -210,11 +245,12 @@ Files are plain names in that one folder (no sub-folders). A file the device wri
 
     pub fn list(&self) -> String {
         let v = self.sessions.lock().unwrap();
-        let a = *self.active.lock().unwrap();
-        if v.is_empty() {
+        let a = self.active.lock().unwrap().get(&self.akey()).copied();
+        let mine: Vec<&Entry> = v.iter().filter(|e| self.scope.visible_now(Kind::Ssh, e.id)).collect();
+        if mine.is_empty() {
             return "no SSH sessions are open".into();
         }
-        v.iter()
+        mine.iter()
             .map(|e| {
                 let state = if e.session.is_closed() { "disconnected" } else { "connected" };
                 let act = if Some(e.id) == a { " [active]" } else { "" };
@@ -226,9 +262,14 @@ Files are plain names in that one folder (no sub-folders). A file the device wri
 
     /// The open sessions as data, for a window that has to show them (the desktop window and every web page share them).
     pub fn sessions_info(&self) -> Vec<Value> {
+        self.info(false)
+    }
+
+    /// `all` = every session, whoever owns it (for the app's own use); otherwise only what the current viewer may see.
+    fn info(&self, all: bool) -> Vec<Value> {
         let v = self.sessions.lock().unwrap();
-        let active = *self.active.lock().unwrap();
-        v.iter().map(|e| {
+        let active = self.active.lock().unwrap().get(&self.akey()).copied();
+        v.iter().filter(|e| all || self.scope.visible_now(Kind::Ssh, e.id)).map(|e| {
             let (user, host) = match e.info.split_once('@') {
                 Some((u, rest)) => (u.to_string(), rest.rsplit_once(':').map(|(h, _)| h).unwrap_or(rest).to_string()),
                 None => (String::new(), String::new()), // a serial console
@@ -239,13 +280,8 @@ Files are plain names in that one folder (no sub-folders). A file the device wri
         }).collect()
     }
 
-    /// The hosts (addresses or names) of the open SSH sessions, for the TFTP server's list of who may use it.
-    pub fn session_hosts(&self) -> Vec<String> {
-        self.sessions_info().iter().filter(|s| s["closed"] != true).filter_map(|s| s["host"].as_str().filter(|h| !h.is_empty()).map(String::from)).collect()
-    }
-
     pub fn snapshot(&self, id: u32) -> Option<(Vec<u8>, u16, u16)> {
-        self.sessions.lock().unwrap().iter().find(|e| e.id == id).map(|e| e.session.snapshot())
+        self.sessions.lock().unwrap().iter().find(|e| e.id == id && self.scope.visible_now(Kind::Ssh, id)).map(|e| e.session.snapshot())
     }
 
     pub fn screen(&self, which: Option<&str>) -> Result<String, String> {
@@ -377,9 +413,11 @@ pub async fn serve(hub: Arc<Hub>, port: u16, ready: Arc<AtomicBool>) -> std::io:
 }
 
 async fn auth(State(h): State<Arc<Hub>>, req: Request<axum::body::Body>, next: Next) -> Response {
-    let ok = req.headers().get("authorization").and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer ")).is_some_and(|t| crate::vault::same(t.as_bytes(), h.token.as_bytes())); // constant time: the token cannot be guessed from response timing
-    if ok { next.run(req).await } else { (StatusCode::UNAUTHORIZED, "missing or wrong token (the app's terminals set SSH_CLAUDE_TOKEN)").into_response() }
+    let who = req.headers().get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).and_then(|t| h.viewer_for(t));
+    match who {
+        Some(v) => scope::VIEWER.scope(v, next.run(req)).await, // the request runs as the owner of the token
+        None => (StatusCode::UNAUTHORIZED, "missing or wrong token (the app's terminals set SSH_CLAUDE_TOKEN)").into_response(),
+    }
 }
 
 /// Body: {"action": "...", "args": {...}}
@@ -482,7 +520,7 @@ async fn rpc(State(h): State<Arc<Hub>>, Json(req): Json<Value>) -> Response {
         "initialize" => json!({
             "protocolVersion": req["params"]["protocolVersion"],
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "ssh-claude", "version": "0.1.0"}}),
+            "serverInfo": {"name": "ssh-claude", "version": env!("CARGO_PKG_VERSION")}}),
         "tools/list" => json!({"tools": tools()}),
         "tools/call" => call(&h, &req["params"]).await,
         "ping" => json!({}),
@@ -509,6 +547,99 @@ mod tests {
         s.read_to_string(&mut raw).await.unwrap();
         let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
         (head.split_whitespace().nth(1).unwrap().parse().unwrap(), body.to_string())
+    }
+
+    // ----- who sees which sessions (scope.rs): fake sessions that print nothing and accept anything
+    struct Quiet;
+    impl std::io::Read for Quiet {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(20));
+            Err(std::io::ErrorKind::TimedOut.into())
+        }
+    }
+    struct Sink;
+    impl std::io::Write for Sink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { Ok(b.len()) }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    impl crate::ssh::Console for Sink {
+        fn set_break(&mut self, _: bool) -> Result<(), crate::ssh::Err> { Ok(()) }
+    }
+    /// A session opened by `who`, as the window or a web page would open it.
+    fn open_as(h: &Hub, who: Viewer, name: &str) -> u32 {
+        scope::VIEWER.sync_scope(who, || {
+            let id = h.alloc_id();
+            let s = Session::from_console(Quiet, Box::new(Sink), 24, 80, |_| {}, || {}).unwrap();
+            h.add(id, name, "u@host:22".into(), Arc::new(s), (String::new(), String::new()));
+            id
+        })
+    }
+    fn seen_by(h: &Hub, who: Viewer) -> Vec<String> {
+        scope::VIEWER.sync_scope(who, || h.sessions_info().iter().map(|s| s["name"].as_str().unwrap().to_string()).collect())
+    }
+
+    #[test]
+    fn each_viewer_sees_only_the_sessions_the_setting_allows() {
+        let h = Hub::new("t".into());
+        let (bob, alice) = (Viewer::web("bob", false), Viewer::web("alice", true));
+        let _core = open_as(&h, Viewer::desktop(), "core");
+        let b = open_as(&h, bob.clone(), "edge-b");
+        let a = open_as(&h, alice.clone(), "edge-a");
+        assert_eq!(seen_by(&h, bob.clone()).len(), 3, "shared: everyone sees every session");
+
+        h.scope.set_mode(Mode::OwnDesktop);
+        assert_eq!(seen_by(&h, bob.clone()), ["edge-b"]);
+        assert_eq!(seen_by(&h, alice.clone()), ["edge-a"], "an admin too");
+        assert_eq!(seen_by(&h, Viewer::desktop()).len(), 3, "the desktop window sees all");
+        // what Bob's AI (or Bob's page) can reach: only his own, by every route
+        scope::VIEWER.sync_scope(bob.clone(), || {
+            assert!(h.list().contains("edge-b") && !h.list().contains("edge-a") && !h.list().contains("core"));
+            assert!(h.resolve(Some("edge-a")).err().unwrap().contains("no session named"), "a session he may not see does not exist for him");
+            assert_eq!(h.resolve(None).unwrap().2, "edge-b", "his default tab is one of his own");
+            assert!(h.get(a).is_none() && h.snapshot(a).is_none() && h.rename(a, "mine").is_err());
+            assert!(h.get(b).is_some() && h.snapshot(b).is_some() && h.rename(b, "edge-b2").is_ok());
+            h.set_active(a); // not his: ignored
+            assert_eq!(h.resolve(None).unwrap().2, "edge-b2");
+        });
+
+        h.scope.set_mode(Mode::OwnAdmins);
+        assert_eq!(seen_by(&h, alice).len(), 3, "an admin sees all in own-admins");
+        assert_eq!(seen_by(&h, bob.clone()), ["edge-b2"]);
+        h.scope.set_mode(Mode::OwnStrict);
+        assert_eq!(seen_by(&h, Viewer::desktop()), ["core"], "strict: even the desktop window sees only its own");
+        h.scope.set_mode(Mode::Shared);
+        assert_eq!(seen_by(&h, bob).len(), 3, "back to shared at any time");
+        assert_eq!(h.session_hosts().len(), 3, "the app's own list (the TFTP allow-list) is not narrowed by who asks");
+    }
+
+    #[test]
+    fn a_terminals_ai_token_belongs_to_whoever_started_it() {
+        let h = Hub::new("app-token".into());
+        let bob = Viewer::web("bob", false);
+        h.add_token("bobs-token".into(), bob.clone(), 5);
+        assert_eq!(h.viewer_for("app-token"), Some(Viewer::desktop()), "the app's own token is the desktop window's");
+        assert_eq!(h.viewer_for("bobs-token"), Some(bob));
+        assert!(h.viewer_for("bobs-toke").is_none() && h.viewer_for("").is_none());
+        h.remove_tokens_of(5);
+        assert!(h.viewer_for("bobs-token").is_none(), "the token stops working with the terminal");
+        assert!(h.viewer_for("app-token").is_some());
+    }
+
+    #[tokio::test]
+    async fn the_ai_server_answers_as_the_owner_of_the_token() {
+        let (hub, port) = start().await;
+        open_as(&hub, Viewer::desktop(), "core");
+        open_as(&hub, Viewer::web("bob", false), "edge-b");
+        hub.add_token("bobs-token".into(), Viewer::web("bob", false), 1);
+        hub.scope.set_mode(Mode::OwnDesktop);
+        let (_, desk) = http(port, "GET", "/sessions", Some("secret-token"), "").await;
+        let (_, bobs) = http(port, "GET", "/sessions", Some("bobs-token"), "").await;
+        assert!(desk.contains("core") && desk.contains("edge-b"), "{desk}");
+        assert!(bobs.contains("edge-b") && !bobs.contains("core"), "{bobs}");
+        let (code, msg) = http(port, "GET", "/screen", Some("bobs-token"), "").await;
+        assert_eq!(code, 200, "{msg}"); // his default tab
+        let (code, _) = http(port, "GET", "/sessions", Some("not-a-token"), "").await;
+        assert_eq!(code, 401);
     }
 
     async fn start() -> (Arc<Hub>, u16) {

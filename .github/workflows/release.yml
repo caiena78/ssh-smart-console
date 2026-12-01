@@ -1,6 +1,6 @@
 # Builds the installers on each operating system (Tauri does not cross-compile this app).
 #   - pull requests and manual runs: build only, installers kept as run artifacts for 7 days
-#   - a tag such as v0.1.0: build, then a DRAFT GitHub release holding every installer for you to review and publish
+#   - a tag such as v0.2.0: build, then a DRAFT GitHub release holding every installer for you to review and publish
 name: Build and release
 
 on:

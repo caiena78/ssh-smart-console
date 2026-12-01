@@ -23,6 +23,9 @@ Set up the web interface without the desktop app (stop a running app first):
   smart-ssh-console web disable-user NAME | enable-user NAME | delete-user NAME
   smart-ssh-console web enable [--bind ADDRESS] [--port N] [--allow ADDRESS_OR_RANGE]... [--open]
   smart-ssh-console web disable
+  smart-ssh-console web visibility shared|own-desktop|own-admins|own-strict
+                                             who sees which sessions and terminals: everyone the same (the default), or each web user only
+                                             their own (the desktop window seeing all, the desktop window and admins seeing all, or no one)
   smart-ssh-console web fingerprint          the certificate's SHA-256 fingerprint (to compare in the desktop app)
 
 Passwords are asked for, or read from standard input, or from the SSH_CLAUDE_PASSWORD variable; never given as arguments.
@@ -34,8 +37,11 @@ SSH_CLAUDE_CONFIG_DIR chooses the settings folder.
 struct Null;
 
 impl web::Backend for Null {
-    fn invoke(&self, _: &str, _: serde_json::Value, _: web::Role) -> web::Fut {
+    fn invoke(&self, _: &str, _: serde_json::Value, _: web::Role, _: &str) -> web::Fut {
         Box::pin(async { Err("This is the command line, not a running server.".to_string()) })
+    }
+    fn event_allowed(&self, _: &str, _: web::Role, _: &str, _: &serde_json::Value) -> bool {
+        true
     }
     fn asset(&self, _: &str) -> Option<(Vec<u8>, String)> {
         None
@@ -144,7 +150,7 @@ pub fn run(dir: &Path, args: &[String], password: Password, out: &mut dyn Write)
         write!(out, "{USAGE}").map_err(|e| e.to_string())?;
         return Ok(());
     };
-    let mutating = ["add-user", "set-password", "set-role", "enable-user", "disable-user", "delete-user", "enable", "disable", "fingerprint"];
+    let mutating = ["add-user", "set-password", "set-role", "enable-user", "disable-user", "delete-user", "enable", "disable", "fingerprint", "visibility"];
     if mutating.contains(&cmd.as_str()) && lock::held_by_other(dir) {
         return Err("The app is running with this configuration, and would overwrite the change. Stop it first (or use its Web users window).".into());
     }
@@ -160,6 +166,7 @@ pub fn run(dir: &Path, args: &[String], password: Password, out: &mut dyn Write)
             say(out, format!("Listens on:    {}:{}", s["bind"].as_str().unwrap_or(""), s["port"]))?;
             let allow: Vec<&str> = s["allow"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
             say(out, format!("Who may connect: {}", if s["open"] == true { "every address".to_string() } else if allow.is_empty() { "only this computer".to_string() } else { format!("{} (and this computer)", allow.join(", ")) }))?;
+            say(out, format!("Who sees which sessions and terminals: {}", s["visibility"].as_str().unwrap_or("shared")))?;
             say(out, format!("Users: {}{}", s["users"], if s["hasAdmin"] == true { "" } else { " (no admin yet: add one with web add-user NAME --role admin)" }))?;
             say(out, format!("Certificate fingerprint: {}", s["fingerprint"].as_str().unwrap_or("none yet; it is made when the server first starts, or by web fingerprint")))
         }
@@ -221,6 +228,12 @@ pub fn run(dir: &Path, args: &[String], password: Password, out: &mut dyn Write)
             } else {
                 say(out, "The web interface is off.".into())
             }
+        }
+        "visibility" => {
+            let mode = one(&split(rest, &[], &[])?.0, "setting (shared, own-desktop, own-admins or own-strict)")?;
+            let m = crate::scope::Mode::parse(&mode)?;
+            w.set_visibility(m)?;
+            say(out, format!("Who sees which sessions and terminals: {}.", m.name()))
         }
         "fingerprint" => say(out, w.certificate_fingerprint()?),
         other => Err(format!("Unknown command {other:?}. Run `smart-ssh-console web help`.")),

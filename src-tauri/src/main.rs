@@ -20,6 +20,7 @@ mod policy;
 mod prompt;
 mod remote;
 mod remote_cmds;
+mod scope;
 mod secret_cmds;
 mod secrets;
 mod serial;
@@ -90,6 +91,10 @@ struct Pty {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
+    parser: Arc<Mutex<vt100::Parser>>, // the screen as it is now, so a window that joins this terminal starts from it
+    command: String,                   // what it was started with (as the person typed it), so a joining window can label it
+    dead: Arc<AtomicBool>,             // its process has exited (the terminal stays until it is closed)
+    shell: String,
 }
 struct App {
     ptys: Mutex<HashMap<u32, Pty>>,
@@ -114,8 +119,44 @@ struct App {
 
 /// Tell the desktop window and every connected web page.
 fn emit_all(app: &tauri::AppHandle, event: &str, payload: Value) {
-    web::publish(event, &payload);
-    let _ = app.emit(event, payload);
+    web::publish(event, &payload); // each web page gets only what its user may see (web::ws_h asks the backend)
+    // the desktop window is a viewer like the others: in the strictest setting it does not see what web users open
+    if app.try_state::<App>().map_or(true, |st| st.hub.scope.event_visible(&scope::Viewer::desktop(), event, &payload)) {
+        let _ = app.emit(event, payload);
+    }
+}
+
+/// The MCP config an AI CLI is started with: where the AI server is and the token that says who is asking.
+fn mcp_config_text(token: &str) -> String {
+    format!(r#"{{"mcpServers":{{"ssh":{{"type":"http","url":"http://127.0.0.1:{PORT}/mcp","headers":{{"Authorization":"Bearer {token}"}}}}}}}}"#)
+}
+
+/// A terminal started from the web gets an AI token and MCP config of its own, tied to that user: their Claude reaches only the sessions
+/// they may see. (The desktop window's terminals use the app's own token.) Returns the token and the config file's path.
+fn user_token(st: &App, id: u32, owner: &scope::Viewer) -> Result<(String, String), String> {
+    use chacha20poly1305::aead::{rand_core::RngCore, OsRng};
+    let mut raw = [0u8; 24];
+    OsRng.fill_bytes(&mut raw);
+    let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    let path = mcp_config_path(id);
+    std::fs::write(&path, mcp_config_text(&token)).map_err(|e| format!("Could not write the AI config {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)); // the token is in it
+    }
+    st.hub.add_token(token.clone(), owner.clone(), id);
+    Ok((token, path.display().to_string()))
+}
+
+fn mcp_config_path(pty: u32) -> PathBuf {
+    std::env::temp_dir().join(format!("ssh-claude-mcp-{pty}.json"))
+}
+
+/// The terminal is gone: its token stops working and its config file is deleted.
+fn drop_user_token(hub: &mcp::Hub, pty: u32) {
+    hub.remove_tokens_of(pty);
+    let _ = std::fs::remove_file(mcp_config_path(pty));
 }
 
 fn touch(st: &App) {
@@ -262,11 +303,17 @@ fn log_start(st: State<App>, id: u32, name: String, host: String, opts: log::Opt
 /// Stop saving a session to a file; the last unfinished line is written first.
 #[tauri::command]
 fn log_stop(st: State<App>, id: u32) -> Option<String> {
+    if !st.hub.scope.visible_now(scope::Kind::Ssh, id) {
+        return None;
+    }
     st.logs.lock().unwrap().remove(&id).map(|l| l.path.display().to_string())
 }
 
 #[tauri::command]
 fn ssh_close(app: tauri::AppHandle, st: State<App>, id: u32) {
+    if !st.hub.scope.visible_now(scope::Kind::Ssh, id) {
+        return; // not yours to close
+    }
     st.logs.lock().unwrap().remove(&id); // finishes the log file
     st.hub.remove(id); // dropping the session closes the connection (or frees the serial port)
     emit_all(&app, "ssh-closed", json!({"id": id}));
@@ -596,6 +643,8 @@ async fn web_dispatch(app: tauri::AppHandle, cmd: &str, a: Value, role: web::Rol
         "pty_write" => { pty_write(st, arg!(a, "id"), arg!(a, "data")); Ok(Value::Null) }
         "pty_resize" => { pty_resize(st, arg!(a, "id"), arg!(a, "rows"), arg!(a, "cols")); Ok(Value::Null) }
         "pty_kill" => { pty_kill(st, arg!(a, "id")); Ok(Value::Null) }
+        "pty_list" => Ok(pty_list(st)),
+        "pty_snapshot" => jv(pty_snapshot(st, arg!(a, "id"))?),
         "shells" => Ok(shells()),
         "app_info" => Ok(app_info()),
         other => Err(format!("The web interface has no command {other:?}.")),
@@ -605,9 +654,15 @@ async fn web_dispatch(app: tauri::AppHandle, cmd: &str, a: Value, role: web::Rol
 struct WebBackend(tauri::AppHandle);
 
 impl web::Backend for WebBackend {
-    fn invoke(&self, cmd: &str, args: Value, role: web::Role) -> web::Fut {
+    fn invoke(&self, cmd: &str, args: Value, role: web::Role, user: &str) -> web::Fut {
         let (app, cmd) = (self.0.clone(), cmd.to_string());
-        Box::pin(async move { web_dispatch(app, &cmd, args, role).await })
+        // everything the command does, including opening a session or a terminal, is done as this user
+        let who = scope::Viewer::web(user, role == web::Role::Admin);
+        Box::pin(scope::VIEWER.scope(who, async move { web_dispatch(app, &cmd, args, role).await }))
+    }
+
+    fn event_allowed(&self, user: &str, role: web::Role, name: &str, payload: &Value) -> bool {
+        self.0.state::<App>().hub.scope.event_visible(&scope::Viewer::web(user, role == web::Role::Admin), name, payload)
     }
 
     fn asset(&self, path: &str) -> Option<(Vec<u8>, String)> {
@@ -641,6 +696,17 @@ async fn web_configure(web: State<'_, Arc<web::Web>>, enabled: bool, bind: Strin
                        admin_name: Option<String>, admin_password: Option<String>) -> Result<Value, String> {
     let first = match (admin_name, admin_password) { (Some(n), Some(p)) if !n.trim().is_empty() => Some((n.trim().to_string(), p)), _ => None };
     web.configure(web::Settings { enabled, bind, port, open, allow }, first).await?;
+    Ok(web.status())
+}
+
+/// Who sees which sessions and terminals (see scope.rs). Takes effect at once, without restarting the web server. Only the desktop
+/// window can change it (it is not in web_dispatch).
+#[tauri::command]
+fn web_set_visibility(app: tauri::AppHandle, web: State<Arc<web::Web>>, st: State<App>, mode: String) -> Result<Value, String> {
+    let m = scope::Mode::parse(&mode)?;
+    web.set_visibility(m)?;
+    st.hub.scope.set_mode(m);
+    emit_all(&app, "scope-changed", json!({"mode": m.name()})); // every window looks again at what it may see
     Ok(web.status())
 }
 
@@ -763,19 +829,35 @@ fn prompt_open(app: tauri::AppHandle, st: State<App>) -> Result<(), String> {
 
 #[tauri::command]
 fn pty_start(app: tauri::AppHandle, st: State<App>, rows: u16, cols: u16, command: String, shell: String, dir: Option<String>) -> Result<u32, String> {
+    let id = st.next_pty.fetch_add(1, Ordering::SeqCst);
+    // The owner is whoever starts it (the desktop window, or the web user). A web user's terminal gets an AI token of its own.
+    let owner = scope::viewer();
+    st.hub.scope.register(scope::Kind::Pty, id, &owner.name);
+    let (token, mcp_cfg) = if owner.is_desktop() { (st.token.clone(), st.mcp_cfg.clone()) } else { user_token(&st, id, &owner)? };
+    let r = pty_spawn(&app, &st, id, rows, cols, command, shell, dir, &owner, &token, &mcp_cfg);
+    if r.is_err() {
+        drop_user_token(&st.hub, id);
+    }
+    r.map(|_| id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pty_spawn(app: &tauri::AppHandle, st: &App, id: u32, rows: u16, cols: u16, command: String, shell: String, dir: Option<String>,
+             owner: &scope::Viewer, token: &str, mcp_cfg: &str) -> Result<(), String> {
     // `shell` empty = the OS default (PowerShell on Windows, $SHELL on macOS and Linux).
     let shell = if shell.trim().is_empty() { shell::default_shell() } else { shell.trim().to_string() };
+    let typed = command.clone();
     // Placeholders become literals quoted for that shell, so paths with spaces are safe.
     let command = command
-        .replace("{mcp}", &shell::quote(&shell, &st.mcp_cfg))
-        .replace("{prompt}", &shell::quote(&shell, &prompt_file(&app, &st)?.display().to_string()));
+        .replace("{mcp}", &shell::quote(&shell, mcp_cfg))
+        .replace("{prompt}", &shell::quote(&shell, &prompt_file(app, st)?.display().to_string()));
     let pair = native_pty_system().openpty(size(rows, cols)).map_err(|e| e.to_string())?;
     let mut cmd = shell::build_command(&shell, &command);
-    cmd.env("SSH_CLAUDE_PROMPT", prompt_file(&app, &st)?); // where Claude's instructions are, so an AI can find and edit them
+    cmd.env("SSH_CLAUDE_PROMPT", prompt_file(app, st)?); // where Claude's instructions are, so an AI can find and edit them
     cmd.env("TERM", "xterm-256color");
     cmd.env("SSH_CLAUDE_PORT", PORT.to_string());
-    cmd.env("SSH_CLAUDE_TOKEN", &st.token);
-    cmd.env("SSH_CLAUDE_MCP", &st.mcp_cfg); // the MCP config path, for launching an AI CLI by hand
+    cmd.env("SSH_CLAUDE_TOKEN", token);
+    cmd.env("SSH_CLAUDE_MCP", mcp_cfg); // the MCP config path, for launching an AI CLI by hand
     // The chosen start folder, else the home folder (like a normal terminal; never this project's folder).
     if let Some(d) = start_dir(dir.as_deref(), home_dir()) {
         cmd.cwd(d);
@@ -787,9 +869,12 @@ fn pty_start(app: tauri::AppHandle, st: State<App>, rows: u16, cols: u16, comman
     let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
-    let id = st.next_pty.fetch_add(1, Ordering::SeqCst);
-    st.ptys.lock().unwrap().insert(id, Pty { master: pair.master, writer, child });
+    let nz = |n: u16| std::num::NonZeroU16::new(n.max(1)).unwrap();
+    let parser = Arc::new(Mutex::new(vt100::Parser::new(nz(rows), nz(cols), 2000)));
+    let dead = Arc::new(AtomicBool::new(false));
+    st.ptys.lock().unwrap().insert(id, Pty { master: pair.master, writer, child, parser: parser.clone(), command: typed.clone(), dead: dead.clone(), shell: shell.clone() });
 
+    let (app_t, hub) = (app.clone(), st.hub.clone());
     std::thread::spawn(move || {
         let (mut buf, mut carry) = ([0u8; 8192], Vec::<u8>::new());
         while let Ok(n) = reader.read(&mut buf) {
@@ -802,15 +887,20 @@ fn pty_start(app: tauri::AppHandle, st: State<App>, rows: u16, cols: u16, comman
                 Ok(_) => carry.len(),
                 Err(e) => e.valid_up_to(),
             };
+            parser.lock().unwrap().process(&carry[..ok]);
             let s = String::from_utf8_lossy(&carry[..ok]).into_owned();
             carry.drain(..ok);
             if !s.is_empty() {
-                emit_all(&app, "pty-data", json!({"id": id, "data": s}));
+                emit_all(&app_t, "pty-data", json!({"id": id, "data": s}));
             }
         }
-        emit_all(&app, "pty-exit", json!({"id": id}));
+        dead.store(true, Ordering::SeqCst);
+        drop_user_token(&hub, id); // the terminal is gone: so is its AI token
+        emit_all(&app_t, "pty-exit", json!({"id": id}));
     });
-    Ok(id)
+    // every other window that may see it opens it too
+    emit_all(&app, "pty-opened", json!({"id": id, "command": typed, "shell": shell, "rows": rows, "cols": cols, "owner": owner.name}));
+    Ok(())
 }
 
 fn home_dir() -> Option<std::path::PathBuf> {
@@ -866,6 +956,9 @@ fn shells() -> Value {
 
 #[tauri::command]
 fn pty_write(st: State<App>, id: u32, data: String) {
+    if !st.hub.scope.visible_now(scope::Kind::Pty, id) {
+        return;
+    }
     if let Some(p) = st.ptys.lock().unwrap().get_mut(&id) {
         let _ = p.writer.write_all(data.as_bytes());
     }
@@ -873,16 +966,51 @@ fn pty_write(st: State<App>, id: u32, data: String) {
 
 #[tauri::command]
 fn pty_resize(st: State<App>, id: u32, rows: u16, cols: u16) {
+    if !st.hub.scope.visible_now(scope::Kind::Pty, id) {
+        return;
+    }
     if let Some(p) = st.ptys.lock().unwrap().get(&id) {
         let _ = p.master.resize(size(rows, cols));
+        if let (Some(r), Some(c)) = (std::num::NonZeroU16::new(rows), std::num::NonZeroU16::new(cols)) {
+            p.parser.lock().unwrap().screen_mut().set_size(r, c);
+        }
     }
 }
 
 #[tauri::command]
 fn pty_kill(st: State<App>, id: u32) {
+    if !st.hub.scope.visible_now(scope::Kind::Pty, id) {
+        return;
+    }
     if let Some(mut p) = st.ptys.lock().unwrap().remove(&id) {
         let _ = p.child.kill(); // dropping the master also closes the pseudo console
     }
+}
+
+/// The terminals the asker may see, so a window can open the ones another window started.
+#[tauri::command]
+fn pty_list(st: State<App>) -> Value {
+    let mut list: Vec<Value> = st.ptys.lock().unwrap().iter().filter(|(id, _)| st.hub.scope.visible_now(scope::Kind::Pty, **id)).map(|(id, p)| {
+        let (rows, cols) = p.parser.lock().unwrap().screen().size();
+        json!({"id": id, "command": p.command, "shell": p.shell, "rows": rows.get(), "cols": cols.get(), "dead": p.dead.load(Ordering::SeqCst), "owner": st.hub.scope.owner(scope::Kind::Pty, *id)})
+    }).collect();
+    list.sort_by_key(|v| v["id"].as_u64());
+    Value::Array(list)
+}
+
+/// A terminal's screen as it is now, so a window that joins it starts from that and then follows the live output.
+#[tauri::command]
+fn pty_snapshot(st: State<App>, id: u32) -> Result<Value, String> {
+    let gone = || "That terminal is gone.".to_string();
+    if !st.hub.scope.visible_now(scope::Kind::Pty, id) {
+        return Err(gone());
+    }
+    let ptys = st.ptys.lock().unwrap();
+    let p = ptys.get(&id).ok_or_else(gone)?;
+    let parser = p.parser.lock().unwrap();
+    let screen = parser.screen();
+    let (rows, cols) = screen.size();
+    Ok(json!({"data": String::from_utf8_lossy(&screen.state_formatted().into_bytes()), "rows": rows.get(), "cols": cols.get()}))
 }
 
 /// The window's answer to an app-control request (see bridge.rs). Only the window can call this.
@@ -987,8 +1115,7 @@ fn main() {
     let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
 
     let mcp_cfg = std::env::temp_dir().join("ssh-claude-mcp.json");
-    let cfg = format!(r#"{{"mcpServers":{{"ssh":{{"type":"http","url":"http://127.0.0.1:{PORT}/mcp","headers":{{"Authorization":"Bearer {token}"}}}}}}}}"#);
-    std::fs::write(&mcp_cfg, cfg).expect("write mcp config");
+    std::fs::write(&mcp_cfg, mcp_config_text(&token)).expect("write mcp config");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1029,11 +1156,12 @@ fn main() {
             // Auto-lock: once idle for the configured time, drop the open vault (which wipes its secrets) and tell the UI.
             let win = app.handle().clone();
             hub_for_ui.bridge.set_emitter(move |id, action, args| {
-                emit_all(&win, "app-request", json!({"id": id, "action": action, "args": args}));
+                emit_all(&win, "app-request", json!({"id": id, "action": action, "args": args, "owner": scope::viewer().name})); // owner: whose AI asked, so only the people who may see its sessions are asked
             });
             // The web interface: off unless it was left on. Its settings and users are in web.json in the settings folder.
             let web = Arc::new(web::Web::new(config_dir(app.handle())?, Arc::new(WebBackend(app.handle().clone()))));
             app.manage(web.clone());
+            app.state::<App>().hub.scope.set_mode(web.visibility()); // who sees what, as saved
             let web_app = app.handle().clone();
             if headless && !web.enabled() {
                 eprintln!("The web interface is off, so a headless server has nothing to serve. Set it up first, for example:\n  ssh-claude web add-user NAME --role admin\n  ssh-claude web enable --bind 0.0.0.0 --allow 10.0.0.0/8");
@@ -1097,13 +1225,13 @@ fn main() {
             ssh_connect, ssh_forget_host_key, ssh_write, ssh_resize, ssh_close, ssh_rename, log_start, log_stop, set_active, set_pager, mcp_status,
             serial_ports, serial_connect, serial_break, app_reply, set_app_control, tftp_status, tftp_set, app_info, open_repo, discovery_interfaces, discovery_status, discovery_start, discovery_stop,
             prompt_info, prompt_choose, prompt_use_default, prompt_reset, prompt_open, prompt_read, prompt_write,
-            pty_start, pty_write, pty_resize, pty_kill, shells,
+            pty_start, pty_write, pty_resize, pty_kill, pty_list, pty_snapshot, shells,
             config_load, config_save, export_sessions, import_sessions, quit,
             vault_cmds::vault_status, vault_cmds::vault_create, vault_cmds::vault_unlock, vault_cmds::vault_lock, vault_cmds::vault_change_password, vault_cmds::vault_list,
             vault_cmds::vault_save_credential, vault_cmds::vault_delete_credential, vault_cmds::vault_reveal, vault_cmds::vault_netbox_get, vault_cmds::vault_netbox_set,
             vault_cmds::vault_backup, vault_cmds::vault_set_idle, vault_cmds::vault_touch, netbox_test, netbox_fetch, plugin_cmds::plugin_list, plugin_cmds::plugin_run, plugin_cmds::plugin_read, plugin_cmds::plugin_write, plugin_cmds::plugin_remove,
             secret_cmds::hc_defaults, secret_cmds::hc_login, secret_cmds::hc_use_cli, secret_cmds::hc_status, secret_cmds::hc_logout, secret_cmds::secret_resolve, secret_cmds::secret_list, secret_cmds::secret_set, secret_cmds::secret_delete, secret_cmds::secret_sync, secret_cmds::secret_layout,
-            ssh_list, ssh_snapshot, policy_get, policy_set, policy_test, policy_summary, policy_preset, remote_cmds::remote_probe, remote_open, remote_cmds::remote_invoke, web_status, web_configure, web_users_list, web_users_add, web_users_set, web_users_delete, web_audit
+            ssh_list, ssh_snapshot, policy_get, policy_set, policy_test, policy_summary, policy_preset, remote_cmds::remote_probe, remote_open, remote_cmds::remote_invoke, web_status, web_configure, web_set_visibility, web_users_list, web_users_add, web_users_set, web_users_delete, web_audit
         ])
         .build(tauri::generate_context!())
         .expect("tauri failed")
@@ -1134,7 +1262,7 @@ mod web_tests {
         let src = include_str!("main.rs");
         let dispatch = &src[src.find("async fn web_dispatch").unwrap()..src.find("struct WebBackend").unwrap()];
         // closed on purpose: they open a dialog or an editor on this computer, end the app, or change the web interface itself
-        let closed = ["quit", "export_sessions", "import_sessions", "vault_backup", "prompt_choose", "prompt_open", "web_status", "web_configure", "remote_probe", "remote_open", "remote_invoke", "tftp_status", "tftp_set", "open_repo", "discovery_interfaces", "discovery_status", "discovery_start", "discovery_stop"];
+        let closed = ["quit", "export_sessions", "import_sessions", "vault_backup", "prompt_choose", "prompt_open", "web_status", "web_configure", "web_set_visibility", "remote_probe", "remote_open", "remote_invoke", "tftp_status", "tftp_set", "open_repo", "discovery_interfaces", "discovery_status", "discovery_start", "discovery_stop"];
         let cmds = registered();
         assert!(cmds.len() > 60, "found only {} commands", cmds.len());
         for c in &cmds {

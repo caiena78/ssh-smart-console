@@ -224,7 +224,8 @@ mod tests {
 
     struct Echo;
     impl web::Backend for Echo {
-        fn invoke(&self, cmd: &str, args: Value, role: web::Role) -> web::Fut {
+        fn event_allowed(&self, _: &str, _: web::Role, _: &str, _: &Value) -> bool { true }
+        fn invoke(&self, cmd: &str, args: Value, role: web::Role, _user: &str) -> web::Fut {
             let c = cmd.to_string();
             Box::pin(async move { Ok(json!({"cmd": c, "args": args, "role": role.name()})) })
         }

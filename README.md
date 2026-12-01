@@ -903,9 +903,26 @@ Never available in the browser, whatever the role: **Quit**, **Import/Export ses
 ### What is shared
 
 - **The same sessions.** The browser shows the sessions open in the desktop window, and the desktop window shows the ones people open from a browser. A session joined from another window starts from the screen as it is now and then follows it live. Everyone who can type types into the same session, like sharing a screen; the web opens no terminal for you at start.
+- **Shared terminals.** Admins (and the desktop window) see the same local terminals too: a PowerShell, shell or Claude terminal that one window starts appears in the others, which start from its screen as it is now and then follow it live. Everyone who can type types into the same terminal, and closing a terminal with its **x** closes it for everyone. A terminal started by another person is labelled with their name, such as `Claude (alice)`, or `desktop` for one started in the desktop window. The terminals you had open last time, which come back at start-up, are only your own.
 - **A joined tab keeps the session's size.** Only the window that opened a session resizes it, so a second window does not disturb the first (a very large session scrolls in a smaller window).
 - **Saved sessions and settings are shared too.** Windows reload when one saves. A save made from an out-of-date copy is refused (and reloaded), not merged, so two people cannot silently overwrite each other.
 - **Connections use this computer's vault.** A saved session that uses a saved login connects with it without anyone seeing the password. The vault must be unlocked here. The **HashiCorp Vault** sign-in is also this app's: operators and admins who run a plugin use it.
+
+### Who sees which sessions and terminals
+
+By default (**shared**) everyone sees the same open sessions and terminals, as described above. Under **File → Web interface...** you can choose instead that each person sees only their own. A session or terminal belongs to whoever opened it; the desktop window counts as one person.
+
+| Setting | What each person sees |
+|---|---|
+| **Everyone sees the same sessions and terminals** (default) | All sessions and terminals. |
+| **Each web user sees only their own; this window sees all** | A web user sees only what they opened (admins too). The desktop window sees everything. |
+| **Each web user sees only their own; admins and this window see all** | A web user sees only what they opened, except admins, who see everything. The desktop window sees everything. |
+| **Everyone, this window included, sees only their own** | The strictest: the desktop window sees only what it opened, and cannot see what web users opened. |
+
+- **It changes at once.** Pick a setting and it applies without restarting the web interface; nobody is signed out. Switching back to shared shows everything again, because nothing is deleted. Only the desktop window (or `smart-ssh-console web visibility MODE` with the app stopped: `shared`, `own-desktop`, `own-admins` or `own-strict`) can change it, never the web.
+- **What "not yours" means.** Another person's session or terminal is left out of your lists, its screen is not sent to you, and a command that names it (typing, resizing, renaming, closing, logging) is refused as if it were not there.
+- **Claude follows it.** A terminal a web user starts gets an AI token of its own, tied to that user, and it stops working when the terminal closes. The Claude in that terminal can list, read and type into only the sessions that person may see, and the box that asks you to approve its commands goes only to the people who may see its sessions. The desktop window's terminals use the app's own token, which is the desktop window's view.
+- **Limits.** Sessions that were open before you switched are owned by whoever opened them (sessions opened in the desktop window belong to the desktop). The window you use as the desktop sees what its own setting allows, so in the strictest setting it cannot see or close a web user's session. The saved sessions list, the vault, plugins and settings are not per person: they stay shared (see below). Terminals are admin-only in the web, so a viewer or operator never sees any.
 
 ### Security notes
 
@@ -951,7 +968,7 @@ smart-ssh-console --help                     the list of commands
 3. **Note the certificate fingerprint**: `smart-ssh-console web fingerprint`. You compare it when you first connect (a browser's warning, or **Check certificate** in the desktop app's Remote servers window).
 4. **Start it**: `smart-ssh-console --headless`. It prints the address and the fingerprint and runs until Ctrl+C or a termination signal (SIGTERM), which stops it cleanly.
 
-Other commands: `web status`, `web users`, `web add-user NAME --role ...`, `web set-password NAME`, `web set-role NAME ROLE`, `web disable-user NAME`, `web enable-user NAME`, `web delete-user NAME`, `web disable`. The last enabled admin cannot be removed, demoted or disabled, as everywhere else.
+Other commands: `web visibility shared|own-desktop|own-admins|own-strict` (who sees which sessions and terminals), `web status`, `web users`, `web add-user NAME --role ...`, `web set-password NAME`, `web set-role NAME ROLE`, `web disable-user NAME`, `web enable-user NAME`, `web delete-user NAME`, `web disable`. The last enabled admin cannot be removed, demoted or disabled, as everywhere else.
 
 **A running server is not edited under its feet.** A running copy of the app holds a lock on its settings folder. While it runs, `web ...` commands that change anything (users, enable, disable, fingerprint) refuse to run, because the running copy would overwrite the change; `web status` and `web users` still work. Stop the server first, or manage users from a signed-in admin's **File → Web users...**. Two copies cannot run headless on the same settings folder either.
 
@@ -1172,7 +1189,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 
 ### Version
 
-The version is **0.1.0** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.1" is written 0.1.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.1.1`) to start the release workflow.
+The version is **0.2.0** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.2" is written 0.2.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.2.1`) to start the release workflow.
 
 ### Installers for each platform
 
@@ -1195,7 +1212,7 @@ npm run bundle     # builds the app and makes the installers for this computer
 - **`sshctl` is not on your PATH after installing.** Run it from the app's own terminals, or add the install folder to PATH. It stays a separate program on purpose: the Windows app is a GUI program, and a GUI program cannot reliably send its output to a pipe or file the way `sshctl send "show run" > run.txt` needs.
 - **Only the Windows installers have been built and checked.** The macOS and Linux ones have never been run; expect to fix build problems on the first try. Also, I confirmed the Windows installers are produced, but have not installed one to confirm `sshctl.exe` lands beside the app.
 - **Unsigned.** See the warning below about code signing.
-- **Building all platforms on GitHub.** `.github/workflows/release.yml` builds Windows, macOS (Apple Silicon and Intel) and Linux on their own runners. A pull request or a manual run (Actions tab → Build and release → Run workflow) builds and keeps the installers as run artifacts for 7 days. Pushing a tag such as `git tag v0.1.0 && git push origin v0.1.0` also creates a **draft** GitHub release with every installer and a standalone `sshctl` per platform; review it and publish it yourself. Keep the tag the same as the version (see [Version](#version)).
+- **Building all platforms on GitHub.** `.github/workflows/release.yml` builds Windows, macOS (Apple Silicon and Intel) and Linux on their own runners. A pull request or a manual run (Actions tab → Build and release → Run workflow) builds and keeps the installers as run artifacts for 7 days. Pushing a tag such as `git tag v0.2.0 && git push origin v0.2.0` also creates a **draft** GitHub release with every installer and a standalone `sshctl` per platform; review it and publish it yourself. Keep the tag the same as the version (see [Version](#version)).
 
 Before you give it to other people, know that:
 
