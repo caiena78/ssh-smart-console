@@ -1,0 +1,190 @@
+// The SSH and serial session commands (one tab each), and the list of what is open.
+#![allow(unused_imports)]
+use super::*;
+
+// ---------- SSH sessions (one per tab) ----------
+
+#[tauri::command]
+pub async fn ssh_connect(
+    app: tauri::AppHandle, st: State<'_, App>,
+    name: String, host: String, port: u16, user: String, key: String, password: String, credential: String,
+    poff: String, pon: String, rows: u16, cols: u16, log: Option<log::Opts>,
+) -> Result<Value, String> {
+    let (user, auth) = resolve_login(&st, &credential, user, &key, password)?;
+    let id = st.hub.alloc_id();
+    let label = if name.trim().is_empty() { host.clone() } else { name.trim().to_string() };
+    let log_path = match &log { Some(o) => Some(start_log(&st, id, o, &label, &host)?), None => None };
+    let (a1, a2, logs) = (app.clone(), app.clone(), st.logs.clone());
+    let logs2 = logs.clone();
+    // Host keys are checked unless the saved setting says false. Read here, not taken from the caller, so a web page cannot switch it off.
+    let verify = config_load(app.clone()).map(|c| c["settings"]["verifyHostKeys"] != false).unwrap_or(true);
+    let keys = if verify { Some(hostkeys::HostKeys { file: config_dir(&app)?.join("known_hosts.json"), id: hostkeys::id(&host, port) }) } else { None };
+    // shortcut: raw bytes go to the UI as a JSON number array; fine for a PoC, switch to a binary channel if slow.
+    let s = ssh::Session::connect(
+        &host, port, &user, auth, rows, cols, keys,
+        feeder(a1, logs, id),
+        move || { logs2.lock().unwrap().remove(&id); emit_all(&a2, "ssh-closed", json!({"id": id})); },
+    )
+    .await
+    .map_err(|e| { st.logs.lock().unwrap().remove(&id); e.to_string() })?;
+    let name = st.hub.add(id, &label, format!("{user}@{host}:{port}"), Arc::new(s), (poff.trim().into(), pon.trim().into()));
+    emit_all(&app, "ssh-opened", json!({"id": id, "name": name})); // every other window shows the new tab
+    Ok(json!({"id": id, "name": name, "log": log_path}))
+}
+
+/// Forget the saved key of a host, after the user confirmed a changed key is expected (a replaced or reset device).
+#[tauri::command]
+pub fn ssh_forget_host_key(app: tauri::AppHandle, host: String, port: u16) -> Result<bool, String> {
+    hostkeys::forget(&config_dir(&app)?.join("known_hosts.json"), &hostkeys::id(&host, port))
+}
+
+pub fn session(st: &App, id: u32) -> Option<Arc<ssh::Session>> {
+    st.hub.get(id)
+}
+
+#[tauri::command]
+pub async fn ssh_write(st: State<'_, App>, id: u32, data: String) -> Result<(), String> {
+    if let Some(s) = session(&st, id) {
+        s.send(&data).await.map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ssh_resize(st: State<'_, App>, id: u32, rows: u16, cols: u16) -> Result<(), String> {
+    if let Some(s) = session(&st, id) {
+        s.resize(rows, cols).await.map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Open the log file for a new session (before it connects, so the login banner is saved too) and register it.
+pub fn start_log(st: &App, id: u32, o: &log::Opts, name: &str, host: &str) -> Result<String, String> {
+    let path = log::resolve(o, name, host, home_dir().as_deref(), &chrono::Local::now());
+    let logger = log::Logger::open(&path, o).map_err(|e| format!("Could not open the log file {}: {e}", path.display()))?;
+    st.logs.lock().unwrap().insert(id, logger);
+    Ok(path.display().to_string())
+}
+
+/// The data callback for a session: sends it to the window and, if the session is being logged, to its file.
+pub fn feeder(app: tauri::AppHandle, logs: Arc<Mutex<HashMap<u32, log::Logger>>>, id: u32) -> impl Fn(&[u8]) + Send + 'static {
+    move |d: &[u8]| {
+        emit_all(&app, "ssh-data", json!({"id": id, "data": d}));
+        let mut g = logs.lock().unwrap();
+        if let Some(l) = g.get_mut(&id) {
+            if let Err(e) = l.write(d) { // disk full, drive gone: stop logging and say so, the session itself carries on
+                let path = l.path.display().to_string();
+                g.remove(&id);
+                emit_all(&app, "log-error", json!({"id": id, "error": format!("Logging to {path} stopped: {e}")}));
+            }
+        }
+    }
+}
+
+/// Start saving an open session to a file (the tab menu's "Start logging").
+#[tauri::command]
+pub fn log_start(st: State<App>, id: u32, name: String, host: String, opts: log::Opts) -> Result<String, String> {
+    if st.hub.get(id).is_none() {
+        return Err("That session is not open.".into());
+    }
+    if st.logs.lock().unwrap().contains_key(&id) {
+        return Err("This session is already being logged.".into());
+    }
+    start_log(&st, id, &opts, &name, &host)
+}
+
+/// Stop saving a session to a file; the last unfinished line is written first.
+#[tauri::command]
+pub fn log_stop(st: State<App>, id: u32) -> Option<String> {
+    if !st.hub.scope.visible_now(scope::Kind::Ssh, id) {
+        return None;
+    }
+    st.logs.lock().unwrap().remove(&id).map(|l| l.path.display().to_string())
+}
+
+#[tauri::command]
+pub fn ssh_close(app: tauri::AppHandle, st: State<App>, id: u32) {
+    if !st.hub.scope.visible_now(scope::Kind::Ssh, id) {
+        return; // not yours to close
+    }
+    st.logs.lock().unwrap().remove(&id); // finishes the log file
+    st.hub.remove(id); // dropping the session closes the connection (or frees the serial port)
+    emit_all(&app, "ssh-closed", json!({"id": id}));
+}
+
+/// Rename an open tab. The AI addresses sessions by name, so the name changes there too. Returns the final name.
+#[tauri::command]
+pub fn ssh_rename(app: tauri::AppHandle, st: State<App>, id: u32, name: String) -> Result<String, String> {
+    let name = st.hub.rename(id, &name)?;
+    emit_all(&app, "ssh-renamed", json!({"id": id, "name": name}));
+    Ok(name)
+}
+
+// ---------- serial consoles (the same tabs, screens and AI access as SSH) ----------
+
+#[tauri::command]
+pub fn serial_ports() -> Vec<Value> {
+    serial::list_ports().into_iter().map(|(name, label)| json!({"name": name, "label": label})).collect()
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn serial_connect(
+    app: tauri::AppHandle, st: State<'_, App>,
+    name: String, port: String, baud: u32, data_bits: u8, parity: String, stop_bits: u8, flow: String,
+    poff: String, pon: String, rows: u16, cols: u16, log: Option<log::Opts>,
+) -> Result<Value, String> {
+    let port = port.trim().to_string();
+    if port.is_empty() {
+        return Err("Choose a serial port.".into());
+    }
+    let settings = serial::Settings { baud, data_bits, parity, stop_bits, flow };
+    let id = st.hub.alloc_id();
+    let label = if name.trim().is_empty() { port.clone() } else { name.trim().to_string() };
+    let log_path = match &log { Some(o) => Some(start_log(&st, id, o, &label, &port)?), None => None };
+    let (a1, a2, logs) = (app.clone(), app.clone(), st.logs.clone());
+    let logs2 = logs.clone();
+    let s = serial::open(
+        &port, &settings, rows, cols,
+        feeder(a1, logs, id), // same events as SSH: the UI treats both alike
+        move || { logs2.lock().unwrap().remove(&id); emit_all(&a2, "ssh-closed", json!({"id": id})); },
+    )
+    .map_err(|e| { st.logs.lock().unwrap().remove(&id); e.to_string() })?;
+    let name = st.hub.add(id, &label, format!("{port} {}", settings.framing()), Arc::new(s), (poff.trim().into(), pon.trim().into()));
+    emit_all(&app, "ssh-opened", json!({"id": id, "name": name})); // every other window shows the new tab
+    Ok(json!({"id": id, "name": name, "log": log_path}))
+}
+
+/// For the user's own "Send break" button. The AI has no tool for this.
+#[tauri::command]
+pub async fn serial_break(st: State<'_, App>, id: u32) -> Result<(), String> {
+    let s = session(&st, id).ok_or("That session is gone.")?;
+    s.send_break().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_active(st: State<App>, id: u32) {
+    st.hub.set_active(id);
+}
+
+#[tauri::command]
+pub fn set_pager(st: State<App>, id: u32, off: String, on: String) {
+    st.hub.set_pager(id, off.trim().to_string(), on.trim().to_string());
+}
+
+#[tauri::command]
+pub fn mcp_status(st: State<App>) -> bool {
+    st.mcp_ready.load(Ordering::SeqCst)
+}
+
+
+#[tauri::command]
+pub fn ssh_list(st: State<App>) -> Value {
+    Value::Array(st.hub.sessions_info())
+}
+
+/// The screen of a running session, so a second window (the desktop one or a browser) can join it.
+#[tauri::command]
+pub fn ssh_snapshot(st: State<App>, id: u32) -> Result<Value, String> {
+    st.hub.snapshot(id).map(|(data, rows, cols)| json!({"data": data, "rows": rows, "cols": cols})).ok_or_else(|| "That session is gone.".to_string())
+}

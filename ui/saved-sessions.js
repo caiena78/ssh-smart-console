@@ -1,0 +1,406 @@
+// the saved sessions in the sidebar: folders, selecting, dragging.
+// One of the scripts index.html loads in order; they share one global scope, so the order there matters.
+  // ================= saved sessions =================
+  // Sessions and settings live in config.json in the OS config folder (never secrets: those are in the vault).
+  let sessions = [], folders = [], configBroken = false, cfgRev = 0, ownSave = 0; // folders: the ones made on purpose, which stay even when empty
+  function saveConfig() {
+    if (WEB && !can("admin")) { save("settings", settings); return; } // only an admin changes the shared saved sessions and settings
+    if (configBroken) { toast("config.json could not be read, so changes are not being saved. Fix or remove that file and restart.", "error"); return; }
+    ownSave++;
+    invoke("config_save", { config: { version: 1, rev: cfgRev + 1, sessions, folders, settings } }).then(rev => { cfgRev = rev; })
+      .catch(async e => {
+        toast(String(e).includes("another window") ? String(e) : "Could not save settings: " + e, "error");
+        if (String(e).includes("another window")) { await loadConfig(); renderList(); } // take the other window's version
+      }).finally(() => setTimeout(() => ownSave--, 1000));
+  }
+  const persist = saveConfig;
+  async function loadConfig() {
+    let cfg = null;
+    try { cfg = await invoke("config_load"); }
+    catch (e) { configBroken = true; toast(String(e), "error"); } // never overwrite a file we could not read
+    if (!cfg && !configBroken) { // first run with a config file: carry over what the old browser storage held
+      cfg = { version: 1, sessions: load("sessions", []), settings: load("settings", {}) };
+      invoke("config_save", { config: cfg }).catch(e => toast("Could not write config.json: " + e, "error"));
+    }
+    sessions = Array.isArray(cfg?.sessions) ? cfg.sessions : [];
+    folders = Array.isArray(cfg?.folders) ? cfg.folders.filter(f => typeof f === "string") : [];
+    Object.assign(settings, cfg?.settings || {});
+    cfgRev = cfg?.rev || 0;
+    // Once: "Your shell" was the old default and is what every existing config.json holds, so it would never pick up the new default.
+    if (!WEB && !configBroken && !settings.startupMigrated) {
+      settings.startupMigrated = true;
+      if (settings.startup === "default") settings.startup = "last"; // pick "Your shell" again in View > Terminal shell to undo
+      saveConfig();
+    }
+  }
+
+  const folderOpen = new Map(); // folder path -> open? Remembered while the app runs; top-level folders start open.
+  const MAX_PER_FOLDER = 300;   // a folder holding thousands of synced devices would freeze the sidebar; searching narrows it
+
+  // ---- folders of your own: selecting several sessions, dragging, and the folder menu
+  const picked = new Set();                  // the sessions selected in the list (Ctrl or Shift + click)
+  let pickAnchor = null, dragging = null;    // dragging: { sessions: [...] } or { folder: "A/B" }
+  let selFolder = "";                        // the folder path last clicked (or holding the last clicked session): where the + button adds
+  const rowEls = new Map(), rowOrder = [];   // rebuilt with the list
+  const folderOfPath = p => (p === "Sessions" ? "" : p); // the top-level bucket shows the sessions that have no folder
+  const allFolders = () => ST.folderPaths(sessions, folders);
+  const paintSel = () => { for (const [s, el] of rowEls) el.classList.toggle("sel", picked.has(s)); };
+  function pick(s, e) {
+    if (e.ctrlKey || e.metaKey) { if (picked.has(s)) picked.delete(s); else picked.add(s); pickAnchor = s; }
+    else if (e.shiftKey && pickAnchor && rowOrder.includes(pickAnchor) && rowOrder.includes(s)) {
+      const a = rowOrder.indexOf(pickAnchor), b = rowOrder.indexOf(s);
+      picked.clear();
+      for (const x of rowOrder.slice(Math.min(a, b), Math.max(a, b) + 1)) picked.add(x);
+    } else { picked.clear(); picked.add(s); pickAnchor = s; }
+    selFolder = ST.cleanPath(s.folder || "");
+    document.querySelectorAll("#list summary.sel").forEach(el => el.classList.remove("sel"));
+    paintSel();
+  }
+  const targetsOf = s => (picked.has(s) && picked.size > 1 ? [...picked].filter(x => sessions.includes(x)) : [s]); // a menu on a selected session acts on the selection
+
+  /** Put these sessions in a folder ("" = the top level) and say what happened. */
+  function moveInto(list, folder) {
+    const fresh = list.filter(s => s.netbox && !s.netbox.moved).length;
+    const n = ST.moveSessions(list, folder);
+    if (!n) return;
+    saveConfig(); renderList();
+    toast(`Moved ${n} session${n === 1 ? "" : "s"}.` + (fresh ? ` ${fresh} came from the NetBox sync and ${fresh === 1 ? "is" : "are"} now marked as moved out of the NetBox tree: NetBox, then Sync, says what the sync does with ${fresh === 1 ? "it" : "them"}.` : ""), "ok");
+  }
+  /** A folder (and all that is in it) gets a new path: a rename, or a move into another folder. */
+  function moveFolderTo(path, to) {
+    try {
+      const r = ST.renameFolder(sessions, folders, path, to);
+      folders = r.folders;
+      folderOpen.set(ST.cleanPath(to), true);
+      saveConfig(); renderList();
+      if (r.moved) toast(`Moved ${r.moved} session${r.moved === 1 ? "" : "s"} with it.`, "ok");
+    } catch (e) { toast(String(e.message || e), "error"); }
+  }
+  /** Paste what was cut or copied into a folder. */
+  function pasteInto(folder) {
+    if (!sessClip) return;
+    const { mode, items } = sessClip;
+    if (mode === "cut") {
+      const live = items.filter(x => sessions.includes(x));
+      if (!live.length) { toast("Those sessions were deleted.", "error"); sessClip = null; return; }
+      sessClip = null; moveInto(live, folder);
+    } else {
+      for (const it of items) sessions.push(copyOf(it, folder, folder === (it.folder || "") ? uniqueIn(folder, it.name || it.host) : it.name));
+      toast(`Pasted ${items.length} cop${items.length === 1 ? "y" : "ies"}.`, "ok");
+      saveConfig(); renderList();
+    }
+  }
+  /** A session you moved out of the NetBox tree goes back to it at the next sync (or, if the tree already has the device, this extra copy goes). */
+  function returnToTree(s) {
+    const twin = sessions.find(x => x !== s && x.netbox && !x.netbox.moved && x.netbox.kind === s.netbox.kind && x.netbox.id === s.netbox.id);
+    if (twin) { sessions = sessions.filter(x => x !== s); picked.delete(s); toast("The NetBox tree already has this device, so this extra copy was removed.", "ok"); }
+    else { s.netbox = { kind: s.netbox.kind, id: s.netbox.id }; toast("It goes back to its NetBox folder at the next sync.", "ok"); }
+    saveConfig(); renderList();
+  }
+
+  async function newFolder(parent) { // parent: a folder path, or "" for the top level
+    const name = h("input", { type: "text", placeholder: "Lab or Lab/Spares" });
+    const ok = await modal({ title: parent ? `New folder in ${parent}` : "New folder",
+      body: h("div", { class: "form" }, field("Folder name", name, "A / makes a folder inside a folder, so Lab/Spares makes both. The folder stays even with nothing in it.", true)),
+      actions: [{ label: "Cancel" }, { label: "Create", kind: "primary", value: true, onClick: () => { if (!ST.cleanPath(name.value)) { toast("Enter a name.", "error"); return false; } } }] });
+    if (!ok) return;
+    const path = ST.cleanPath((parent ? parent + "/" : "") + name.value);
+    if (!allFolders().includes(path)) folders = [...folders, path];
+    for (const p of ST.folderPaths([{ folder: path }])) folderOpen.set(p, true); // open the new folder and the ones above it
+    saveConfig(); renderList();
+  }
+  async function renameFolderDialog(path) {
+    const name = h("input", { type: "text", value: path });
+    const c = ST.countIn(sessions, path);
+    const ok = await modal({ title: "Rename or move the folder",
+      body: h("div", { class: "form" },
+        field("Folder path", name, "Change the last part to rename the folder. Change the parts before it to move it into another folder. Everything in it comes along.", true),
+        c.netbox ? h("p", { class: "warn wide" }, `${c.netbox} session${c.netbox === 1 ? "" : "s"} in it came from the NetBox sync. Moving ${c.netbox === 1 ? "it marks it" : "them marks them"} as moved out of the NetBox tree: NetBox, then Sync, says what the sync does with ${c.netbox === 1 ? "it" : "them"}.`) : null),
+      actions: [{ label: "Cancel" }, { label: "Rename", kind: "primary", value: true }] });
+    if (ok) moveFolderTo(path, name.value);
+  }
+  async function deleteFolderDialog(path) {
+    const c = ST.countIn(sessions, path), n = c.all;
+    const choice = await modal({ title: `Delete the folder ${path}?`,
+      body: h("div", {}, h("p", {}, n ? `It holds ${n} session${n === 1 ? "" : "s"}, counting the folders under it.` : "It is empty."),
+        c.netbox ? h("p", { class: "warn" }, `${c.netbox} came from the NetBox sync, which adds ${c.netbox === 1 ? "it" : "them"} again unless ${c.netbox === 1 ? "it no longer matches" : "they no longer match"} your filters.`) : null),
+      actions: n ? [{ label: "Keep it" }, { label: "Delete the folder, keep the sessions (they move up a level)", value: "up" }, { label: `Delete the folder and its ${n} session${n === 1 ? "" : "s"}`, kind: "danger", value: "all" }]
+                 : [{ label: "Keep it" }, { label: "Delete", kind: "danger", value: "up" }] });
+    if (!choice) return;
+    const r = ST.deleteFolder(sessions, folders, path, choice);
+    sessions = r.sessions; folders = r.folders; picked.clear();
+    saveConfig(); renderList();
+    toast(choice === "all" ? `Deleted the folder and ${r.removed} session${r.removed === 1 ? "" : "s"}.` : "Deleted the folder.", "ok");
+  }
+  async function moveToDialog(list) {
+    const sel = h("select", {}, h("option", { value: "" }, "Top level (Sessions)"), ...allFolders().map(f => h("option", { value: f }, f)));
+    const fresh = h("input", { type: "text", placeholder: "or type a new folder, such as Lab/Spares" });
+    const ok = await modal({ title: list.length === 1 ? `Move "${list[0].name || list[0].host || list[0].port}"` : `Move ${list.length} sessions`,
+      body: h("div", { class: "form" }, field("Into the folder", sel, "", true), field("Or a new folder", fresh, "What you type here is used instead of the list.", true)),
+      actions: [{ label: "Cancel" }, { label: "Move", kind: "primary", value: true }] });
+    if (!ok) return;
+    const target = ST.cleanPath(fresh.value) || sel.value;
+    if (ST.cleanPath(fresh.value) && !allFolders().includes(target)) folders = [...folders, target];
+    moveInto(list, target);
+    for (const p of ST.folderPaths([{ folder: target }])) folderOpen.set(p, true);
+    saveConfig(); renderList();
+  }
+  function folderMenu(path, ev) {
+    const bucket = path === "Sessions"; // the top level: it cannot be renamed, moved or deleted
+    openMenu(null, [
+      ["plus", "New folder inside...", "", () => newFolder(path)],
+      ...(bucket ? [] : [["pencil", "Rename or move...", "", () => renameFolderDialog(path)], ["trash", "Delete...", "", () => deleteFolderDialog(path)]]),
+      "-",
+      ["", "Paste into this folder", "", () => pasteInto(folderOfPath(path)), "", !sessClip],
+      "-",
+      ["", "Expand all folders", "", () => setAllFolders(true)],
+      ["", "Collapse all folders", "", () => setAllFolders(false)],
+    ], true, { x: ev.clientX, y: ev.clientY });
+  }
+
+  // dragging: onto a folder, or onto a session (beside it), or onto the empty part of the list (the top level)
+  const clearDrop = () => document.querySelectorAll(".drop").forEach(el => el.classList.remove("drop"));
+  function dropOn(folder, e) {
+    e.preventDefault(); e.stopPropagation(); clearDrop();
+    const d = dragging; dragging = null;
+    if (!d) return;
+    if (d.sessions) moveInto(d.sessions.filter(x => sessions.includes(x)), folder);
+    else moveFolderTo(d.folder, folder ? `${folder}/${d.folder.split("/").pop()}` : d.folder.split("/").pop());
+  }
+  function dropTarget(el, folder) { // `el` accepts what is being dragged, into `folder` ("" = the top level)
+    el.ondragover = e => { if (!dragging) return; e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = "move"; clearDrop(); el.classList.add("drop"); };
+    el.ondragleave = () => el.classList.remove("drop");
+    el.ondrop = e => dropOn(folder, e);
+  }
+  dropTarget($("list"), ""); // dragging only starts for an admin (the rows are draggable only for one), so this needs no check
+  $("list").oncontextmenu = e => { // the empty part of the list
+    if (!can("admin") || e.target.closest(".item, summary")) return;
+    e.preventDefault();
+    openMenu(null, [["plus", "New folder...", "", () => newFolder("")], ["", "Paste", "", () => pasteInto(""), "", !sessClip], "-",
+      ["", "Expand all folders", "", () => setAllFolders(true)], ["", "Collapse all folders", "", () => setAllFolders(false)]], true, { x: e.clientX, y: e.clientY });
+  };
+
+  function sessionRow(s, i, openKeys) {
+    const del = btn("trash", "Delete", () => { // two clicks: first arms, second deletes
+      if (del.dataset.arm) { sessions.splice(i, 1); persist(); renderList(); return; }
+      del.dataset.arm = "1"; del.classList.add("arm"); del.title = "Click again to delete";
+      setTimeout(() => { delete del.dataset.arm; del.classList.remove("arm"); del.title = "Delete"; }, 3000);
+    });
+    const row = h("div", { class: "item" + (picked.has(s) ? " sel" : ""), title: (isSerial(s) ? "Serial console: " : "") + where(s), onclick: e => pick(s, e),
+      ondblclick: can("operator") ? () => openSession(s) : null, oncontextmenu: can("admin") ? (e => { e.preventDefault(); sessionMenu(s, e); }) : null,
+      draggable: can("admin") ? "true" : null,
+      ondragstart: e => { dragging = { sessions: targetsOf(s) }; e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", s.name || s.host || ""); },
+      ondragend: () => { dragging = null; clearDrop(); } },
+      led(openKeys.has(where(s)) ? "ok" : ""),
+      h("div", { class: "meta" },
+        h("div", { class: "nm" }, s.name || s.host || s.port, s.netbox ? h("span", { class: "tag", title: s.netbox.moved ? "Came from NetBox; you moved it out of the NetBox tree" : "Managed by the NetBox sync" }, s.netbox.moved ? "NetBox · moved" : "NetBox") : null),
+        settings.showDesc === false ? null : h("div", { class: "sub" }, isSerial(s) ? `${s.port} · ${framing(s)}` : s.host)),
+      h("div", { class: "acts" }, can("operator") ? btn("plug", "Connect", () => openSession(s)) : null, can("admin") ? btn("pencil", "Edit", () => editSession(i)) : null, can("admin") ? del : null));
+    rowEls.set(s, row); rowOrder.push(s);
+    if (can("admin")) dropTarget(row, s.folder || "");
+    return row;
+  }
+
+  // The folder "A/B/C" is nested three levels deep, so a NetBox layout such as tenant/region/site/role reads as a tree.
+  function renderList() {
+    const q = $("filter").value.toLowerCase();
+    const openKeys = new Set([...ssh.values()].filter(s => !s.closed).map(s => where(s.cfg)));
+    const root = { kids: new Map(), items: [] };
+    rowEls.clear(); rowOrder.length = 0;
+    for (const x of [...picked]) if (!sessions.includes(x)) picked.delete(x);
+    if (!q) for (const f of folders) { // folders made on purpose, so an empty one still shows
+      let node = root;
+      for (const part of ST.cleanPath(f).split("/").filter(Boolean)) {
+        if (!node.kids.has(part)) node.kids.set(part, { kids: new Map(), items: [] });
+        node = node.kids.get(part);
+      }
+    }
+    sessions.forEach((s, i) => {
+      if (!`${s.folder} ${s.name} ${s.host} ${s.port}`.toLowerCase().includes(q)) return;
+      let node = root;
+      for (const part of String(s.folder || "Sessions").split("/").map(x => x.trim()).filter(Boolean)) {
+        if (!node.kids.has(part)) node.kids.set(part, { kids: new Map(), items: [] });
+        node = node.kids.get(part);
+      }
+      node.items.push([s, i]);
+    });
+    $("list").textContent = "";
+    if (!root.kids.size && !root.items.length) {
+      $("list").append(h("div", { class: "nolist" }, sessions.length ? "No sessions match." : "No saved sessions yet."));
+      return;
+    }
+    const total = n => n.items.length + [...n.kids.values()].reduce((a, k) => a + total(k), 0);
+    const fill = (parent, node, path, depth) => {
+      for (const [name, kid] of [...node.kids].sort(([a], [b]) => a.localeCompare(b))) parent.append(build(name, kid, `${path}/${name}`, depth + 1));
+      node.items.slice(0, MAX_PER_FOLDER).forEach(([s, i]) => parent.append(sessionRow(s, i, openKeys)));
+      if (node.items.length > MAX_PER_FOLDER) parent.append(h("div", { class: "nolist" }, `${node.items.length - MAX_PER_FOLDER} more. Search to narrow the list.`));
+    };
+    const build = (name, node, path, depth) => {
+      // Open by default: the first two levels, and any folder that is just a doorway to a single sub-folder.
+      const open = q ? true : folderOpen.has(path) ? folderOpen.get(path) : depth < 2 || (node.kids.size === 1 && !node.items.length);
+      const d = h("details", { class: depth ? "sub" : "", open: open ? "" : null },
+        h("summary", {}, ic("right"), h("span", {}, name), h("span", { class: "count" }, String(total(node)))));
+      d.firstChild.firstChild.classList.add("chev");
+      const sum = d.firstChild;
+      sum.classList.toggle("sel", !picked.size && selFolder === folderOfPath(path));
+      sum.addEventListener("click", () => {
+        selFolder = folderOfPath(path); picked.clear(); paintSel();
+        document.querySelectorAll("#list summary.sel").forEach(el => el.classList.remove("sel"));
+        sum.classList.add("sel");
+      });
+      if (can("admin")) {
+        sum.oncontextmenu = e => { e.preventDefault(); e.stopPropagation(); folderMenu(path, e); };
+        dropTarget(sum, folderOfPath(path));
+        if (path !== "Sessions") { // the top level cannot be moved
+          sum.draggable = true;
+          sum.ondragstart = e => { dragging = { folder: path }; e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", path); };
+          sum.ondragend = () => { dragging = null; clearDrop(); };
+        }
+      }
+      d.addEventListener("toggle", () => { // a closed branch is only built when it is first opened, so thousands of devices cost nothing
+        folderOpen.set(path, d.open);
+        if (d.open && !d.dataset.filled) { d.dataset.filled = "1"; fill(d, node, path, depth); }
+      });
+      if (open) { d.dataset.filled = "1"; fill(d, node, path, depth); }
+      return d;
+    };
+    for (const [name, kid] of [...root.kids].sort(([a], [b]) => a.localeCompare(b))) $("list").append(build(name, kid, name, 0));
+    root.items.forEach(([s, i]) => $("list").append(sessionRow(s, i, openKeys)));
+  }
+  $("filter").oninput = renderList;
+
+  async function editSession(idx, kind = "ssh") {
+    const cur = idx >= 0 ? sessions[idx] : { folder: selFolder }; // a new session starts in the selected folder
+    let type = cur.type || kind; // "ssh" or "serial"
+    const src = isSerial(cur) ? { name: cur.name, folder: cur.folder } : cur; // the SSH fields start empty for a serial console
+    const f = {};
+    for (const k of ["name", "folder", "host", "port", "user", "key"]) f[k] = h("input", { type: "text", value: src[k] ?? (k === "port" ? "22" : "") });
+    f.folder.setAttribute("list", "folders");
+    const folderList = h("datalist", { id: "folders" }, ...allFolders().map(v => h("option", { value: v })));
+    const pg = pagerFields(cur.poff ?? PRESETS[0][1], cur.pon ?? PRESETS[0][2]);
+
+    // A saved login from the vault supplies the username and password; the secret never reaches this window.
+    let creds = [];
+    if (vaultState.unlocked) { try { creds = await invoke("vault_list"); } catch {} }
+    const credSel = h("select", {}, h("option", { value: "" }, "None"), ...creds.map(c => h("option", { value: c.id }, `${c.name} (${c.username})`)));
+    credSel.value = creds.some(c => c.id === cur.credential) ? cur.credential : "";
+    credSel.disabled = !vaultState.unlocked;
+    const syncCred = () => {
+      const c = creds.find(x => x.id === credSel.value);
+      if (c) f.user.value = c.username;
+      f.user.readOnly = !!c;
+    };
+    credSel.onchange = syncCred;
+    syncCred();
+    const credNote = vaultState.unlocked ? "The username and password come from the vault."
+      : vaultState.exists ? "Unlock the vault from the Vault menu to choose a saved login."
+      : "Create a vault from the Vault menu to save logins.";
+
+    // ---- serial console line settings
+    const ser = isSerial(cur) ? cur : {};
+    const portIn = h("input", { type: "text", list: "serialports", placeholder: "COM3 or /dev/ttyUSB0", value: ser.port || "" });
+    const portList = h("datalist", { id: "serialports" });
+    const portHint = h("span", { class: "hint" }, "");
+    const refresh = h("button", { class: "btn", type: "button" }, "Refresh");
+    const loadPorts = async () => {
+      let ports = [];
+      try { ports = await invoke("serial_ports"); } catch {}
+      portList.textContent = "";
+      ports.forEach(p => portList.append(h("option", { value: p.name }, p.label)));
+      portHint.textContent = ports.length ? `${ports.length} found. Pick one, or type a path.`
+        : "No serial ports found. Plug in the console cable and press Refresh, or type the port name.";
+      if (!portIn.value && ports.length === 1) portIn.value = ports[0].name;
+    };
+    refresh.onclick = loadPorts;
+    const baud = h("input", { type: "text", list: "bauds", value: ser.baud || "9600" });
+    const bauds = h("datalist", { id: "bauds" }, ...[1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600].map(b => h("option", { value: b })));
+    const pick = (options, value) => { const s = h("select", {}, ...options.map(([v, l]) => h("option", { value: v }, l))); s.value = value; return s; };
+    const dataSel = pick([["8", "8"], ["7", "7"], ["6", "6"], ["5", "5"]], String(ser.data || "8"));
+    const paritySel = pick([["none", "None"], ["even", "Even"], ["odd", "Odd"]], ser.parity || "none");
+    const stopSel = pick([["1", "1"], ["2", "2"]], String(ser.stop || "1"));
+    const flowSel = pick([["none", "None"], ["hardware", "Hardware (RTS/CTS)"], ["software", "Software (XON/XOFF)"]], ser.flow || "none");
+
+    const grpSsh = h("div", { class: "grp" },
+      field("Host or IP address", f.host), field("Port", f.port),
+      field("Saved login", credSel, credNote, true),
+      field("Username", f.user, "", true),
+      field("Private key file", f.key, "Leave empty to use a password. You are asked for it each time you connect.", true));
+    const grpSerial = h("div", { class: "grp" },
+      field("Serial port", h("div", { class: "pwrow" }, portIn, refresh), "", true),
+      h("div", { class: "wide" }, portHint),
+      field("Baud rate", baud), field("Data bits", dataSel),
+      field("Parity", paritySel), field("Stop bits", stopSel),
+      field("Flow control", flowSel, "Most network gear uses 9600, 8 data bits, no parity, 1 stop bit, no flow control.", true));
+    const segSsh = h("button", { type: "button" }, "SSH"), segSer = h("button", { type: "button" }, "Serial console");
+    const setType = t => {
+      type = t;
+      grpSsh.hidden = t !== "ssh"; grpSerial.hidden = t !== "serial";
+      segSsh.classList.toggle("on", t === "ssh"); segSer.classList.toggle("on", t === "serial");
+      if (t === "serial" && !portList.children.length) loadPorts();
+    };
+    segSsh.onclick = () => setType("ssh");
+    segSer.onclick = () => setType("serial");
+
+    const lg = logFields(cur), lgOn = h("input", { type: "checkbox" });
+    lgOn.checked = !!cur.logOn;
+    const lgBox = h("div", { class: "grp" }, ...lg.rows);
+    lgOn.onchange = () => { lgBox.hidden = !lgOn.checked; };
+    lgBox.hidden = !lgOn.checked;
+    const body = h("div", { class: "form" }, folderList, portList, bauds,
+      h("div", { class: "seg wide" }, segSsh, segSer),
+      cur.netbox ? h("p", {}, "This session is managed by the NetBox sync. Its name, folder, address and login are replaced the next time you sync, so change the rules in NetBox settings instead.") : null,
+      field("Name", f.name), field("Folder", f.folder),
+      grpSsh, grpSerial,
+      h("div", { class: "sep" }), ...pagerRows(pg),
+      h("div", { class: "sep" }),
+      h("label", { class: "check wide" }, lgOn, h("span", {}, "Save this session to a file (logging)")), lgBox);
+    setType(type);
+    let saved = null, andConnect = false;
+    const commit = () => {
+      const v = k => f[k].value.trim();
+      let s;
+      if (type === "serial") {
+        const port = portIn.value.trim(), b = baud.value.trim();
+        if (!port) { toast("Choose or type a serial port.", "error"); return false; }
+        if (!/^\d+$/.test(b) || +b === 0) { toast("The baud rate must be a number such as 9600.", "error"); return false; }
+        s = { type: "serial", folder: v("folder"), name: v("name") || port, port, baud: b, data: dataSel.value, parity: paritySel.value, stop: stopSel.value, flow: flowSel.value };
+      } else {
+        s = Object.fromEntries(["name", "folder", "host", "port", "user", "key"].map(k => [k, v(k)]));
+        if (!s.host || !s.user) { toast("Enter a host and a username.", "error"); return false; }
+        s.name = s.name || s.host;
+        s.credential = vaultState.unlocked ? credSel.value : (cur.credential || ""); // locked: keep whatever it had
+      }
+      s.poff = pg.off.value.trim(); s.pon = pg.on.value.trim();
+      if (lgOn.checked) Object.assign(s, { logOn: true }, lg.value()); // nothing is stored for a session that is not logged
+      if (cur.netbox) s.netbox = ST.cleanPath(s.folder) === ST.cleanPath(cur.folder) ? cur.netbox : { ...cur.netbox, moved: true }; // keep the marker, or the next sync would add this device again; a new folder marks it as moved
+      if (idx >= 0) sessions[idx] = s; else sessions.push(s);
+      persist(); renderList(); saved = s;
+    };
+    await modal({
+      title: idx >= 0 ? "Edit session" : "New session", body,
+      actions: [
+        { label: "Cancel" },
+        { label: "Save", onClick: commit },
+        { label: "Save and connect", kind: "primary", onClick: () => { if (commit() === false) return false; andConnect = true; } },
+      ],
+    });
+    if (saved && andConnect) openSession(saved);
+  }
+  $("newTab").onclick = () => editSession(-1);
+  $("addSession").onclick = () => openMenu($("addSession"), [["plus", "Add SSH session", "", () => editSession(-1)], ["folder", "Add folder", "", () => newFolder(selFolder)]]);
+
+  // live pager for the active tab
+  async function editPager() {
+    const s = ssh.get(activeSsh);
+    if (!s) return;
+    const pg = pagerFields(s.cfg.poff || "", s.cfg.pon || "");
+    await modal({
+      title: `Pager for ${s.name}`, body: h("div", { class: "form" }, ...pagerRows(pg)),
+      actions: [{ label: "Cancel" }, { label: "Apply", kind: "primary", onClick: () => {
+        s.cfg.poff = pg.off.value.trim(); s.cfg.pon = pg.on.value.trim();
+        quiet(invoke("set_pager", { id: s.id, off: s.cfg.poff, on: s.cfg.pon }));
+        updateStatus(); toast(`Pager updated for ${s.name}.`, "ok");
+      } }],
+    });
+  }
+

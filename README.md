@@ -1282,7 +1282,14 @@ There are **166 Rust tests** (the vault's cryptography, shell handling, the poli
 
 | File | Role |
 |---|---|
-| `src-tauri/src/main.rs` | The app: window commands, config files, vault commands, terminals, auto-lock |
+| `src-tauri/src/main.rs` | The app's start-up: the shared state, the AI's starting instructions, the window and its command list, auto-lock |
+| `src-tauri/src/session_cmds.rs` | The SSH and serial session commands (open, write, resize, close, rename, logging, pager) |
+| `src-tauri/src/policy_cmds.rs` | The policy: where it is saved and the commands that read, change and test it |
+| `src-tauri/src/config_cmds.rs` | The saved sessions and settings file, importing and exporting them, and quitting |
+| `src-tauri/src/prompt_cmds.rs` | The instructions Claude gets: the editable file and its commands |
+| `src-tauri/src/pty_cmds.rs` | Local terminals in the window, and the shell and start-folder choices |
+| `src-tauri/src/web_backend.rs` | The web interface's side of the app: which commands a web user may run, by role, and the desktop-only web settings |
+| `src-tauri/src/web/` | The web server: `mod.rs` (server, users, certificate), `roles.rs` (who may send which command), `auth.rs` (passwords, sign-in limits), `access.rs` (allowed client addresses), `http.rs` (routes, sign-in, event stream), `tests.rs` |
 | `src-tauri/src/ssh.rs` | One SSH session: connect, keep a screen, run a command and capture its output, pager handling |
 | `src-tauri/src/mcp.rs` | The AI-facing server: the session list, MCP and plain HTTP, command sets checked against the policy |
 | `src-tauri/src/policy.rs` | The policy: rules, matching (glob and regex), the three starting presets |

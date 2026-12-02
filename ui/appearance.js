@@ -1,0 +1,112 @@
+// the menu bar, colors and fonts.
+// One of the scripts index.html loads in order; they share one global scope, so the order there matters.
+  // ---- menu bar
+  // ---------- colors and fonts (View menu): kept in this browser/window only, applied through the CSS variables ----------
+  const LOOKS = {
+    dark: { bg0: "#12161b", bg1: "#1a2027", bg2: "#232b34", text: "#d9e0e7", muted: "#8794a3", accent: "#4cc9f0" },
+    light: { bg0: "#ffffff", bg1: "#f3f5f7", bg2: "#e4e8ec", text: "#1b232b", muted: "#55616d", accent: "#0b6fa4" },
+    contrast: { bg0: "#000000", bg1: "#0b0b0b", bg2: "#1c1c1c", text: "#ffffff", muted: "#c8c8c8", accent: "#ffd400" },
+  };
+  const look = Object.assign({ ...LOOKS.dark, ui: "", mono: "", size: 13 }, load("look", {}));
+  const DEF_UI = getComputedStyle(document.documentElement).getPropertyValue("--ui"), DEF_MONO = getComputedStyle(document.documentElement).getPropertyValue("--mono");
+  function applyLook() {
+    const r = document.documentElement.style, set = (k, v) => r.setProperty(k, v);
+    for (const k of ["bg0", "bg1", "bg2", "text", "muted", "accent"]) set("--" + k, look[k]);
+    set("--bg3", "color-mix(in srgb, var(--bg2) 82%, var(--text))"); set("--line", "color-mix(in srgb, var(--bg2) 80%, var(--text))");
+    set("--ui", look.ui ? `"${look.ui}", ${DEF_UI}` : DEF_UI); set("--mono", look.mono ? `"${look.mono}", ${DEF_MONO}` : DEF_MONO);
+    document.body.style.fontSize = look.size + "px";
+    r.colorScheme = look.bg0 > "#888888" ? "light" : "dark"; // shortcut: a string compare of the hex, fine for the presets and most picks; a mid-tone pick may choose the wrong native control style
+    Object.assign(THEME, { background: look.bg0, foreground: look.text, cursor: look.accent, cursorAccent: look.bg0, selectionBackground: look.accent + "55" });
+    for (const m of [terms, ssh]) for (const x of m.values()) if (x && x.term) { x.term.options.theme = { ...THEME }; x.term.options.fontFamily = getComputedStyle(document.documentElement).getPropertyValue("--mono"); x.fit && x.fit.fit(); }
+  }
+  applyLook();
+  function lookWindow() {
+    const before = { ...look };
+    const col = k => { const i = h("input", { type: "color", value: look[k] }); i.oninput = () => { look[k] = i.value; applyLook(); }; return i; };
+    const cols = { bg0: col("bg0"), bg1: col("bg1"), bg2: col("bg2"), text: col("text"), muted: col("muted"), accent: col("accent") };
+    const fonts = (id, list) => h("datalist", { id }, ...list.map(f => h("option", { value: f })));
+    const txt = (k, id, ph) => { const i = h("input", { type: "text", value: look[k], placeholder: ph, list: id }); i.oninput = () => { look[k] = i.value.trim(); applyLook(); }; return i; };
+    const size = h("input", { type: "number", min: "10", max: "20", value: String(look.size) });
+    size.oninput = () => { const n = Math.round(+size.value); if (n >= 10 && n <= 20) { look.size = n; applyLook(); } };
+    const preset = h("select", {}, h("option", { value: "" }, "Pick a starting point..."), h("option", { value: "dark" }, "Dark (default)"), h("option", { value: "light" }, "Light"), h("option", { value: "contrast" }, "High contrast"));
+    preset.onchange = () => { if (!LOOKS[preset.value]) return; Object.assign(look, LOOKS[preset.value]); for (const k in cols) cols[k].value = look[k]; applyLook(); };
+    return modal({ // anything but Save (Cancel, Escape, a click outside) puts the old look back
+      title: "Colors and fonts",
+      body: h("div", {}, h("div", { class: "form" },
+        field("Starting point", preset, "", true),
+        field("Terminal and base", cols.bg0), field("Panels", cols.bg1), field("Raised: inputs, hover", cols.bg2), field("Text", cols.text), field("Dim text", cols.muted), field("Accent", cols.accent),
+        field("Interface font", txt("ui", "lookUi", "Default"), "Any font installed on this computer. Empty is the default."),
+        field("Terminal font", txt("mono", "lookMono", "Default"), "Use a fixed-width font."),
+        field("Interface size (px)", size, "10 to 20. The terminal size is set on each terminal's tab menu.")),
+        fonts("lookUi", ["Bahnschrift", "Segoe UI", "Arial", "Verdana", "Tahoma", "Calibri"]), fonts("lookMono", ["Cascadia Mono", "Consolas", "Courier New", "Lucida Console", "JetBrains Mono"])),
+      actions: [{ label: "Cancel" },
+        { label: "Reset to default", value: "saved", onClick: () => { Object.assign(look, LOOKS.dark, { ui: "", mono: "", size: 13 }); applyLook(); save("look", look); } },
+        { label: "Save", kind: "primary", value: "saved", onClick: () => { save("look", look); } }],
+    }).then(v => { if (v !== "saved") { Object.assign(look, before); applyLook(); } });
+  }
+
+  const MENUS = {
+    File: () => [
+      ["plus", "New session...", "", () => editSession(-1), "Ctrl+Shift+N"],
+      ["plug", "New serial console...", "", () => editSession(-1, "serial")],
+      ["terminal", "New terminal", "", () => newShell(), "Ctrl+Shift+`"],
+      "-",
+      ["", "Reopen closed terminal", closedTerms.length ? closedTerms[closedTerms.length - 1].title : "", reopenTerm, "Ctrl+Shift+T", !closedTerms.length],
+      ["", "Reopen closed session", closedSessions.length ? closedSessions[closedSessions.length - 1].cfg.name : "", reopenSession, "", !closedSessions.length],
+      "-",
+      ["server", "Sync with NetBox...", "", () => netboxWindow("sync")],
+      ["", "Import sessions...", "", importSessions],
+      ["", "Export sessions...", "", exportSessions],
+      ["server", WEB ? "Web users..." : "Web interface...", WEB ? "Add people and set what they may do" : "Let people use this app from a browser", WEB ? webUsersDialog : webSettings],
+      ["server", "Remote servers...", "Use another computer's sessions from here", remoteServers],
+      "-",
+      ["", "Quit", "", () => invoke("quit")],
+    ],
+    Vault: () => [
+      !vaultState.exists ? ["lock", "Create vault...", "", createVault]
+        : vaultState.unlocked ? ["lock", "Lock vault", "", lockVault] : ["unlock", "Unlock vault...", "", unlockVault],
+      "-",
+      ["key", "Saved logins...", "", manageLogins],
+      ["key", "HashiCorp Vault...", "Sign in, and choose which secrets plugins may use", hcWindow],
+      ["key", "Offline copies of secrets...", "Kept in this vault for when HashiCorp Vault is down", variablesWindow],
+      ["key", "Apply a login to sessions...", "Many devices at once", applyLoginMenu],
+      ["server", "NetBox settings...", "Connection, filters and sync", netboxSettings],
+      "-",
+      ["", "Change master password...", "", changePassword, "", !vaultState.exists],
+      ["", "Auto-lock time...", "", autoLockSettings],
+      ["", "Back up vault...", "", backupVault, "", !vaultState.exists],
+    ],
+    View: () => [
+      ["panel", layout.panel ? "Hide terminal panel" : "Show terminal panel", "", togglePanel, "Ctrl+`"],
+      ["side", layout.sidebar ? "Hide sessions panel" : "Show sessions panel", "", toggleSidebar, "Ctrl+Shift+B"],
+      "-",
+      ["sliders", "Colors and fonts...", "Change the colors, fonts and text size", lookWindow],
+      ["sliders", "Terminal shell...", "", shellSettings],
+      ["pencil", "Claude's instructions...", "The prompt file, and where it is", promptSettings],
+      ["sliders", "Plugins...", "Build command sets with a plugin", pluginsWindow],
+      ["", "Neighbor discovery...", "Listen for the CDP/LLDP of the switch you are plugged into", discoveryWindow],
+      ["", "TFTP server...", "Copy configs and code to and from devices. Off until you turn it on", tftpWindow],
+      "-",
+      ["", appControlOn ? "Turn off AI app control" : "Turn on AI app control", "Lets the AI open sessions and change the app, with your approval", toggleAppControl],
+    ],
+    Help: () => [["help", "How the AI uses your sessions", "", help], ["help", "About...", "Version and the GitHub page", about]],
+  };
+  // In a browser a role limits the menus; the server refuses what a role may not do either way.
+  const WEB_NEVER = ["Quit", "TFTP server...", "Neighbor discovery...", "Import sessions...", "Export sessions...", "Back up vault...", "Remote servers..."]; // these open dialogs on the host computer
+  const WEB_ADMIN = ["New session...", "New serial console...", "New terminal", "Reopen closed terminal", "Sync with NetBox...", "Web users...", "Hide terminal panel", "Show terminal panel",
+    "Terminal shell...", "Claude's instructions...", "Turn off AI app control", "Turn on AI app control"];
+  const WEB_OPERATOR = ["Plugins...", "Reopen closed session"];
+  function menuItems(name) {
+    let items = MENUS[name]();
+    if (!WEB) return items.filter(i => i === "-" || i[1] !== "Web users...");
+    items = items.filter(i => i === "-" || (!WEB_NEVER.includes(i[1]) && (can("admin") || !WEB_ADMIN.includes(i[1])) && (can("operator") || !WEB_OPERATOR.includes(i[1]))));
+    return items.filter((i, k, a) => !(i === "-" && (k === 0 || k === a.length - 1 || a[k - 1] === "-")));
+  }
+  function renderMenubar() {
+    $("menubar").textContent = "";
+    for (const name of Object.keys(MENUS)) {
+      if (WEB && !can("admin") && name === "Vault") continue;
+      $("menubar").append(h("button", { onclick: e => openMenu(e.currentTarget, menuItems(name), true) }, name));
+    }
+  }
+
