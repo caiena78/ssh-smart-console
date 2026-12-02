@@ -120,16 +120,30 @@ The first run compiles everything, which takes several minutes. Later runs take 
 | Item | What it does |
 |---|---|
 | **Connect** | Opens the session. |
-| **Cut**, **Copy**, **Paste** | Move or copy a session to another folder: Cut or Copy one, right-click a session in the target folder, Paste. A copy drops the NetBox marker, so the sync does not manage it. A NetBox session you move returns to its NetBox folder at the next sync. |
+| **Move to...** | Puts the session (or every selected session) in a folder you pick from a list, or in a new one you type. |
+| **Cut**, **Copy**, **Paste** | Move or copy the session, or every selected session, to another folder: Cut or Copy, right-click a session or a folder, Paste. A copy drops the NetBox marker, so the sync does not manage it. |
 | **Copy as path** | Puts `folder/name` on the clipboard. |
 | **Duplicate** | A copy in the same folder, named `name (copy)`. |
 | **Find...** | Jumps to the filter box. |
-| **Delete** | Asks first. A NetBox session is added again by the next sync unless it no longer matches. |
+| **Delete** | Asks first, and deletes every selected session if several are selected. A NetBox session is added again by the next sync unless it no longer matches. |
+| **Return to the NetBox tree** | Only on a NetBox session you moved. The next sync puts it back in its NetBox folder (or removes this extra copy if the tree already has the device). |
 | **Rename** | Changes the saved name. |
 | **Expand all folders** / **Collapse all folders** | |
 | **Show descriptions** | Shows or hides the address under each name. |
 | **Export selected session...** | Saves just this session to a file, without passwords. |
 | **Properties...** | The same editor as the pencil button. |
+
+### Folders of your own
+
+The sessions are shown in folders, and you can make your own. A folder can be inside another one, and it stays even with nothing in it.
+
+- **Make one.** Right-click the empty part of the list, or a folder, and choose **New folder...**. Type `Lab/Spares` to make both levels at once.
+- **Move sessions into a folder.** Drag a session onto a folder (or onto another session, to put it beside that one). Or right-click it, **Move to...**, and pick a folder or type a new one.
+- **Move many at once.** Click a session, then Ctrl+click to add or remove one, or Shift+click to select a range. Drag any of them to move them all, or use **Move to...**, **Cut**, **Copy** or **Delete** from a right-click on one of the selected sessions.
+- **Move a folder.** Drag it onto another folder, or right-click it and choose **Rename or move...** (change the last part of the path to rename it, the parts before it to move it). Everything inside comes along. The top-level **Sessions** folder cannot be moved, renamed or deleted.
+- **Delete a folder.** Right-click it and choose **Delete...**: either the sessions in it move up one level, or they are deleted with it.
+- **Sessions that came from NetBox.** Moving one marks it as **moved** (its tag reads **NetBox · moved**), and the NetBox sync then treats it as you have chosen. See [Sessions you moved out of the NetBox tree](#sessions-you-moved-out-of-the-netbox-tree).
+- Only admins can change folders in the web interface.
 
 Not included, because the app has no such thing yet: SFTP, new windows, tab groups, desktop shortcuts, Find Next, Refresh and Arrange Tree.
 
@@ -664,10 +678,32 @@ Two safety nets:
 
 If a sync does produce wrong names and there's no undo copy, nothing is lost: names are recomputed from NetBox, so fix the rule and sync again. The preview lists every session under **To update** with its old and new value.
 
+### Sessions you moved out of the NetBox tree
+
+The sessions a sync adds go in the **NetBox tree** (the folders from the Folder template). You can move any of them into your own folders by dragging, or with **Move to...**. Moving one marks it as moved, and these options on the **Sync** tab decide what the sync does about it:
+
+| Option | Default | What it does |
+|---|---|---|
+| **Keep the NetBox tree updated and add missing devices** | On | Updates the sessions in the tree, adds devices NetBox has that the tree does not, and offers to remove the ones that are gone. A device you moved counts as missing from the tree, so a copy is added there. |
+| **Also keep the devices I moved out of the tree updated, where I put them** | Off | A moved session keeps being updated from NetBox (name, address, port, login, pager), but its folder is never changed. |
+| **When both are on, also keep a copy of a moved device in the NetBox tree** | On | With the second option on, this decides whether the device also gets a copy in the tree. On: it shows twice (your folder and the tree), both kept up to date. Off: it shows once, in your folder. |
+
+What that gives:
+
+| Tree | Moved | Copy | A device you moved |
+|---|---|---|---|
+| on | off | | Left as it is. A fresh copy is added to the tree, once. |
+| on | on | on | Updated where it is, and the tree has its own copy. |
+| on | on | off | Updated where it is. Not added to the tree. |
+| off | on | | Updated where it is. The tree is not touched and gets no new devices. |
+| off | off | | The sync does nothing. |
+
+The preview shows how many moved sessions are left as they are, and marks the moved ones in the lists. If you want a moved session back in the tree, right-click it and choose **Return to the NetBox tree**. A session you made yourself is never touched, whatever the options.
+
 Rules for what a sync may touch:
 
 - **It only changes sessions it created.** They're recognized by their NetBox ID and shown with a small **NetBox** tag in the sidebar. Sessions you made yourself are never changed or removed.
-- **Updates change only the fields a sync owns:** folder, name, address, port, username, key, saved login and pager. Anything else on a session is left alone. Editing a synced session by hand works, but the next sync replaces those fields, so change the rules instead.
+- **Updates change only the fields a sync owns:** folder, name, address, port, username, key, saved login and pager. Anything else on a session is left alone. Editing a synced session by hand works, but the next sync replaces those fields (except the folder of one you moved), so change the rules instead.
 - **Syncing twice changes nothing** the second time.
 - **It only reads from NetBox.** A read-only token is enough.
 
@@ -1232,7 +1268,7 @@ node scripts/test-netbox-sync.mjs    # the NetBox sync logic
 node scripts/test-session-tools.mjs  # applying one login to many sessions
 ```
 
-There are **136 Rust tests** (the vault's cryptography, shell handling, the policy engine, pager and prompt detection, output capture, serial consoles, the NetBox client, plugins and secrets, the web interface and its roles, remote servers, the command line), plus the Node tests: **18** of the NetBox sync logic, **11** of the bulk login tools and **24** of the AI app-control rules (`node scripts/test-*.mjs`). The console tests run the real session code against a **simulated router**, and `cargo run --example policy_live -- <host> <port> <user> <keyfile>` checks the policy against a **real session** (allow, confirm and edit, block, a block that cannot be typed around, the presets). The NetBox client tests run against a small **fake NetBox server**.
+There are **166 Rust tests** (the vault's cryptography, shell handling, the policy engine, pager and prompt detection, output capture, serial consoles, the NetBox client, plugins and secrets, the web interface and its roles, remote servers, the command line), plus the Node tests: **26** of the NetBox sync logic, **17** of the bulk login tools and folders, and **24** of the AI app-control rules (`node scripts/test-*.mjs`). The console tests run the real session code against a **simulated router**, and `cargo run --example policy_live -- <host> <port> <user> <keyfile>` checks the policy against a **real session** (allow, confirm and edit, block, a block that cannot be typed around, the presets). The NetBox client tests run against a small **fake NetBox server**.
 
 ### How it fits together
 

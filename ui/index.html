@@ -81,6 +81,8 @@
     .item .acts { display: none; gap: 0; }
     .item:hover .acts { display: flex; }
     .nolist { padding: 18px 12px; color: var(--muted); text-align: center; }
+    .item.sel { background: var(--bg2); box-shadow: inset 2px 0 0 var(--muted); }
+    #list .drop, details > summary.drop { background: var(--bg2); outline: 1px dashed var(--muted); outline-offset: -1px; }
 
     /* main column */
     #main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
@@ -844,12 +846,12 @@
 
   // ================= saved sessions =================
   // Sessions and settings live in config.json in the OS config folder (never secrets: those are in the vault).
-  let sessions = [], configBroken = false, cfgRev = 0, ownSave = 0;
+  let sessions = [], folders = [], configBroken = false, cfgRev = 0, ownSave = 0; // folders: the ones made on purpose, which stay even when empty
   function saveConfig() {
     if (WEB && !can("admin")) { save("settings", settings); return; } // only an admin changes the shared saved sessions and settings
     if (configBroken) { toast("config.json could not be read, so changes are not being saved. Fix or remove that file and restart.", "error"); return; }
     ownSave++;
-    invoke("config_save", { config: { version: 1, rev: cfgRev + 1, sessions, settings } }).then(rev => { cfgRev = rev; })
+    invoke("config_save", { config: { version: 1, rev: cfgRev + 1, sessions, folders, settings } }).then(rev => { cfgRev = rev; })
       .catch(async e => {
         toast(String(e).includes("another window") ? String(e) : "Could not save settings: " + e, "error");
         if (String(e).includes("another window")) { await loadConfig(); renderList(); } // take the other window's version
@@ -865,6 +867,7 @@
       invoke("config_save", { config: cfg }).catch(e => toast("Could not write config.json: " + e, "error"));
     }
     sessions = Array.isArray(cfg?.sessions) ? cfg.sessions : [];
+    folders = Array.isArray(cfg?.folders) ? cfg.folders.filter(f => typeof f === "string") : [];
     Object.assign(settings, cfg?.settings || {});
     cfgRev = cfg?.rev || 0;
     // Once: "Your shell" was the old default and is what every existing config.json holds, so it would never pick up the new default.
@@ -878,18 +881,165 @@
   const folderOpen = new Map(); // folder path -> open? Remembered while the app runs; top-level folders start open.
   const MAX_PER_FOLDER = 300;   // a folder holding thousands of synced devices would freeze the sidebar; searching narrows it
 
+  // ---- folders of your own: selecting several sessions, dragging, and the folder menu
+  const picked = new Set();                  // the sessions selected in the list (Ctrl or Shift + click)
+  let pickAnchor = null, dragging = null;    // dragging: { sessions: [...] } or { folder: "A/B" }
+  const rowEls = new Map(), rowOrder = [];   // rebuilt with the list
+  const folderOfPath = p => (p === "Sessions" ? "" : p); // the top-level bucket shows the sessions that have no folder
+  const allFolders = () => ST.folderPaths(sessions, folders);
+  const paintSel = () => { for (const [s, el] of rowEls) el.classList.toggle("sel", picked.has(s)); };
+  function pick(s, e) {
+    if (e.ctrlKey || e.metaKey) { if (picked.has(s)) picked.delete(s); else picked.add(s); pickAnchor = s; }
+    else if (e.shiftKey && pickAnchor && rowOrder.includes(pickAnchor) && rowOrder.includes(s)) {
+      const a = rowOrder.indexOf(pickAnchor), b = rowOrder.indexOf(s);
+      picked.clear();
+      for (const x of rowOrder.slice(Math.min(a, b), Math.max(a, b) + 1)) picked.add(x);
+    } else { picked.clear(); picked.add(s); pickAnchor = s; }
+    paintSel();
+  }
+  const targetsOf = s => (picked.has(s) && picked.size > 1 ? [...picked].filter(x => sessions.includes(x)) : [s]); // a menu on a selected session acts on the selection
+
+  /** Put these sessions in a folder ("" = the top level) and say what happened. */
+  function moveInto(list, folder) {
+    const fresh = list.filter(s => s.netbox && !s.netbox.moved).length;
+    const n = ST.moveSessions(list, folder);
+    if (!n) return;
+    saveConfig(); renderList();
+    toast(`Moved ${n} session${n === 1 ? "" : "s"}.` + (fresh ? ` ${fresh} came from the NetBox sync and ${fresh === 1 ? "is" : "are"} now marked as moved out of the NetBox tree: NetBox, then Sync, says what the sync does with ${fresh === 1 ? "it" : "them"}.` : ""), "ok");
+  }
+  /** A folder (and all that is in it) gets a new path: a rename, or a move into another folder. */
+  function moveFolderTo(path, to) {
+    try {
+      const r = ST.renameFolder(sessions, folders, path, to);
+      folders = r.folders;
+      folderOpen.set(ST.cleanPath(to), true);
+      saveConfig(); renderList();
+      if (r.moved) toast(`Moved ${r.moved} session${r.moved === 1 ? "" : "s"} with it.`, "ok");
+    } catch (e) { toast(String(e.message || e), "error"); }
+  }
+  /** Paste what was cut or copied into a folder. */
+  function pasteInto(folder) {
+    if (!sessClip) return;
+    const { mode, items } = sessClip;
+    if (mode === "cut") {
+      const live = items.filter(x => sessions.includes(x));
+      if (!live.length) { toast("Those sessions were deleted.", "error"); sessClip = null; return; }
+      sessClip = null; moveInto(live, folder);
+    } else {
+      for (const it of items) sessions.push(copyOf(it, folder, folder === (it.folder || "") ? uniqueIn(folder, it.name || it.host) : it.name));
+      toast(`Pasted ${items.length} cop${items.length === 1 ? "y" : "ies"}.`, "ok");
+      saveConfig(); renderList();
+    }
+  }
+  /** A session you moved out of the NetBox tree goes back to it at the next sync (or, if the tree already has the device, this extra copy goes). */
+  function returnToTree(s) {
+    const twin = sessions.find(x => x !== s && x.netbox && !x.netbox.moved && x.netbox.kind === s.netbox.kind && x.netbox.id === s.netbox.id);
+    if (twin) { sessions = sessions.filter(x => x !== s); picked.delete(s); toast("The NetBox tree already has this device, so this extra copy was removed.", "ok"); }
+    else { s.netbox = { kind: s.netbox.kind, id: s.netbox.id }; toast("It goes back to its NetBox folder at the next sync.", "ok"); }
+    saveConfig(); renderList();
+  }
+
+  async function newFolder(parent) { // parent: a folder path, or "" for the top level
+    const name = h("input", { type: "text", placeholder: "Lab or Lab/Spares" });
+    const ok = await modal({ title: parent ? `New folder in ${parent}` : "New folder",
+      body: h("div", { class: "form" }, field("Folder name", name, "A / makes a folder inside a folder, so Lab/Spares makes both. The folder stays even with nothing in it.", true)),
+      actions: [{ label: "Cancel" }, { label: "Create", kind: "primary", value: true, onClick: () => { if (!ST.cleanPath(name.value)) { toast("Enter a name.", "error"); return false; } } }] });
+    if (!ok) return;
+    const path = ST.cleanPath((parent ? parent + "/" : "") + name.value);
+    if (!allFolders().includes(path)) folders = [...folders, path];
+    for (const p of ST.folderPaths([{ folder: path }])) folderOpen.set(p, true); // open the new folder and the ones above it
+    saveConfig(); renderList();
+  }
+  async function renameFolderDialog(path) {
+    const name = h("input", { type: "text", value: path });
+    const c = ST.countIn(sessions, path);
+    const ok = await modal({ title: "Rename or move the folder",
+      body: h("div", { class: "form" },
+        field("Folder path", name, "Change the last part to rename the folder. Change the parts before it to move it into another folder. Everything in it comes along.", true),
+        c.netbox ? h("p", { class: "warn wide" }, `${c.netbox} session${c.netbox === 1 ? "" : "s"} in it came from the NetBox sync. Moving ${c.netbox === 1 ? "it marks it" : "them marks them"} as moved out of the NetBox tree: NetBox, then Sync, says what the sync does with ${c.netbox === 1 ? "it" : "them"}.`) : null),
+      actions: [{ label: "Cancel" }, { label: "Rename", kind: "primary", value: true }] });
+    if (ok) moveFolderTo(path, name.value);
+  }
+  async function deleteFolderDialog(path) {
+    const c = ST.countIn(sessions, path), n = c.all;
+    const choice = await modal({ title: `Delete the folder ${path}?`,
+      body: h("div", {}, h("p", {}, n ? `It holds ${n} session${n === 1 ? "" : "s"}, counting the folders under it.` : "It is empty."),
+        c.netbox ? h("p", { class: "warn" }, `${c.netbox} came from the NetBox sync, which adds ${c.netbox === 1 ? "it" : "them"} again unless ${c.netbox === 1 ? "it no longer matches" : "they no longer match"} your filters.`) : null),
+      actions: n ? [{ label: "Keep it" }, { label: "Delete the folder, keep the sessions (they move up a level)", value: "up" }, { label: `Delete the folder and its ${n} session${n === 1 ? "" : "s"}`, kind: "danger", value: "all" }]
+                 : [{ label: "Keep it" }, { label: "Delete", kind: "danger", value: "up" }] });
+    if (!choice) return;
+    const r = ST.deleteFolder(sessions, folders, path, choice);
+    sessions = r.sessions; folders = r.folders; picked.clear();
+    saveConfig(); renderList();
+    toast(choice === "all" ? `Deleted the folder and ${r.removed} session${r.removed === 1 ? "" : "s"}.` : "Deleted the folder.", "ok");
+  }
+  async function moveToDialog(list) {
+    const sel = h("select", {}, h("option", { value: "" }, "Top level (Sessions)"), ...allFolders().map(f => h("option", { value: f }, f)));
+    const fresh = h("input", { type: "text", placeholder: "or type a new folder, such as Lab/Spares" });
+    const ok = await modal({ title: list.length === 1 ? `Move "${list[0].name || list[0].host || list[0].port}"` : `Move ${list.length} sessions`,
+      body: h("div", { class: "form" }, field("Into the folder", sel, "", true), field("Or a new folder", fresh, "What you type here is used instead of the list.", true)),
+      actions: [{ label: "Cancel" }, { label: "Move", kind: "primary", value: true }] });
+    if (!ok) return;
+    const target = ST.cleanPath(fresh.value) || sel.value;
+    if (ST.cleanPath(fresh.value) && !allFolders().includes(target)) folders = [...folders, target];
+    moveInto(list, target);
+    for (const p of ST.folderPaths([{ folder: target }])) folderOpen.set(p, true);
+    saveConfig(); renderList();
+  }
+  function folderMenu(path, ev) {
+    const bucket = path === "Sessions"; // the top level: it cannot be renamed, moved or deleted
+    openMenu(null, [
+      ["plus", "New folder inside...", "", () => newFolder(path)],
+      ...(bucket ? [] : [["pencil", "Rename or move...", "", () => renameFolderDialog(path)], ["trash", "Delete...", "", () => deleteFolderDialog(path)]]),
+      "-",
+      ["", "Paste into this folder", "", () => pasteInto(folderOfPath(path)), "", !sessClip],
+      "-",
+      ["", "Expand all folders", "", () => setAllFolders(true)],
+      ["", "Collapse all folders", "", () => setAllFolders(false)],
+    ], true, { x: ev.clientX, y: ev.clientY });
+  }
+
+  // dragging: onto a folder, or onto a session (beside it), or onto the empty part of the list (the top level)
+  const clearDrop = () => document.querySelectorAll(".drop").forEach(el => el.classList.remove("drop"));
+  function dropOn(folder, e) {
+    e.preventDefault(); e.stopPropagation(); clearDrop();
+    const d = dragging; dragging = null;
+    if (!d) return;
+    if (d.sessions) moveInto(d.sessions.filter(x => sessions.includes(x)), folder);
+    else moveFolderTo(d.folder, folder ? `${folder}/${d.folder.split("/").pop()}` : d.folder.split("/").pop());
+  }
+  function dropTarget(el, folder) { // `el` accepts what is being dragged, into `folder` ("" = the top level)
+    el.ondragover = e => { if (!dragging) return; e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = "move"; clearDrop(); el.classList.add("drop"); };
+    el.ondragleave = () => el.classList.remove("drop");
+    el.ondrop = e => dropOn(folder, e);
+  }
+  dropTarget($("list"), ""); // dragging only starts for an admin (the rows are draggable only for one), so this needs no check
+  $("list").oncontextmenu = e => { // the empty part of the list
+    if (!can("admin") || e.target.closest(".item, summary")) return;
+    e.preventDefault();
+    openMenu(null, [["plus", "New folder...", "", () => newFolder("")], ["", "Paste", "", () => pasteInto(""), "", !sessClip], "-",
+      ["", "Expand all folders", "", () => setAllFolders(true)], ["", "Collapse all folders", "", () => setAllFolders(false)]], true, { x: e.clientX, y: e.clientY });
+  };
+
   function sessionRow(s, i, openKeys) {
     const del = btn("trash", "Delete", () => { // two clicks: first arms, second deletes
       if (del.dataset.arm) { sessions.splice(i, 1); persist(); renderList(); return; }
       del.dataset.arm = "1"; del.classList.add("arm"); del.title = "Click again to delete";
       setTimeout(() => { delete del.dataset.arm; del.classList.remove("arm"); del.title = "Delete"; }, 3000);
     });
-    return h("div", { class: "item", title: (isSerial(s) ? "Serial console: " : "") + where(s), ondblclick: can("operator") ? () => openSession(s) : null, oncontextmenu: can("admin") ? (e => { e.preventDefault(); sessionMenu(s, e); }) : null },
+    const row = h("div", { class: "item" + (picked.has(s) ? " sel" : ""), title: (isSerial(s) ? "Serial console: " : "") + where(s), onclick: e => pick(s, e),
+      ondblclick: can("operator") ? () => openSession(s) : null, oncontextmenu: can("admin") ? (e => { e.preventDefault(); sessionMenu(s, e); }) : null,
+      draggable: can("admin") ? "true" : null,
+      ondragstart: e => { dragging = { sessions: targetsOf(s) }; e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", s.name || s.host || ""); },
+      ondragend: () => { dragging = null; clearDrop(); } },
       led(openKeys.has(where(s)) ? "ok" : ""),
       h("div", { class: "meta" },
-        h("div", { class: "nm" }, s.name || s.host || s.port, s.netbox ? h("span", { class: "tag", title: "Managed by the NetBox sync" }, "NetBox") : null),
+        h("div", { class: "nm" }, s.name || s.host || s.port, s.netbox ? h("span", { class: "tag", title: s.netbox.moved ? "Came from NetBox; you moved it out of the NetBox tree" : "Managed by the NetBox sync" }, s.netbox.moved ? "NetBox · moved" : "NetBox") : null),
         settings.showDesc === false ? null : h("div", { class: "sub" }, isSerial(s) ? `${s.port} · ${framing(s)}` : s.host)),
       h("div", { class: "acts" }, can("operator") ? btn("plug", "Connect", () => openSession(s)) : null, can("admin") ? btn("pencil", "Edit", () => editSession(i)) : null, can("admin") ? del : null));
+    rowEls.set(s, row); rowOrder.push(s);
+    if (can("admin")) dropTarget(row, s.folder || "");
+    return row;
   }
 
   // The folder "A/B/C" is nested three levels deep, so a NetBox layout such as tenant/region/site/role reads as a tree.
@@ -897,6 +1047,15 @@
     const q = $("filter").value.toLowerCase();
     const openKeys = new Set([...ssh.values()].filter(s => !s.closed).map(s => where(s.cfg)));
     const root = { kids: new Map(), items: [] };
+    rowEls.clear(); rowOrder.length = 0;
+    for (const x of [...picked]) if (!sessions.includes(x)) picked.delete(x);
+    if (!q) for (const f of folders) { // folders made on purpose, so an empty one still shows
+      let node = root;
+      for (const part of ST.cleanPath(f).split("/").filter(Boolean)) {
+        if (!node.kids.has(part)) node.kids.set(part, { kids: new Map(), items: [] });
+        node = node.kids.get(part);
+      }
+    }
     sessions.forEach((s, i) => {
       if (!`${s.folder} ${s.name} ${s.host} ${s.port}`.toLowerCase().includes(q)) return;
       let node = root;
@@ -923,6 +1082,16 @@
       const d = h("details", { class: depth ? "sub" : "", open: open ? "" : null },
         h("summary", {}, ic("right"), h("span", {}, name), h("span", { class: "count" }, String(total(node)))));
       d.firstChild.firstChild.classList.add("chev");
+      if (can("admin")) {
+        const sum = d.firstChild;
+        sum.oncontextmenu = e => { e.preventDefault(); e.stopPropagation(); folderMenu(path, e); };
+        dropTarget(sum, folderOfPath(path));
+        if (path !== "Sessions") { // the top level cannot be moved
+          sum.draggable = true;
+          sum.ondragstart = e => { dragging = { folder: path }; e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", path); };
+          sum.ondragend = () => { dragging = null; clearDrop(); };
+        }
+      }
       d.addEventListener("toggle", () => { // a closed branch is only built when it is first opened, so thousands of devices cost nothing
         folderOpen.set(path, d.open);
         if (d.open && !d.dataset.filled) { d.dataset.filled = "1"; fill(d, node, path, depth); }
@@ -942,7 +1111,7 @@
     const f = {};
     for (const k of ["name", "folder", "host", "port", "user", "key"]) f[k] = h("input", { type: "text", value: src[k] ?? (k === "port" ? "22" : "") });
     f.folder.setAttribute("list", "folders");
-    const folders = h("datalist", { id: "folders" }, ...[...new Set(sessions.map(s => s.folder).filter(Boolean))].map(v => h("option", { value: v })));
+    const folderList = h("datalist", { id: "folders" }, ...allFolders().map(v => h("option", { value: v })));
     const pg = pagerFields(cur.poff ?? PRESETS[0][1], cur.pon ?? PRESETS[0][2]);
 
     // A saved login from the vault supplies the username and password; the secret never reaches this window.
@@ -1012,7 +1181,7 @@
     const lgBox = h("div", { class: "grp" }, ...lg.rows);
     lgOn.onchange = () => { lgBox.hidden = !lgOn.checked; };
     lgBox.hidden = !lgOn.checked;
-    const body = h("div", { class: "form" }, folders, portList, bauds,
+    const body = h("div", { class: "form" }, folderList, portList, bauds,
       h("div", { class: "seg wide" }, segSsh, segSer),
       cur.netbox ? h("p", {}, "This session is managed by the NetBox sync. Its name, folder, address and login are replaced the next time you sync, so change the rules in NetBox settings instead.") : null,
       field("Name", f.name), field("Folder", f.folder),
@@ -1038,7 +1207,7 @@
       }
       s.poff = pg.off.value.trim(); s.pon = pg.on.value.trim();
       if (lgOn.checked) Object.assign(s, { logOn: true }, lg.value()); // nothing is stored for a session that is not logged
-      if (cur.netbox) s.netbox = cur.netbox; // keep the marker, or the next sync would add this device again
+      if (cur.netbox) s.netbox = ST.cleanPath(s.folder) === ST.cleanPath(cur.folder) ? cur.netbox : { ...cur.netbox, moved: true }; // keep the marker, or the next sync would add this device again; a new folder marks it as moved
       if (idx >= 0) sessions[idx] = s; else sessions.push(s);
       persist(); renderList(); saved = s;
     };
@@ -1337,7 +1506,7 @@
   }
 
   // ---- right-click menu on a saved session in the sidebar
-  let sessClip = null; // { mode: "cut" | "copy", item } for Cut / Copy / Paste of sessions
+  let sessClip = null; // { mode: "cut" | "copy", items: [sessions] } for Cut / Copy / Paste of sessions
   const folderKey = f => String(f || "Sessions");
   function uniqueIn(folder, base) { // "name (copy)", "name (copy 2)" ... that is not taken in that folder
     const taken = new Set(sessions.filter(x => (x.folder || "") === (folder || "")).map(x => String(x.name || "").toLowerCase()));
@@ -1349,36 +1518,31 @@
     const { netbox, ...rest } = JSON.parse(JSON.stringify(src));
     return { ...rest, folder, name };
   }
-  const setAllFolders = open => { for (const p of new Set([...ST.folderPaths(sessions), "Sessions"])) folderOpen.set(p, open); renderList(); };
+  const setAllFolders = open => { for (const p of new Set([...allFolders(), "Sessions"])) folderOpen.set(p, open); renderList(); };
 
   function sessionMenu(s, ev) {
-    const idx = () => sessions.indexOf(s), folder = s.folder || "", label = s.name || s.host || s.port;
+    const idx = () => sessions.indexOf(s), folder = s.folder || "", label = s.name || s.host || s.port, targets = targetsOf(s);
     openMenu(null, [
       ["plug", "Connect", "", () => openSession(s)],
       "-",
-      ["", "Cut", "", () => { sessClip = { mode: "cut", item: s }; }],
-      ["", "Copy", "", () => { sessClip = { mode: "copy", item: s }; }],
+      ["", "Move to...", targets.length > 1 ? `${targets.length} sessions` : "", () => moveToDialog(targets)],
+      ["", "Cut", "", () => { sessClip = { mode: "cut", items: targets }; }],
+      ["", "Copy", "", () => { sessClip = { mode: "copy", items: targets }; }],
       ["", "Copy as path", folder ? `${folder}/${label}` : label, () => quiet(navigator.clipboard.writeText(folder ? `${folder}/${label}` : label))],
       ["plus", "Duplicate", "", () => { const c = copyOf(s, folder, uniqueIn(folder, label)); sessions.splice(idx() + 1, 0, c); saveConfig(); renderList(); toast(`Duplicated as "${c.name}".`, "ok"); }],
-      ["", "Paste", sessClip ? `Into ${folderKey(folder)}` : "", () => {
-        if (!sessClip) return;
-        const { mode, item } = sessClip;
-        if (mode === "cut") {
-          if (!sessions.includes(item)) { toast("That session was deleted.", "error"); sessClip = null; return; }
-          item.folder = folder; sessClip = null;
-          toast(item.netbox ? "Moved. A NetBox session goes back to its NetBox folder at the next sync." : "Moved.", item.netbox ? "info" : "ok");
-        } else { sessions.push(copyOf(item, folder, folder === (item.folder || "") ? uniqueIn(folder, item.name || item.host) : item.name)); toast("Pasted a copy.", "ok"); }
-        saveConfig(); renderList();
-      }, "", !sessClip],
+      ["", "Paste", sessClip ? `Into ${folderKey(folder)}` : "", () => pasteInto(folder), "", !sessClip],
       "-",
       ["search", "Find...", "", () => { $("filter").focus(); $("filter").select(); }],
       "-",
-      ["trash", "Delete", "", async () => {
-        const ok = await modal({ title: "Delete this session?", body: h("div", {}, h("p", {}, `"${label}" will be removed from your saved sessions.`),
-            s.netbox ? h("p", { class: "warn" }, "It came from NetBox, so the next NetBox sync adds it again unless it no longer matches your filters.") : null),
+      ["trash", targets.length > 1 ? `Delete ${targets.length} sessions` : "Delete", "", async () => {
+        const nb = targets.some(x => x.netbox && !x.netbox.moved);
+        const ok = await modal({ title: targets.length > 1 ? `Delete ${targets.length} sessions?` : "Delete this session?",
+          body: h("div", {}, h("p", {}, targets.length > 1 ? `${targets.length} sessions will be removed from your saved sessions.` : `"${label}" will be removed from your saved sessions.`),
+            nb ? h("p", { class: "warn" }, "It came from NetBox, so the next NetBox sync adds it again unless it no longer matches your filters.") : null),
           actions: [{ label: "Keep it" }, { label: "Delete", kind: "danger", value: true }] });
-        if (ok && idx() >= 0) { sessions.splice(idx(), 1); saveConfig(); renderList(); }
+        if (ok) { sessions = sessions.filter(x => !targets.includes(x)); picked.clear(); saveConfig(); renderList(); }
       }],
+      ...(s.netbox && s.netbox.moved ? [["", "Return to the NetBox tree", "The next sync puts it back", () => returnToTree(s)]] : []),
       ["pencil", "Rename", "", async () => {
         const name = h("input", { type: "text", value: s.name || "" });
         const ok = await modal({ title: "Rename session", body: h("div", { class: "form" }, field("Name", name, s.netbox ? "This session is managed by the NetBox sync, which sets the name again at the next sync." : "", true)),
@@ -2037,6 +2201,9 @@
       const p = lastPlan, stat = (n, label) => h("div", { class: "stat" }, h("b", {}, String(n)), h("span", {}, label));
       summary.append(h("div", { class: "stats" }, stat(p.add.length, "to add"), stat(p.update.length, "to update"), stat(p.unchanged, "unchanged"),
         stat(p.remove.length, "no longer match"), stat(p.skipped.length, "skipped"), stat(p.excluded, "filtered out")));
+      const o = NB.options(cfg);
+      if (!o.tree && !o.moved) summary.append(warn("Both options above are off, so a sync does nothing. Tick at least one."));
+      if (p.movedLeft) summary.append(h("p", { class: "hint" }, `${p.movedLeft} session${p.movedLeft === 1 ? "" : "s"} you moved out of the tree ${p.movedLeft === 1 ? "is" : "are"} left as ${p.movedLeft === 1 ? "it is" : "they are"}, because "Also keep the devices I moved out of the tree updated" is off.`));
       if (p.noLogin) summary.append(warn(`${p.noLogin} session${p.noLogin === 1 ? " has" : "s have"} no login. Choose a saved login or a username on the How it appears tab, or each connection will need one.`));
       if (p.add.length > 1500) summary.append(warn("That is a lot of sessions for the sidebar. Narrow the query or add conditions on the What to sync tab."));
       if (p.duplicates.length) { // the classic symptom of a wrong name rule: many sessions with one name
@@ -2045,8 +2212,8 @@
       }
       details.append(...[
         list("To add", p.add, s => `${s.folder}  ›  ${s.name}   ${s.host}`, true),
-        list("To update", p.update, u => `${u.after.name}: ${diff(u)}`),
-        list("No longer match the filters, or gone from NetBox", p.remove, r => `${r.session.folder}  ›  ${r.session.name}`),
+        list("To update", p.update, u => `${u.after.name}${u.moved ? " (moved)" : ""}: ${diff(u)}`),
+        list("No longer match the filters, or gone from NetBox", p.remove, r => `${r.session.folder}  ›  ${r.session.name}${r.moved ? " (moved)" : ""}`),
         list("Skipped", p.skipped, k => `${k.rec.name}: ${k.reason}`),
       ].filter(Boolean));
       removeLabel.hidden = !p.remove.length;
@@ -2094,8 +2261,24 @@
       removeBox.checked = ackBox.checked = false;
       drawUndo(); preview();
     };
+    const optTree = h("input", { type: "checkbox" }), optMoved = h("input", { type: "checkbox" }), optCopy = h("input", { type: "checkbox" });
+    optTree.checked = cfg.syncTree !== false; optMoved.checked = cfg.syncMoved === true; optCopy.checked = cfg.copyMoved !== false;
+    const syncOpts = () => {
+      cfg.syncTree = optTree.checked; cfg.syncMoved = optMoved.checked; cfg.copyMoved = optCopy.checked;
+      optCopy.disabled = !(optTree.checked && optMoved.checked); // the copy only matters when both are on
+      changed();
+    };
+    optCopy.disabled = !(optTree.checked && optMoved.checked);
+    optTree.onchange = optMoved.onchange = optCopy.onchange = syncOpts;
+    const movedBox = h("div", { class: "form" },
+      h("p", { class: "wide" }, h("b", {}, "Sessions you moved out of the NetBox tree")),
+      h("label", { class: "check wide" }, optTree, h("span", {}, "Keep the NetBox tree updated and add missing devices")),
+      h("label", { class: "check wide" }, optMoved, h("span", {}, "Also keep the devices I moved out of the tree updated, where I put them (their folder is never changed)")),
+      h("label", { class: "check wide", style: "margin-left:22px" }, optCopy, h("span", {}, "When both are on, also keep a copy of a moved device in the NetBox tree (it then shows twice)")),
+      h("p", { class: "hint wide" }, "Moving a session that came from NetBox, by dragging it or with Move to..., marks it as moved. With only the first option, a moved device counts as missing from the tree, so the sync adds it back there and leaves your moved session as it is."));
     panels.sync = h("div", {},
       h("p", { class: "hint" }, "Reads your devices from NetBox and compares them with your saved sessions. Only sessions that came from NetBox are ever changed. The ones you made yourself are left alone."),
+      movedBox,
       h("div", { class: "pwrow" }, fetchBtn, fetchMsg), summary, details, removeLabel, ackLabel,
       h("div", { class: "pwrow", style: "margin-top:12px" }, applyBtn, undoBtn));
 

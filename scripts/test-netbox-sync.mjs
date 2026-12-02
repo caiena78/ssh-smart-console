@@ -232,4 +232,78 @@ test("virtual machines and devices with the same id do not collide", () => {
   assert.equal(p.add.length, 2);
 });
 
+// ---- sessions you moved out of the NetBox tree (moving one marks it: netbox.moved = true)
+const syncOnce = (records, c, sessions) => N.apply(N.plan(records, c, sessions, ctx), sessions, false);
+const moveOut = (sessions, folder) => sessions.map(s => ({ ...s, folder, netbox: { ...s.netbox, moved: true } })); // what the window does when you move a session
+const movedSetup = () => moveOut(syncOnce([rec()], cfg(), []), "Favourites"); // one device, synced, then moved by the user
+const TREE = "NetBox/East Campus/Access Switch";
+
+test("moved sessions: tree on, moved off and copy on are the defaults, also for a config saved before the options existed", () => {
+  assert.deepEqual(N.options(N.defaults()), { tree: true, moved: false, copy: true });
+  assert.deepEqual(N.options({}), { tree: true, moved: false, copy: true });
+});
+
+test("tree only (the default): a device you moved is missing from the tree, so it is added back; the moved session is left alone", () => {
+  const moved = movedSetup(), changed = rec({ ip: "10.99.0.1" }); // NetBox now says another address
+  const p = N.plan([changed], cfg(), moved, ctx);
+  assert.equal(p.add.length, 1);
+  assert.equal(p.add[0].folder, TREE);
+  assert.equal(p.update.length, 0, "the moved session is not updated");
+  assert.equal(p.movedLeft, 1, "and the preview can say so");
+  const after = N.apply(p, moved, false);
+  assert.deepEqual(after.map(x => [x.folder, x.host]), [["Favourites", "10.12.4.21"], [TREE, "10.99.0.1"]]);
+  const again = N.plan([changed], cfg(), after, ctx);
+  assert.deepEqual([again.add.length, again.update.length], [0, 0], "a second sync changes nothing");
+});
+
+test("moved sessions kept up to date, without a copy: updated where they are, folder untouched, still marked as moved", () => {
+  const moved = movedSetup(), changed = rec({ ip: "10.99.0.1", name: "EC-NEW-NAME" }), c = cfg({ syncMoved: true, copyMoved: false });
+  const p = N.plan([changed], c, moved, ctx);
+  assert.deepEqual([p.add.length, p.update.length, p.movedLeft], [0, 1, 0]);
+  assert.equal(p.update[0].moved, true);
+  const after = N.apply(p, moved, false);
+  assert.deepEqual([after.length, after[0].folder, after[0].host, after[0].name, after[0].netbox.moved], [1, "Favourites", "10.99.0.1", "EC-NEW-NAME", true]);
+  const again = N.plan([changed], c, after, ctx);
+  assert.deepEqual([again.add.length, again.update.length, again.unchanged], [0, 0, 1]);
+});
+
+test("both options with the copy (the default for both): the moved session is updated in place and the tree gets its own copy", () => {
+  const moved = movedSetup(), changed = rec({ ip: "10.99.0.1" }), c = cfg({ syncMoved: true });
+  const p = N.plan([changed], c, moved, ctx);
+  assert.deepEqual([p.add.length, p.update.length], [1, 1]);
+  const after = N.apply(p, moved, false);
+  assert.deepEqual(after.map(x => [x.folder, x.host, !!x.netbox.moved]), [["Favourites", "10.99.0.1", true], [TREE, "10.99.0.1", false]], "the device shows twice, both up to date");
+  const again = N.plan([changed], c, after, ctx);
+  assert.deepEqual([again.add.length, again.update.length, again.unchanged], [0, 0, 2]);
+});
+
+test("moved only: moved sessions are updated, the tree is neither changed nor extended", () => {
+  const moved = movedSetup(), c = cfg({ syncTree: false, syncMoved: true });
+  const p = N.plan([rec({ ip: "10.99.0.1" }), rec({ id: 2, name: "NEW-DEVICE", ip: "10.5.5.5" })], c, moved, ctx);
+  assert.deepEqual([p.add.length, p.update.length, p.remove.length], [0, 1, 0], "the new device is not added");
+  assert.equal(p.update[0].after.folder, "Favourites");
+});
+
+test("neither option: a sync has nothing to do", () => {
+  const p = N.plan([rec({ ip: "10.99.0.1" })], cfg({ syncTree: false, syncMoved: false }), movedSetup(), ctx);
+  assert.deepEqual([p.add.length, p.update.length, p.remove.length], [0, 0, 0]);
+});
+
+test("a device that left NetBox: the tree session is offered for removal with the tree option, the moved one only with the moved option", () => {
+  const both = [...syncOnce([rec()], cfg(), []), ...movedSetup()];
+  const folders = p => p.remove.map(r => r.session.folder).sort();
+  assert.deepEqual(folders(N.plan([], cfg(), both, ctx)), [TREE]);
+  assert.deepEqual(folders(N.plan([], cfg({ syncMoved: true }), both, ctx)), ["Favourites", TREE]);
+  assert.deepEqual(folders(N.plan([], cfg({ syncTree: false, syncMoved: true }), both, ctx)), ["Favourites"]);
+  assert.deepEqual(folders(N.plan([], cfg({ syncTree: false }), both, ctx)), []);
+});
+
+test("a session you made yourself is never touched, whatever the options", () => {
+  const mine = { folder: "Favourites", name: "mine", host: "10.0.0.9", port: "22", user: "u" };
+  for (const o of [{}, { syncMoved: true }, { syncTree: false, syncMoved: true }, { syncMoved: true, copyMoved: false }]) {
+    const p = N.plan([rec()], cfg(o), [mine], ctx);
+    assert.deepEqual([p.update.length, p.remove.length], [0, 0], JSON.stringify(o));
+  }
+});
+
 console.log(`\n${passed} tests passed`);

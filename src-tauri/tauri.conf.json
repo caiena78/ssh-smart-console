@@ -6,7 +6,8 @@
     "withGlobalTauri": true,
     "windows": [{
       "label": "main", "create": false, "title": "Smart SSH Console", "width": 1400, "height": 900,
-      "minWidth": 900, "minHeight": 560, "center": true, "theme": "Dark"
+      "minWidth": 900, "minHeight": 560, "center": true, "theme": "Dark",
+      "dragDropEnabled": false
     }],
     "security": { "csp": null }
   },

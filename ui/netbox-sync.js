@@ -154,14 +154,24 @@
 
   // The fields a sync owns. Anything else on a session (such as a note) is left alone.
   const MANAGED = ["folder", "name", "host", "port", "user", "key", "credential", "poff", "pon"];
+  const MOVED_FIELDS = MANAGED.filter(f => f !== "folder"); // a session the user moved keeps the folder they chose
   const keyOf = x => `${x.kind}:${x.id}`;
+
+  /** What a sync does about the sessions you moved out of the NetBox tree. Moving a NetBox session marks it (netbox.moved = true).
+   *    tree   (default on)   keep the NetBox tree updated, and add the devices that are missing from it
+   *    moved  (default off)  keep the sessions you moved updated where they are (their folder is never touched)
+   *    copy   (default on)   with both on: a moved device also gets a copy in the NetBox tree, so it shows twice
+   *  With only `tree`, a device you moved counts as missing from the tree and is added back (your moved session is left alone). */
+  const options = cfg => ({ tree: cfg.syncTree !== false, moved: cfg.syncMoved === true, copy: cfg.copyMoved !== false });
 
   /** Compare what NetBox says with what is saved. Does not change anything. */
   function plan(records, cfg, sessions, ctx) {
     const included = (records || []).filter(r => matchesAll(r, cfg.filters));
-    const existing = new Map();
-    sessions.forEach((s, i) => { if (s.netbox) existing.set(keyOf(s.netbox), { s, i }); });
-    const out = { add: [], update: [], unchanged: 0, remove: [], skipped: [], excluded: (records || []).length - included.length, noLogin: 0, duplicates: [] };
+    const { tree, moved, copy } = options(cfg);
+    const existing = new Map(), pinned = new Map(); // sessions in the NetBox tree, and sessions the user moved out of it, by NetBox id
+    sessions.forEach((s, i) => { if (s.netbox) (s.netbox.moved ? pinned : existing).set(keyOf(s.netbox), { s, i }); });
+    const out = { add: [], update: [], unchanged: 0, remove: [], skipped: [], excluded: (records || []).length - included.length, noLogin: 0, duplicates: [],
+      movedLeft: moved ? 0 : pinned.size }; // moved sessions this sync does not touch, because the option is off
     const seen = new Set(), built = [];
     for (const r of included) {
       const b = buildSession(r, cfg, ctx);
@@ -170,12 +180,20 @@
       const k = keyOf(r);
       seen.add(k);
       if (!b.session.credential && !b.session.user) out.noLogin++;
-      const ex = existing.get(k);
-      if (!ex) out.add.push(b.session);
-      else if (MANAGED.some(f => (ex.s[f] ?? "") !== (b.session[f] ?? ""))) out.update.push({ index: ex.i, before: ex.s, after: b.session });
-      else out.unchanged++;
+      const ex = existing.get(k), mv = pinned.get(k);
+      if (tree) {
+        if (!ex) { if (!mv || !moved || copy) out.add.push(b.session); } // new, or moved out of the tree and so missing from it
+        else if (MANAGED.some(f => (ex.s[f] ?? "") !== (b.session[f] ?? ""))) out.update.push({ index: ex.i, before: ex.s, after: b.session });
+        else out.unchanged++;
+      }
+      if (moved && mv) {
+        const after = { ...b.session, folder: mv.s.folder, netbox: mv.s.netbox }; // where the user put it, and still marked as moved
+        if (MOVED_FIELDS.some(f => (mv.s[f] ?? "") !== (after[f] ?? ""))) out.update.push({ index: mv.i, before: mv.s, after, moved: true });
+        else out.unchanged++;
+      }
     }
-    for (const [k, ex] of existing) if (!seen.has(k)) out.remove.push({ index: ex.i, session: ex.s });
+    if (tree) for (const [k, ex] of existing) if (!seen.has(k)) out.remove.push({ index: ex.i, session: ex.s });
+    if (moved) for (const [k, mv] of pinned) if (!seen.has(k)) out.remove.push({ index: mv.i, session: mv.s, moved: true });
     // Several sessions with the same name in the same folder is almost always a mistake in a name rule.
     const names = new Map();
     for (const s of built) {
@@ -197,9 +215,10 @@
     query: "status=active", includeVMs: false, vmQuery: "status=active", filters: [],
     folder: "NetBox/{site}/{role}", name: "{device_name}", nameAsHost: false, port: "22", credential: "", user: "", key: "",
     pager: "auto", defaultPager: "None", overrides: [],
+    syncTree: true, syncMoved: false, copyMoved: true, // see options()
   });
 
-  const api = { FIELDS, OPS, vars, valuesOf, testRow, matchesAll, rowProblem, overrideProblem, overrideWarning, render, renderPath, detectPager, buildSession, plan, apply, defaults, MANAGED };
+  const api = { FIELDS, OPS, vars, valuesOf, testRow, matchesAll, rowProblem, overrideProblem, overrideWarning, render, renderPath, detectPager, buildSession, plan, apply, defaults, options, MANAGED };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.NetBoxSync = api;
 })(typeof window !== "undefined" ? window : globalThis);

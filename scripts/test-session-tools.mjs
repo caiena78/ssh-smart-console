@@ -96,4 +96,65 @@ test("renaming a login's user updates the copy shown on its sessions; deleting a
   assert.deepEqual(s.map(x => x.credential), ["", "", "y"]);
 });
 
+// ---- folders of your own
+const inFolder = (folder, name, over = {}) => ({ ...ssh(name, over), folder });
+
+test("folders: cleaning a path and asking whether something is inside a folder", () => {
+  assert.equal(T.cleanPath(" A // B /C/ "), "A/B/C");
+  assert.equal(T.cleanPath(""), "");
+  assert.ok(T.inside("A/B/C", "A/B") && T.inside("A/B", "A/B") && T.inside("A/B", "A"));
+  assert.ok(!T.inside("A/BC", "A/B") && !T.inside("A", "A/B") && !T.inside("", "A"), "a folder with a longer name is not inside");
+});
+
+test("folders: made on purpose they stay even when empty, and bring the levels above them", () => {
+  const s = [inFolder("Lab", "a")];
+  assert.deepEqual(T.folderPaths(s, ["Lab/Spare", "Home/Favourites"]), ["Home", "Home/Favourites", "Lab", "Lab/Spare"]);
+  assert.deepEqual(T.folderPaths(s), ["Lab"], "the old call still works");
+});
+
+test("moving sessions into a folder, and the NetBox ones are marked as moved", () => {
+  const a = inFolder("NetBox/East/Switch", "sw1", { netbox: { kind: "device", id: 1 } }), b = inFolder("Lab", "mine");
+  assert.equal(T.moveSessions([a, b], "Favourites"), 2);
+  assert.deepEqual([a.folder, b.folder], ["Favourites", "Favourites"]);
+  assert.deepEqual(a.netbox, { kind: "device", id: 1, moved: true }, "the sync is told you moved it");
+  assert.equal(b.netbox, undefined, "your own session gets no marker");
+  assert.equal(T.moveSessions([a, b], " Favourites "), 0, "already there: nothing changes");
+  assert.equal(T.moveSessions([a], ""), 1);
+  assert.equal(a.folder, "", "the top level");
+});
+
+test("renaming or moving a folder takes everything in it along, and the folders made on purpose", () => {
+  const a = inFolder("Lab/Core", "a"), b = inFolder("Lab", "b"), c = inFolder("LabX", "c"), n = inFolder("Lab/Edge", "n", { netbox: { kind: "device", id: 2 } });
+  const r = T.renameFolder([a, b, c, n], ["Lab/Spare", "Other"], "Lab", "Office/Lab2");
+  assert.equal(r.moved, 3);
+  assert.deepEqual([a.folder, b.folder, c.folder, n.folder], ["Office/Lab2/Core", "Office/Lab2", "LabX", "Office/Lab2/Edge"], "LabX is a different folder");
+  assert.deepEqual(r.folders.sort(), ["Office/Lab2/Spare", "Other"]);
+  assert.equal(n.netbox.moved, true);
+  assert.equal(T.renameFolder([a], [], "Office/Lab2", "Office/Lab2").moved, 0, "the same name changes nothing");
+  assert.throws(() => T.renameFolder([a], [], "Office", "Office/Lab2/Deeper"), /into itself/);
+  assert.throws(() => T.renameFolder([a], [], "Office", ""), /name/);
+  assert.throws(() => T.renameFolder([a], [], "", "X"), /top level/);
+});
+
+test("deleting a folder: its contents move up one level, or are deleted with it", () => {
+  const mk = () => [inFolder("A/B", "x"), inFolder("A/B/C", "y"), inFolder("A", "z"), inFolder("A/BB", "w"), inFolder("A/B", "n", { netbox: { kind: "device", id: 3 } })];
+  const up = T.deleteFolder(mk(), ["A/B/Spare", "A/B", "Keep"], "A/B", "up");
+  assert.deepEqual(up.sessions.map(x => x.folder), ["A", "A/C", "A", "A/BB", "A"], "A/B/C becomes A/C; A/BB is a different folder");
+  assert.deepEqual(up.folders.sort(), ["A/Spare", "Keep"]);
+  assert.equal(up.removed, 0);
+  assert.equal(up.sessions[4].netbox.moved, true);
+  const all = T.deleteFolder(mk(), ["A/B/Spare", "Keep"], "A/B", "all");
+  assert.deepEqual(all.sessions.map(x => x.name), ["z", "w"]);
+  assert.deepEqual(all.folders, ["Keep"]);
+  assert.equal(all.removed, 3);
+  const top = T.deleteFolder([inFolder("Solo", "a")], ["Solo"], "Solo", "up");
+  assert.deepEqual(top.sessions.map(x => x.folder), [""], "a top-level folder's sessions go to the top level");
+  assert.throws(() => T.deleteFolder([], [], "", "up"), /top level/);
+});
+
+test("counting what is in a folder, and how many came from NetBox and are still in the tree", () => {
+  const s = [inFolder("A", "a"), inFolder("A/B", "b", { netbox: { kind: "device", id: 1 } }), inFolder("A", "c", { netbox: { kind: "device", id: 2, moved: true } }), inFolder("Z", "d")];
+  assert.deepEqual(T.countIn(s, "A"), { all: 3, netbox: 1 }, "a moved one is not counted as the tree's");
+});
+
 console.log(`\n${passed} tests passed`);

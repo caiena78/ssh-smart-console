@@ -53,14 +53,87 @@
     return plan.change.length;
   }
 
-  /** Every folder path in use, with the levels above it ("A/B/C" also gives "A" and "A/B"), sorted. */
-  function folderPaths(sessions) {
+  /** A folder path cleaned up: the levels trimmed and empty levels dropped. "" is the top level. */
+  function cleanPath(p) {
+    return String(p || "").split("/").map(x => x.trim()).filter(Boolean).join("/");
+  }
+
+  /** Is `folder` the folder `path`, or inside it? */
+  function inside(folder, path) {
+    const f = cleanPath(folder), p = cleanPath(path);
+    return f === p || f.startsWith(p + "/");
+  }
+
+  /** Every folder path in use, with the levels above it ("A/B/C" also gives "A" and "A/B"), sorted. `extra` are folders made on
+   *  purpose, which stay even with nothing in them. */
+  function folderPaths(sessions, extra) {
     const all = new Set();
-    for (const s of sessions) {
-      const parts = String(s.folder || "").split("/").map(x => x.trim()).filter(Boolean);
+    const add = f => {
+      const parts = cleanPath(f).split("/").filter(Boolean);
       for (let n = 1; n <= parts.length; n++) all.add(parts.slice(0, n).join("/"));
-    }
+    };
+    for (const s of sessions) add(s.folder);
+    for (const f of extra || []) add(f);
     return [...all].sort((a, b) => a.localeCompare(b));
+  }
+
+  /** The new place for something at `p` when the folder `from` becomes `to` ("A/B/x" with A/B -> C/D is "C/D/x"). */
+  const relocate = (p, from, to) => cleanPath(to + cleanPath(p).slice(cleanPath(from).length));
+
+  // Moving a session that came from the NetBox sync marks it (netbox.moved), so the sync knows you put it there on purpose.
+  const mark = s => { if (s.netbox) s.netbox = { ...s.netbox, moved: true }; };
+
+  /** Put these sessions in `folder` ("" = the top level). Returns how many actually moved. */
+  function moveSessions(list, folder) {
+    const to = cleanPath(folder);
+    let n = 0;
+    for (const s of list) {
+      if (cleanPath(s.folder) === to) continue;
+      s.folder = to; mark(s); n++;
+    }
+    return n;
+  }
+
+  /** The folder `from` (and everything in it) becomes `to`: a rename, or a move into another folder. `folders` are the ones made on
+   *  purpose; the changed list is returned. Throws a message the window can show. */
+  function renameFolder(sessions, folders, from, to) {
+    from = cleanPath(from); to = cleanPath(to);
+    if (!from) throw new Error("The top level cannot be renamed or moved.");
+    if (!to) throw new Error("Give the folder a name.");
+    if (to === from) return { moved: 0, folders: folders.slice() };
+    if (to.startsWith(from + "/")) throw new Error("A folder cannot be moved into itself.");
+    let moved = 0;
+    for (const s of sessions) if (inside(s.folder, from)) { s.folder = relocate(s.folder, from, to); mark(s); moved++; }
+    return { moved, folders: [...new Set(folders.map(f => (inside(f, from) ? relocate(f, from, to) : cleanPath(f))))].filter(Boolean) };
+  }
+
+  /** Delete the folder `path`. mode "up": what is in it moves up one level (A/B/x becomes A/x); mode "all": its sessions are deleted too.
+   *  Returns the new session list and folder list (the caller keeps them). */
+  function deleteFolder(sessions, folders, path, mode) {
+    path = cleanPath(path);
+    if (!path) throw new Error("The top level cannot be deleted.");
+    const parent = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+    const up = f => cleanPath(parent + cleanPath(f).slice(path.length)); // the same rule for a session's folder and a folder made on purpose
+    let removed = 0;
+    const keep = [];
+    for (const s of sessions) {
+      if (!inside(s.folder, path)) { keep.push(s); continue; }
+      if (mode === "all") { removed++; continue; }
+      s.folder = up(s.folder); mark(s); keep.push(s);
+    }
+    const left = [];
+    for (const f of folders.map(cleanPath).filter(Boolean)) {
+      if (!inside(f, path)) left.push(f);
+      else if (mode !== "all" && f !== path) left.push(up(f));
+    }
+    return { sessions: keep, folders: [...new Set(left)], removed };
+  }
+
+  /** How many sessions are in a folder (and in the folders under it), and how many of them came from the NetBox sync. */
+  function countIn(sessions, path) {
+    let all = 0, netbox = 0;
+    for (const s of sessions) if (inside(s.folder, path)) { all++; if (s.netbox && !s.netbox.moved) netbox++; }
+    return { all, netbox };
   }
 
   /** How many sessions use each login id. */
@@ -84,7 +157,7 @@
     return n;
   }
 
-  const api = { inScope, planLogin, applyLogin, folderPaths, usage, renameUser, detach };
+  const api = { inScope, planLogin, applyLogin, folderPaths, usage, renameUser, detach, cleanPath, inside, moveSessions, renameFolder, deleteFolder, countIn };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.SessionTools = api;
 })(typeof window !== "undefined" ? window : globalThis);
