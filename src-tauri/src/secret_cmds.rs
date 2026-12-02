@@ -10,12 +10,13 @@ pub fn secret_doc(hc: &Mutex<Option<hashicorp::HcSession>>, vault: &Mutex<Option
         return Err(format!("{path:?} is not a valid secret path."));
     }
     let session = hc.lock().unwrap().as_ref().filter(|s| s.valid()).cloned();
-    let why = match &session {
-        Some(s) => match hashicorp::kv_read(s, kv, path) {
-            Ok(d) => return Ok((d, secrets::Source { path: path.into(), from: "hashicorp".into(), synced: String::new() })),
-            Err(e) => e,
-        },
-        None => "You are not signed in to HashiCorp Vault in this app (Vault → HashiCorp Vault...; a login made in a terminal counts once you press \"Use my vault CLI login\").".to_string(),
+    // the chain: HashiCorp (built in), then the helper programs in <settings>/providers in name order, then the local vault copy below
+    let mut chain = vec![provider::hashicorp(session, kv)];
+    chain.extend(provider::load(&cli::config_dir()));
+    let why = match provider::read_any(&chain, path) {
+        Some(Ok((d, name))) => return Ok((d, secrets::Source { path: path.into(), from: name, synced: String::new() })),
+        Some(Err(e)) => e,
+        None => String::new(),
     };
     let guard = vault.lock().unwrap();
     match guard.as_ref() {

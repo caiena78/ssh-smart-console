@@ -18,6 +18,7 @@ mod plugin_cmds;
 mod plugins;
 mod policy;
 mod prompt;
+mod provider;
 mod remote;
 mod remote_cmds;
 mod scope;
