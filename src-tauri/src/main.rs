@@ -6,6 +6,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bridge;
+mod connlog;
 mod cli;
 mod discovery;
 mod hashicorp;
@@ -300,7 +301,9 @@ fn tftp_status(st: State<App>) -> Value {
 }
 
 #[tauri::command]
-async fn tftp_set(app: tauri::AppHandle, st: State<'_, App>, enabled: bool, dir: String, port: u16, allow: Vec<String>) -> Result<Value, String> {
+async fn tftp_set(app: tauri::AppHandle, st: State<'_, App>, enabled: bool, dir: String, port: u16, allow: Vec<String>, log: Option<bool>) -> Result<Value, String> {
+    st.hub.tftp.log.set_path(config_dir(&app)?.join("tftp-connections.log"));
+    st.hub.tftp.log.set_on(log.unwrap_or(false)); // off unless the window says so
     if enabled {
         let dir = if dir.trim().is_empty() { config_dir(&app)?.join("tftp") } else { PathBuf::from(dir.trim()) };
         let nets = allow.iter().map(|a| a.trim()).filter(|a| !a.is_empty())
@@ -315,6 +318,14 @@ async fn tftp_set(app: tauri::AppHandle, st: State<'_, App>, enabled: bool, dir:
     } else {
         st.hub.tftp.stop();
     }
+    Ok(st.hub.tftp.status())
+}
+
+/// The TFTP connection log: on or off at once, whether or not the server is running. Off until the user turns it on.
+#[tauri::command]
+fn tftp_set_log(app: tauri::AppHandle, st: State<App>, on: bool) -> Result<Value, String> {
+    st.hub.tftp.log.set_path(config_dir(&app)?.join("tftp-connections.log"));
+    st.hub.tftp.log.set_on(on);
     Ok(st.hub.tftp.status())
 }
 
@@ -459,7 +470,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             session_cmds::ssh_connect, session_cmds::ssh_forget_host_key, session_cmds::ssh_write, session_cmds::ssh_resize, session_cmds::ssh_close, session_cmds::ssh_rename, session_cmds::log_start, session_cmds::log_stop, session_cmds::set_active, session_cmds::set_pager, session_cmds::mcp_status,
-            session_cmds::serial_ports, serial_connect, session_cmds::serial_break, app_reply, set_app_control, tftp_status, tftp_set, app_info, open_repo, discovery_interfaces, discovery_status, discovery_start, discovery_stop,
+            session_cmds::serial_ports, serial_connect, session_cmds::serial_break, app_reply, set_app_control, tftp_status, tftp_set, tftp_set_log, app_info, open_repo, discovery_interfaces, discovery_status, discovery_start, discovery_stop,
             prompt_cmds::prompt_info, prompt_cmds::prompt_choose, prompt_cmds::prompt_use_default, prompt_cmds::prompt_reset, prompt_cmds::prompt_open, prompt_cmds::prompt_read, prompt_cmds::prompt_write,
             pty_cmds::pty_start, pty_cmds::pty_write, pty_cmds::pty_resize, pty_cmds::pty_kill, pty_cmds::pty_list, pty_cmds::pty_snapshot, pty_cmds::shells,
             config_cmds::config_load, config_cmds::config_save, config_cmds::export_sessions, config_cmds::import_sessions, config_cmds::quit,
@@ -467,7 +478,7 @@ fn main() {
             vault_cmds::vault_save_credential, vault_cmds::vault_delete_credential, vault_cmds::vault_reveal, vault_cmds::vault_netbox_get, vault_cmds::vault_netbox_set,
             vault_cmds::vault_backup, vault_cmds::vault_set_idle, vault_cmds::vault_touch, netbox_test, netbox_fetch, plugin_cmds::plugin_list, plugin_cmds::plugin_run, plugin_cmds::plugin_read, plugin_cmds::plugin_write, plugin_cmds::plugin_remove,
             secret_cmds::hc_defaults, secret_cmds::hc_login, secret_cmds::hc_use_cli, secret_cmds::hc_status, secret_cmds::hc_logout, secret_cmds::secret_resolve, secret_cmds::secret_list, secret_cmds::secret_set, secret_cmds::secret_delete, secret_cmds::secret_sync, secret_cmds::secret_layout,
-            session_cmds::ssh_list, session_cmds::ssh_snapshot, policy_cmds::policy_get, policy_cmds::policy_set, policy_cmds::policy_test, policy_cmds::policy_summary, policy_cmds::policy_preset, remote_cmds::remote_probe, remote_open, remote_cmds::remote_invoke, web_backend::web_status, web_configure, web_backend::web_set_visibility, web_backend::web_users_list, web_backend::web_users_add, web_backend::web_users_set, web_backend::web_users_delete, web_backend::web_audit
+            session_cmds::ssh_list, session_cmds::ssh_snapshot, policy_cmds::policy_get, policy_cmds::policy_set, policy_cmds::policy_test, policy_cmds::policy_summary, policy_cmds::policy_preset, remote_cmds::remote_probe, remote_open, remote_cmds::remote_invoke, web_backend::web_status, web_configure, web_backend::web_set_visibility, web_backend::web_set_log, web_backend::web_users_list, web_backend::web_users_add, web_backend::web_users_set, web_backend::web_users_delete, web_backend::web_audit
         ])
         .build(tauri::generate_context!())
         .expect("tauri failed")

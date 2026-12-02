@@ -38,10 +38,25 @@ pub(super) fn harden(mut r: Response) -> Response {
 /// Refuse clients the user has not allowed, before anything else is looked at.
 pub(super) async fn gate(State(sh): State<Arc<Shared>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: axum::extract::Request, next: Next) -> Response {
     let ok = permits(&sh.cfg.lock().unwrap(), peer.ip());
+    let ip = peer.ip().to_canonical().to_string();
     if !ok {
+        sh.connlog.write(&ip, "refused", &format!("{} {}: this address is not allowed", req.method(), req.uri().path()));
         return (StatusCode::FORBIDDEN, "This address is not allowed to use this server.").into_response();
     }
-    harden(next.run(req).await)
+    // The connection log (off by default) has one line per page load, sign-in, sign-out and event stream: not one per command or per file
+    // the page loads, which would bury them. Only the path is kept, never the query, and who the person is only if they are signed in.
+    let note = (sh.connlog.is_on() && loggable(req.uri().path())).then(|| (req.method().to_string(), req.uri().path().to_string(), sh.who(req.headers()).map(|w| w.0)));
+    let resp = harden(next.run(req).await);
+    if let Some((method, path, user)) = note {
+        let who = user.map(|u| format!(" as {u}")).unwrap_or_default();
+        sh.connlog.write(&ip, "request", &format!("{method} {path} -> {}{who}", resp.status().as_u16()));
+    }
+    resp
+}
+
+/// Not the commands the page sends all day (/api/invoke), and not the script, style and image files it loads.
+pub(super) fn loggable(path: &str) -> bool {
+    path != "/api/invoke" && !path.rsplit('/').next().unwrap_or("").contains('.')
 }
 
 /// Every state-changing request must carry this header, which a page on another site cannot add.

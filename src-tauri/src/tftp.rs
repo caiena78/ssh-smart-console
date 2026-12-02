@@ -31,34 +31,38 @@ pub fn anyone() -> Allow {
     Arc::new(|_| true)
 }
 
+/// The running server, and its optional connection log (off until the user turns it on; see connlog.rs).
 #[derive(Default)]
-pub struct Tftp(Mutex<Option<(u16, PathBuf, JoinHandle<()>)>>);
+pub struct Tftp {
+    run: Mutex<Option<(u16, PathBuf, JoinHandle<()>)>>,
+    pub log: Arc<crate::connlog::ConnLog>,
+}
 
 impl Tftp {
     pub async fn start(&self, dir: PathBuf, port: u16, allow: Allow) -> Result<(), String> {
-        if self.0.lock().unwrap().is_some() {
+        if self.run.lock().unwrap().is_some() {
             return Err("The TFTP server is already on.".into());
         }
         std::fs::create_dir_all(&dir).map_err(|e| format!("Could not use the folder {}: {e}", dir.display()))?;
         let sock = UdpSocket::bind(("0.0.0.0", port)).await
             .map_err(|e| format!("Could not listen on UDP port {port}: {e}. (Another TFTP server may be running, or the port needs more rights.)"))?;
         let port = sock.local_addr().map_err(|e| e.to_string())?.port();
-        let task = tokio::spawn(listen(sock, dir.clone(), allow));
-        *self.0.lock().unwrap() = Some((port, dir, task));
+        let task = tokio::spawn(listen(sock, dir.clone(), allow, self.log.clone()));
+        *self.run.lock().unwrap() = Some((port, dir, task));
         Ok(())
     }
 
     /// Stops listening and abandons any transfer in progress.
     pub fn stop(&self) {
-        if let Some((_, _, task)) = self.0.lock().unwrap().take() {
+        if let Some((_, _, task)) = self.run.lock().unwrap().take() {
             task.abort();
         }
     }
 
     pub fn status(&self) -> Value {
-        match &*self.0.lock().unwrap() {
-            Some((port, dir, _)) => json!({"on": true, "port": port, "dir": dir.display().to_string()}),
-            None => json!({"on": false}),
+        match &*self.run.lock().unwrap() {
+            Some((port, dir, _)) => json!({"on": true, "port": port, "dir": dir.display().to_string(), "log": self.log.is_on(), "logFile": self.log.file()}),
+            None => json!({"on": false, "log": self.log.is_on(), "logFile": self.log.file()}),
         }
     }
 }
@@ -104,17 +108,19 @@ fn is(p: &[u8], op: u8, n: u16) -> bool {
     p.len() >= 4 && p[0] == 0 && p[1] == op && p[2..4] == n.to_be_bytes()
 }
 
-async fn listen(sock: UdpSocket, dir: PathBuf, allow: Allow) {
+async fn listen(sock: UdpSocket, dir: PathBuf, allow: Allow, log: Arc<crate::connlog::ConnLog>) {
     let mut set = JoinSet::new(); // dropped (so every transfer ends) when this task is aborted
     let mut buf = [0u8; 1024];
     loop {
         let Ok((n, peer)) = sock.recv_from(&mut buf).await else { continue };
         while set.try_join_next().is_some() {}
         let Some(req) = parse(&buf[..n]) else { continue };
+        let what = format!("{} {}", if req.write { "write" } else { "read" }, req.name);
         if set.len() >= MAX_TRANSFERS {
+            log.write(&peer.ip().to_canonical().to_string(), "refused", &format!("{what}: too many transfers at once"));
             continue;
         }
-        let (dir, allow) = (dir.clone(), allow.clone());
+        let (dir, allow, log) = (dir.clone(), allow.clone(), log.clone());
         set.spawn(async move {
             let Ok(s) = UdpSocket::bind("0.0.0.0:0").await else { return };
             if s.connect(peer).await.is_err() {
@@ -122,7 +128,9 @@ async fn listen(sock: UdpSocket, dir: PathBuf, allow: Allow) {
             }
             // shortcut: a stranger's request holds one of the MAX_TRANSFERS slots while its address is checked (a host name is looked up)
             let ip = peer.ip().to_canonical();
+            let who = ip.to_string();
             if !tokio::task::spawn_blocking(move || allow(ip)).await.unwrap_or(false) {
+                log.write(&who, "refused", &format!("{what}: this address is not allowed"));
                 let _ = s.send(&err_pkt(2, "Access violation: this address is not allowed to use the TFTP server")).await;
                 return;
             }
@@ -130,6 +138,10 @@ async fn listen(sock: UdpSocket, dir: PathBuf, allow: Allow) {
                 Ok(p) => transfer(&s, &req, &p).await,
                 Err(e) => Err(e),
             };
+            match &result {
+                Ok(()) => log.write(&who, "done", &what),
+                Err((_, msg)) => log.write(&who, "failed", &format!("{what}: {msg}")),
+            }
             if let Err((code, msg)) = result {
                 let _ = s.send(&err_pkt(code, &msg)).await;
             }
@@ -301,8 +313,37 @@ mod tests {
         assert_eq!(get(&c, &server, b"\0\x01nope\0octet\0").await.0[..4], [0, 5, 0, 1]);
 
         t.stop();
-        assert_eq!(t.status(), json!({"on": false}));
+        assert_eq!(t.status()["on"], false);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn connections_are_logged_only_when_the_log_is_turned_on() {
+        let dir = std::env::temp_dir().join(format!("ssh-claude-tftp-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log_file = std::env::temp_dir().join(format!("ssh-claude-tftp-log-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&log_file);
+        let t = Tftp::default();
+        assert_eq!(t.status()["log"], false, "off by default");
+        t.log.set_path(log_file.clone());
+        t.start(dir.clone(), 0, anyone()).await.unwrap();
+        let server = format!("127.0.0.1:{}", t.status()["port"]);
+        let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (d, _) = get(&c, &server, b" nope octet ").await; // refused with an error, and nothing is logged
+        assert_eq!(d[..4], [0, 5, 0, 1]);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!log_file.exists(), "nothing is written while the log is off");
+        t.log.set_on(true);
+        assert_eq!(t.status()["log"], true);
+        let _ = get(&c, &server, b" nope octet ").await;
+        let _ = get(&c, &server, b" ../x octet ").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let text = std::fs::read_to_string(&log_file).unwrap();
+        assert!(text.contains("| 127.0.0.1 | failed | read nope: File not found"), "{text}");
+        assert!(text.contains("| failed | read ../x: Access violation"), "{text}");
+        t.stop();
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_file(log_file);
     }
 
     #[test]

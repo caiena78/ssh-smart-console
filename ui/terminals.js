@@ -249,6 +249,12 @@
     const dir = h("input", { type: "text", value: settings.tftpDir || "", placeholder: "Default: the tftp folder in the settings folder" });
     const port = h("input", { type: "text", value: String(settings.tftpPort || 69) });
     const allow = h("input", { type: "text", value: settings.tftpAllow || "", placeholder: "for example 10.1.2.0/24, 10.5.0.9" });
+    const logOn = h("input", { type: "checkbox" });
+    logOn.checked = !!settings.tftpLog;
+    logOn.onchange = async () => { // applies at once, whether or not the server is on
+      try { settings.tftpLog = logOn.checked; saveConfig(); st = await invoke("tftp_set_log", { on: logOn.checked }); toast(logOn.checked ? "Connection log is on." : "Connection log is off.", "info"); }
+      catch (e) { toast(String(e), "error"); logOn.checked = !logOn.checked; settings.tftpLog = logOn.checked; saveConfig(); }
+    };
     await modal({
       title: "TFTP server",
       body: h("div", { class: "form" },
@@ -256,11 +262,13 @@
         field("Folder", dir, "Files are served from this one folder, by plain name. Used when you turn it on.", true),
         field("UDP port", port, "Devices expect 69. A port below 1024 may need extra rights on macOS and Linux.", true),
         field("Also allow these addresses", allow, "TFTP has no login, so only this computer, the devices of your open sessions (the address you connect to) and the addresses or ranges listed here, separated by commas, may use it. A device that sends TFTP from another address than you connect to (a loopback or source interface) must be listed. 0.0.0.0/0 allows every address.", true),
+        h("label", { class: "check wide" }, logOn, h("span", {}, "Log connections")),
+        h("p", { class: "hint" }, "Off by default. One line for each request: which address, read or write, which file, and whether it was done, failed or refused. It goes to tftp-connections.log in the settings folder (not the TFTP folder, so a device cannot read it). It changes at once."),
         h("p", {}, "While it is on, an allowed device can read and replace the files in the folder. Claude can see whether it is on, but only you can turn it on or off.")),
       actions: [{ label: "Close" }, { label: st.on ? "Turn off" : "Turn on", kind: "primary", onClick: async () => {
         try {
           settings.tftpDir = dir.value.trim(); settings.tftpPort = Number(port.value) || 69; settings.tftpAllow = allow.value.trim(); saveConfig();
-          st = await invoke("tftp_set", { enabled: !st.on, dir: settings.tftpDir, port: settings.tftpPort, allow: settings.tftpAllow.split(/[\s,]+/).filter(Boolean) });
+          st = await invoke("tftp_set", { enabled: !st.on, dir: settings.tftpDir, port: settings.tftpPort, allow: settings.tftpAllow.split(/[\s,]+/).filter(Boolean), log: !!settings.tftpLog });
           toast(st.on ? `TFTP server is on (UDP port ${st.port}).` : "TFTP server is off.", "info");
         } catch (e) { toast(String(e), "error"); return false; }
       } }],

@@ -332,3 +332,18 @@ fn the_server_signs_users_in_checks_roles_and_closes_everything_else() {
     assert!(std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err(), "still listening after stop");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn the_connection_log_is_off_by_default_and_the_choice_is_saved() {
+    assert!(!Config::default().log_connections, "off by default");
+    let (w, d) = web("connlog");
+    assert_eq!(w.status()["logConnections"], false);
+    w.set_log(true).unwrap();
+    assert_eq!(w.status()["logConnections"], true);
+    assert!(w.status()["logFile"].as_str().unwrap().ends_with("web-connections.log"));
+    let again = Web::new(d.clone(), Arc::new(Stub));
+    assert_eq!(again.status()["logConnections"], true, "it is kept in web.json");
+    assert!(loggable("/") && loggable("/login") && loggable("/api/login") && loggable("/ws"));
+    assert!(!loggable("/api/invoke") && !loggable("/core.js") && !loggable("/vendor/xterm.js"), "commands and files are not logged");
+    let _ = std::fs::remove_dir_all(d);
+}

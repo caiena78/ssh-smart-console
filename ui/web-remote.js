@@ -79,6 +79,12 @@
       try { st = await invoke("web_set_visibility", { mode: vis.value }); toast("Saved. It takes effect now.", "ok"); }
       catch (e) { toast(String(e), "error"); vis.value = st.visibility || "shared"; }
     };
+    const logOn = h("input", { type: "checkbox" });
+    logOn.checked = !!st.logConnections;
+    logOn.onchange = async () => { // applies at once, whether or not the server is running
+      try { st = await invoke("web_set_log", { on: logOn.checked }); toast(st.logConnections ? "Connection log is on." : "Connection log is off.", "ok"); }
+      catch (e) { toast(String(e), "error"); logOn.checked = !!st.logConnections; }
+    };
     const sync = () => { allow.disabled = open.value === "open"; };
     open.onchange = sync; sync();
     const an = h("input", { type: "text", placeholder: "admin user name", autocomplete: "off" });
@@ -100,6 +106,8 @@
         field("Listen on", bind, "127.0.0.1 = only this computer. 0.0.0.0 = every network interface of this computer.", true), field("Port", port),
         field("Who sees which sessions and terminals", vis, "A session or terminal belongs to whoever opened it (this window counts as one person). It changes at once, without restarting the web interface, and Claude in a terminal follows it: it reaches only the sessions that person may see.", true),
         field("Who may connect", open, "", true), field("Allowed addresses", allow, "One per line: an address (10.1.2.3) or a range (10.20.0.0/16). Ignored when every address may connect.", true),
+        h("label", { class: "check wide" }, logOn, h("span", {}, "Log connections")),
+        h("p", { class: "hint" }, "Off by default. One line per page load, sign-in, sign-out and refused address, in web-connections.log in the settings folder (the path only, never passwords or the rest of the address). It changes at once."),
         ...first,
         h("p", { class: "hint" }, "By default everyone who signs in shares your open sessions and terminals; the setting above changes that. Operators can only open sessions you have saved. Passwords you type for a connection stay on this computer.")),
       actions: [{ label: "Close" }, { label: "Users and log...", value: "users" },

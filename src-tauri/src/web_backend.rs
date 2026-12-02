@@ -162,6 +162,13 @@ pub async fn web_configure(web: State<'_, Arc<web::Web>>, enabled: bool, bind: S
     Ok(web.status())
 }
 
+/// The web connection log: on or off at once, saved. Only the desktop window can change it (it is not in web_dispatch).
+#[tauri::command]
+pub fn web_set_log(web: State<Arc<web::Web>>, on: bool) -> Result<Value, String> {
+    web.set_log(on)?;
+    Ok(web.status())
+}
+
 /// Who sees which sessions and terminals (see scope.rs). Takes effect at once, without restarting the web server. Only the desktop
 /// window can change it (it is not in web_dispatch).
 #[tauri::command]
@@ -217,7 +224,7 @@ mod web_tests {
         let src = include_str!("web_backend.rs");
         let dispatch = &src[src.find("async fn web_dispatch").unwrap()..src.find("struct WebBackend").unwrap()];
         // closed on purpose: they open a dialog or an editor on this computer, end the app, or change the web interface itself
-        let closed = ["quit", "export_sessions", "import_sessions", "vault_backup", "prompt_choose", "prompt_open", "web_status", "web_configure", "web_set_visibility", "remote_probe", "remote_open", "remote_invoke", "tftp_status", "tftp_set", "open_repo", "discovery_interfaces", "discovery_status", "discovery_start", "discovery_stop"];
+        let closed = ["quit", "export_sessions", "import_sessions", "vault_backup", "prompt_choose", "prompt_open", "web_status", "web_configure", "web_set_visibility", "web_set_log", "tftp_set_log", "remote_probe", "remote_open", "remote_invoke", "tftp_status", "tftp_set", "open_repo", "discovery_interfaces", "discovery_status", "discovery_start", "discovery_stop"];
         let cmds = registered();
         assert!(cmds.len() > 60, "found only {} commands", cmds.len());
         for c in &cmds {

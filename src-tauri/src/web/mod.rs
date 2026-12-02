@@ -55,6 +55,9 @@ pub struct Config {
     /// Who sees which sessions and terminals; see scope.rs. Changeable while the server runs.
     #[serde(default)]
     pub visibility: Mode,
+    /// Keep a log of connections (web-connections.log in the settings folder). Off unless the user turns it on. Changeable while the server runs.
+    #[serde(default)]
+    pub log_connections: bool,
 }
 
 fn default_bind() -> String { "127.0.0.1".into() }
@@ -62,7 +65,7 @@ fn default_port() -> u16 { 8443 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { enabled: false, bind: default_bind(), port: default_port(), open: false, allow: vec![], users: vec![], visibility: Mode::default() }
+        Config { enabled: false, bind: default_bind(), port: default_port(), open: false, allow: vec![], users: vec![], visibility: Mode::default(), log_connections: false }
     }
 }
 
@@ -102,6 +105,7 @@ struct Shared {
     hashing: tokio::sync::Semaphore, // limits password checks running at once: each one uses ~19 MiB and a core
     backend: Arc<dyn Backend>,
     dir: PathBuf,
+    connlog: crate::connlog::ConnLog, // see connlog.rs; its on/off follows cfg.log_connections
 }
 
 /// Password checks allowed at the same time. A sign-in flood waits for these instead of using all the memory.
@@ -245,7 +249,8 @@ impl Web {
         let fingerprint = cert_paths(&self.sh.dir).0.exists().then(|| fingerprint_of(&self.sh.dir)).flatten();
         json!({"enabled": cfg.enabled, "running": running.is_some(), "addr": running.as_ref().map(|r| r.addr.to_string()),
                "bind": cfg.bind, "port": cfg.port, "open": cfg.open, "allow": cfg.allow, "users": cfg.users.len(),
-               "hasAdmin": Shared::enabled_admins(&cfg) > 0, "signedIn": signed_in, "fingerprint": fingerprint, "visibility": cfg.visibility.name()})
+               "hasAdmin": Shared::enabled_admins(&cfg) > 0, "signedIn": signed_in, "fingerprint": fingerprint, "visibility": cfg.visibility.name(),
+               "logConnections": cfg.log_connections, "logFile": self.sh.connlog.file()})
     }
 }
 
@@ -310,7 +315,9 @@ impl Web {
     /// Load web.json from `dir` (nothing is started).
     pub fn new(dir: PathBuf, backend: Arc<dyn Backend>) -> Web {
         let cfg = std::fs::read_to_string(dir.join("web.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        Web { sh: Arc::new(Shared { shutdown: tokio::sync::watch::channel(0).0, cfg: Mutex::new(cfg), auth: Mutex::new(AuthState::default()), hashing: tokio::sync::Semaphore::new(HASHES_AT_ONCE), backend, dir }), running: Mutex::new(None) }
+        let cfg: Config = cfg;
+        let connlog = crate::connlog::ConnLog::with_path(dir.join("web-connections.log"), cfg.log_connections);
+        Web { sh: Arc::new(Shared { shutdown: tokio::sync::watch::channel(0).0, cfg: Mutex::new(cfg), auth: Mutex::new(AuthState::default()), hashing: tokio::sync::Semaphore::new(HASHES_AT_ONCE), backend, dir, connlog }), running: Mutex::new(None) }
     }
 
     pub fn enabled(&self) -> bool {
@@ -325,6 +332,13 @@ impl Web {
     /// Change it, and save it. The server keeps running: it takes effect at once.
     pub fn set_visibility(&self, m: Mode) -> Result<(), String> {
         self.sh.cfg.lock().unwrap().visibility = m;
+        self.sh.save()
+    }
+
+    /// Turn the connection log on or off, and save the choice. It takes effect at once, without restarting the server.
+    pub fn set_log(&self, on: bool) -> Result<(), String> {
+        self.sh.cfg.lock().unwrap().log_connections = on;
+        self.sh.connlog.set_on(on);
         self.sh.save()
     }
 
