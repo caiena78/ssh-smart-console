@@ -35,8 +35,18 @@ fn valid_word(s: &str) -> bool {
     s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || "_./-".contains(c))
 }
 
+/// https://, or http:// only for this computer: the token goes in a header on every request, so it must not cross a network in the clear.
 pub fn valid_addr(a: &str) -> bool {
-    (a.starts_with("https://") || a.starts_with("http://")) && !a.contains(char::is_whitespace) && a.len() < 200 && !a.chars().any(|c| c.is_control())
+    if a.contains(char::is_whitespace) || a.len() >= 200 || a.chars().any(|c| c.is_control()) || a.contains('@') {
+        return false;
+    }
+    if a.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = a.strip_prefix("http://") else { return false };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = match host.strip_prefix('[') { Some(v6) => v6.split(']').next().unwrap_or("").to_string().replace("::1", "[::1]"), None => host.split(':').next().unwrap_or("").to_string() };
+    matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
 }
 
 // ---------- talking to HashiCorp Vault ----------
@@ -202,6 +212,8 @@ mod tests {
     #[test]
     fn addresses_and_login_links_are_checked() {
         assert!(valid_addr("https://vault.example.com:8200") && !valid_addr("vault.example.com") && !valid_addr("https://a b"));
+        assert!(valid_addr("http://127.0.0.1:8200") && valid_addr("http://localhost") && valid_addr("http://[::1]:8200"), "http is fine for this computer");
+        assert!(!valid_addr("http://vault.example.com:8200") && !valid_addr("http://127.0.0.1.evil.com") && !valid_addr("http://localhost@evil.com"), "never for another computer");
         assert_eq!(first_https("Open: https://login.example.com/x?a=1&b=2 now").as_deref(), Some("https://login.example.com/x?a=1&b=2"));
         assert_eq!(first_https("Waiting for OIDC authentication to complete..."), None);
     }

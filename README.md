@@ -1069,7 +1069,7 @@ These use Ctrl on every system, including macOS. They are available everywhere i
 | `config.json` (sessions and settings, **no secrets**) | Windows: `%APPDATA%\dev.smartsshconsole.poc\` · macOS: `~/Library/Application Support/dev.smartsshconsole.poc/` · Linux: `~/.config/dev.smartsshconsole.poc/` |
 | `vault.json` (encrypted) | The same folder |
 | `known_hosts.json` | The same folder: the SSH host key fingerprint of each device you have connected to |
-| `config.bak`, `vault.bak` | The same folder: the previous version, kept after each save. `vault.bak` is locked with the password it had when saved, so **changing the vault password deletes it**. A login you delete from the vault stays readable in `vault.bak` until the next save replaces it, and in any backup you made yourself with **Vault → Back up**. |
+| `config.bak`, `vault.bak` | The same folder: the previous version, kept after each save. `vault.bak` is locked with the password it had when saved, so **changing the vault password deletes it**. A login you delete from the vault stays readable in `vault.bak` until the next save replaces it, and in any backup you made yourself with **Vault → Back up**. **Changing the password does not reach copies that already exist**: a synced folder's version history (OneDrive, Dropbox, iCloud) or a backup still opens with the old password, and holds the logins as they were then. If the old password may be known, also change the passwords stored in the vault, not just the vault's own. |
 
 The macOS and Linux locations are the standard ones Tauri uses; only the Windows one has been checked on a running system.
 

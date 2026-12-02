@@ -571,6 +571,16 @@ fn saved_session_allows(app: &tauri::AppHandle, cmd: &str, a: &Value) -> Result<
     if is_saved_session(&config_load(app.clone())?, cmd, a) { Ok(()) } else { Err("Operators can only open sessions an admin has saved. Ask an admin to save this one.".into()) }
 }
 
+/// The HashiCorp Vault choices an admin saved (Vault → HashiCorp Vault...): the secret paths that may be filled in, and the KV mount.
+/// A web user never supplies these: they come from config.json, the way the window reads them from its own settings.
+fn hc_from_config(cfg: &Value) -> (Vec<String>, String) {
+    let hc = &cfg["settings"]["hc"];
+    let allowed = hc["allowed"].as_str().unwrap_or("").split(|c: char| c.is_whitespace() || c == ',')
+        .map(|p| p.trim_matches('/').to_string()).filter(|p| !p.is_empty()).collect();
+    let kv = hc["kv"].as_str().filter(|k| !k.is_empty()).unwrap_or("secret").to_string();
+    (allowed, kv)
+}
+
 async fn web_dispatch(app: tauri::AppHandle, cmd: &str, a: Value, role: web::Role) -> Result<Value, String> {
     if matches!(cmd, "ssh_connect" | "serial_connect") && role < web::Role::Admin {
         saved_session_allows(&app, cmd, &a)?;
@@ -620,7 +630,7 @@ async fn web_dispatch(app: tauri::AppHandle, cmd: &str, a: Value, role: web::Rol
         "netbox_test" => jv(netbox_test(st).await?),
         "netbox_fetch" => netbox_fetch(st, arg!(a, "query"), arg!(a, "includeVms"), arg!(a, "vmQuery")).await,
         "plugin_list" => plugin_list(app.clone()),
-        "plugin_run" => plugin_run(app.clone(), st, arg!(a, "name"), arg!(a, "args"), arg!(a, "session"), arg!(a, "host"), arg!(a, "kv"), arg!(a, "answers"), arg!(a, "secrets"), arg!(a, "intoArgs")).await,
+        "plugin_run" => plugin_run(app.clone(), st, arg!(a, "name"), arg!(a, "args"), arg!(a, "session"), arg!(a, "host"), Some(hc_from_config(&config_load(app.clone())?).1), arg!(a, "answers"), arg!(a, "secrets"), arg!(a, "intoArgs")).await,
         "plugin_read" => plugin_read(app.clone(), arg!(a, "name")),
         "plugin_write" => jv(plugin_write(app.clone(), arg!(a, "name"), arg!(a, "files"))?),
         "plugin_remove" => jv(plugin_remove(app.clone(), arg!(a, "name"))?),
@@ -629,7 +639,7 @@ async fn web_dispatch(app: tauri::AppHandle, cmd: &str, a: Value, role: web::Rol
         "hc_login" => hc_login(st, arg!(a, "addr"), arg!(a, "namespace"), arg!(a, "mount"), arg!(a, "role"), arg!(a, "browser")).await,
         "hc_use_cli" => hc_use_cli(st, arg!(a, "addr"), arg!(a, "namespace")).await,
         "hc_logout" => jv(hc_logout(st).await?),
-        "secret_resolve" => secret_resolve(st, arg!(a, "text"), arg!(a, "allowed"), arg!(a, "kv")).await,
+        "secret_resolve" => { let (allowed, kv) = hc_from_config(&config_load(app.clone())?); secret_resolve(st, arg!(a, "text"), allowed, kv).await } // never the caller's own list: an operator could name any path
         "secret_list" => secret_list(st),
         "secret_set" => jv(secret_set(st, arg!(a, "path"), arg!(a, "json"))?),
         "secret_delete" => jv(secret_delete(st, arg!(a, "path"))?),
@@ -1300,6 +1310,36 @@ mod web_tests {
         assert!(!is_saved_session(&cfg, "serial_connect", &json!({"port": "COM9"})) && !is_saved_session(&cfg, "serial_connect", &json!({})));
         assert!(!is_saved_session(&cfg, "ssh_connect", &json!({"host": "COM3", "port": 22})), "a serial entry is not an SSH session");
         assert!(!is_saved_session(&Value::Null, "ssh_connect", &ssh("10.1.1.1", json!(22), "admin", "c1")), "no saved sessions, nothing");
+    }
+
+    /// web_dispatch and web::required_role are two lists of the same commands, in two files. A command in the first but not the second can
+    /// never be reached from the web; one in the second but not the first answers "no such command". Either way someone forgot a step.
+    #[test]
+    fn every_command_the_web_can_dispatch_has_a_role_and_every_role_has_a_command() {
+        let main = include_str!("main.rs");
+        let body = &main[main.find("async fn web_dispatch").unwrap()..main.find("struct WebBackend").unwrap()];
+        let mut dispatched: Vec<&str> = body.lines().filter_map(|l| { let l = l.trim_start().strip_prefix('"')?; let (n, rest) = l.split_once('"')?; rest.trim_start().starts_with("=>").then_some(n) }).collect();
+        dispatched.sort();
+        assert!(dispatched.len() > 40, "the scan found the dispatch list: {}", dispatched.len());
+        for c in &dispatched {
+            assert!(web::required_role(c).is_some(), "{c} is dispatched for the web but has no role in web::required_role, so it can never run");
+        }
+        let webrs = include_str!("web.rs");
+        let table = &webrs[webrs.find("pub fn required_role").unwrap()..webrs.find("pub fn event_visible").unwrap()];
+        let listed: Vec<&str> = table.split('"').skip(1).step_by(2).filter(|n| n.chars().all(|c| c.is_ascii_lowercase() || c == '_') && web::required_role(n).is_some()).collect();
+        for c in listed {
+            // handled in web.rs itself, not in web_dispatch
+            if matches!(c, "web_me" | "web_users_list" | "web_users_add" | "web_users_set" | "web_users_delete" | "web_audit") { continue; }
+            assert!(dispatched.contains(&c), "{c} has a role in web::required_role but web_dispatch has no arm for it");
+        }
+    }
+
+    #[test]
+    fn the_secret_paths_a_web_user_may_fill_in_come_from_the_saved_settings() {
+        let cfg = serde_json::json!({"settings": {"hc": {"allowed": " team/service, /network/ 
+", "kv": "kv2"}}});
+        assert_eq!(hc_from_config(&cfg), (vec!["team/service".to_string(), "network".to_string()], "kv2".to_string()));
+        assert_eq!(hc_from_config(&serde_json::Value::Null), (vec![], "secret".to_string()), "nothing saved: nothing may be filled in");
     }
 
     #[test]

@@ -10,6 +10,34 @@ on:
   workflow_dispatch:
 
 jobs:
+  # The tests (Rust unit tests, and the UI logic scripts) run before anything ships; the release needs them to pass.
+  test:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libwebkit2gtk-4.1-dev libxdo-dev libssl-dev             libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - run: npm ci
+      - run: npm run vendor
+      - run: cargo test --bins --manifest-path src-tauri/Cargo.toml # --bins: the two programs in src-tauri/examples no longer compile (they lack the scope and tftp modules)
+      - run: |
+          for t in scripts/test-*.mjs; do node "$t"; done
+
   build:
     strategy:
       fail-fast: false # one platform failing must not hide the results of the others
@@ -68,7 +96,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [test, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write # to create the release

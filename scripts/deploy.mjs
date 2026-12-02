@@ -9,8 +9,13 @@ const fail = m => { console.error(m); process.exit(1); };
 
 if (process.argv[2] === "bundle") {
   const kinds = [["msi", ".msi"], ["nsis", ".exe"], ["dmg", ".dmg"], ["deb", ".deb"], ["rpm", ".rpm"], ["appimage", ".AppImage"]];
-  rmSync("deploy/installers", { recursive: true, force: true });
+  // Clear the old installers one file at a time and never the folder itself: OneDrive or Explorer often holds the folder open on
+  // Windows (EPERM), and a file that cannot be removed now is simply overwritten or left behind.
   mkdirSync("deploy/installers", { recursive: true });
+  for (const f of readdirSync("deploy/installers")) {
+    try { rmSync(`deploy/installers/${f}`, { force: true, maxRetries: 3, retryDelay: 300 }); }
+    catch (e) { console.warn(`could not remove old deploy/installers/${f} (${e.code}); leaving it`); }
+  }
   const copied = [];
   for (const [dir, suffix] of kinds) {
     const from = `${release}/bundle/${dir}`;

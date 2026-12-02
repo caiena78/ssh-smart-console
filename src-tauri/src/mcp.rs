@@ -15,6 +15,20 @@ use std::collections::HashMap;
 use crate::scope::{self, Kind, Mode, Viewer};
 
 /// What the user decided in the review box: the command to send (and whether they changed it), or why nothing is sent.
+/// Blank a SHORT secret only where it stands alone (not inside a longer word or number), so "ab" hides a secret "ab" but not "table".
+fn replace_word(text: &str, secret: &str) -> String {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let (mut out, mut from) = (String::new(), 0);
+    while let Some(i) = text[from..].find(secret).map(|i| i + from) {
+        let end = i + secret.len();
+        out.push_str(&text[from..i]);
+        out.push_str(if word(text[..i].chars().next_back()) || word(text[end..].chars().next()) { secret } else { "[secret]" });
+        from = end;
+    }
+    out.push_str(&text[from..]);
+    out
+}
+
 fn review_outcome(reply: Result<Value, String>, original: &str) -> Result<(String, bool), String> {
     let v = reply?;
     if v["send"] != true {
@@ -129,17 +143,17 @@ Files are plain names in that one folder (no sub-folders). A file the device wri
     /// Remember secret values the app has just typed for the user, so they are blanked out of what the AI can read.
     pub fn add_secrets(&self, values: Vec<String>) {
         let mut g = self.secrets.lock().unwrap();
-        for v in values.into_iter().filter(|v| v.len() >= 4) { // shorter ones would blank ordinary words
+        for v in values.into_iter().filter(|v| !v.is_empty()) {
             if !g.contains(&v) {
                 g.push(v);
             }
         }
-        let extra = g.len().saturating_sub(200);
+        let extra = g.len().saturating_sub(2000); // a bound on memory, far beyond one session's worth
         g.drain(..extra);
     }
 
     fn scrub(&self, s: String) -> String {
-        self.secrets.lock().unwrap().iter().fold(s, |t, v| t.replace(v.as_str(), "[secret]"))
+        self.secrets.lock().unwrap().iter().fold(s, |t, v| if v.chars().count() < 4 { replace_word(&t, v) } else { t.replace(v.as_str(), "[secret]") })
     }
 
     /// A new session id. Its owner is the current viewer from this moment on, so what the session prints while it is still connecting
@@ -762,8 +776,8 @@ mod tests {
     async fn secrets_the_app_typed_are_blanked_for_the_ai_and_placeholders_are_not_sendable_by_it() {
         let h = Hub::new("t".into());
         h.add_secrets(vec!["Sup3rS3cret".into(), "ab".into(), "Sup3rS3cret".into()]);
-        assert_eq!(h.scrub("set user x key Sup3rS3cret ab".into()), "set user x key [secret] ab", "short values are left alone");
-        assert_eq!(h.secrets.lock().unwrap().len(), 1, "no duplicates");
+        assert_eq!(h.scrub("set user x key Sup3rS3cret ab table".into()), "set user x key [secret] [secret] table", "a short value is hidden where it stands alone, not inside another word");
+        assert_eq!(h.secrets.lock().unwrap().len(), 2, "no duplicates");
         let e = h.run_batch(None, vec!["set token {{secret:team/service#a.b}} RO".into()], 1000).await.unwrap_err();
         assert!(e.contains("propose_commands"), "{e}");
     }

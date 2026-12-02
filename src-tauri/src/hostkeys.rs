@@ -7,6 +7,11 @@
 // starting over would silently forget every key.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Reading, changing and writing the file is one step: sessions that open together (NetBox sync, "open all") would otherwise each read the
+/// old file and the last write would drop the other's new key, so that host would be trusted as new again on its next connection.
+static FILE: Mutex<()> = Mutex::new(());
 
 /// Where the keys are kept and which entry this connection is. A session without one does no checking.
 #[derive(Clone)]
@@ -34,6 +39,7 @@ fn save(file: &Path, m: &BTreeMap<String, String>) -> Result<(), String> {
 /// Accept `fp` for `id` if it is the saved key, or save it if this host has none yet. The error says what changed. The text
 /// "host key has changed" is matched by the window to offer replacing the saved key, so keep it.
 pub fn check(file: &Path, id: &str, fp: &str) -> Result<(), String> {
+    let _one_at_a_time = FILE.lock().unwrap_or_else(|e| e.into_inner());
     let mut m = load(file)?;
     match m.get(id) {
         Some(old) if old == fp => Ok(()),
@@ -49,6 +55,7 @@ pub fn check(file: &Path, id: &str, fp: &str) -> Result<(), String> {
 
 /// Forget a host's saved key, so the next connection saves whatever it presents. False if there was none.
 pub fn forget(file: &Path, id: &str) -> Result<bool, String> {
+    let _one_at_a_time = FILE.lock().unwrap_or_else(|e| e.into_inner());
     let mut m = load(file)?;
     let had = m.remove(id).is_some();
     if had {

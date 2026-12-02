@@ -72,17 +72,29 @@ impl Provider {
         let name = &self.name;
         let mut child = cmd.spawn().map_err(|e| format!("Provider {name}: could not run {:?} ({e})", command[0]))?;
         let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        // each pipe has its own reader: one reader taking them in turn leaves the helper stuck on a full stderr pipe while we wait on stdout
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let (mut o, mut e) = (String::new(), String::new());
-            let _ = (&mut out).take(MAX_OUT + 1).read_to_string(&mut o);
+        let tx2 = tx.clone();
+        std::thread::spawn(move || { let mut o = String::new(); let _ = (&mut out).take(MAX_OUT + 1).read_to_string(&mut o); let _ = tx.send((true, o)); });
+        std::thread::spawn(move || { // keep draining after the first 500 bytes so the helper never blocks writing to it
+            let mut e = String::new();
             let _ = (&mut err).take(500).read_to_string(&mut e);
-            let _ = tx.send((o, e));
+            let _ = std::io::copy(&mut err, &mut std::io::sink());
+            let _ = tx2.send((false, e));
         });
-        let Ok((o, e)) = rx.recv_timeout(TIMEOUT) else {
-            let _ = child.kill();
-            return Err(format!("Provider {name} did not answer in {} seconds.", TIMEOUT.as_secs()));
-        };
+        let (mut o, mut e, deadline) = (None, None, std::time::Instant::now() + TIMEOUT);
+        while o.is_none() || e.is_none() {
+            match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+                Ok((true, s)) => o = Some(s),
+                Ok((false, s)) => e = Some(s),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait(); // reap it, so no zombie is left behind
+                    return Err(format!("Provider {name} did not answer in {} seconds.", TIMEOUT.as_secs()));
+                }
+            }
+        }
+        let (o, e) = (o.unwrap_or_default(), e.unwrap_or_default());
         let ok = child.wait().map(|s| s.success()).unwrap_or(false);
         if !ok {
             return Err(format!("Provider {name} failed: {}", e.lines().next().unwrap_or("no message").trim()));

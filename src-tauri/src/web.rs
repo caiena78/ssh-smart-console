@@ -242,6 +242,9 @@ struct AuthState {
     sessions: HashMap<String, Sess>,
     by_ip: HashMap<IpAddr, Fail>,
     by_user: HashMap<String, Fail>,
+    /// Addresses a user has signed in from since the app started. Strangers' failures lock a user name, so without this anyone could
+    /// keep the real user out by failing 20 times; an address that has proved it is them still gets its own try (the per-address limit applies).
+    known: HashMap<String, Vec<IpAddr>>,
 }
 
 fn wait_for(f: &Fail, threshold: u32) -> Option<u64> {
@@ -262,7 +265,8 @@ impl AuthState {
     /// Seconds to wait before another attempt, if this address or this user name has failed too often.
     fn locked(&self, ip: IpAddr, user: &str) -> Option<u64> {
         let a = self.by_ip.get(&ip).and_then(|f| wait_for(f, 5));
-        let b = self.by_user.get(user).and_then(|f| wait_for(f, 20));
+        let known = self.known.get(user).is_some_and(|v| v.contains(&ip));
+        let b = if known { None } else { self.by_user.get(user).and_then(|f| wait_for(f, 20)) };
         a.max(b)
     }
     fn failed(&mut self, ip: IpAddr, user: &str) {
@@ -281,6 +285,13 @@ impl AuthState {
     fn succeeded(&mut self, ip: IpAddr, user: &str) {
         self.by_ip.remove(&ip);
         self.by_user.remove(user);
+        let v = self.known.entry(user.to_string()).or_default();
+        if !v.contains(&ip) {
+            if v.len() >= 20 {
+                v.remove(0);
+            }
+            v.push(ip);
+        }
     }
 }
 
@@ -512,8 +523,20 @@ fn ensure_cert(dir: &Path, bind: &str) -> Result<(), String> {
     let made = rcgen::generate_simple_self_signed(names).map_err(|e| format!("Could not make a certificate: {e}"))?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     std::fs::write(&cert, made.cert.pem()).map_err(|e| e.to_string())?;
-    std::fs::write(&key, made.key_pair.serialize_pem()).map_err(|e| e.to_string())?;
-    Ok(())
+    write_private(&key, made.key_pair.serialize_pem().as_bytes())
+}
+
+/// Write a file only its owner can read (0600 on macOS and Linux; Windows files are already private to the user's profile).
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path).and_then(|mut f| f.write_all(bytes)).map_err(|e| format!("Could not write {}: {e}", path.display()))
 }
 
 impl Web {
@@ -992,6 +1015,14 @@ mod tests {
         // many addresses guessing one user name are caught by the per-user limit
         for i in 0..20u8 { a.failed(format!("10.9.0.{i}").parse().unwrap(), "victim"); }
         assert!(a.locked("10.9.9.9".parse().unwrap(), "victim").is_some());
+        // ...but they cannot keep out an address the user has already signed in from
+        let home: IpAddr = "10.1.1.1".parse().unwrap();
+        a.succeeded(home, "victim"); // a sign-in also clears the user's failure count, so the strangers try again afterwards
+        for i in 0..20u8 { a.failed(format!("10.8.0.{i}").parse().unwrap(), "victim"); }
+        assert!(a.locked(home, "victim").is_none(), "a known address is not shut out by strangers' failures");
+        assert!(a.locked("10.9.9.9".parse().unwrap(), "victim").is_some(), "strangers stay locked");
+        for _ in 0..5 { a.failed(home, "victim"); }
+        assert!(a.locked(home, "victim").is_some(), "the per-address limit still applies to it");
     }
 
     #[test]
