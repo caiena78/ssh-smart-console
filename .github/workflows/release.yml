@@ -1,18 +1,25 @@
-# Builds the installers on each operating system (Tauri does not cross-compile this app).
+# Builds the installers for Windows and macOS (Tauri does not cross-compile this app; Linux is not built).
 #   - pull requests and manual runs: build only, installers kept as run artifacts for 7 days
+#   - a push to main: the same, which also fills the build cache that tag builds reuse (a tag can only read the default branch's cache)
 #   - a tag such as v0.3.0: build, then a DRAFT GitHub release holding every installer for you to review and publish
 name: Build and release
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
+# A newer push to the same branch or pull request replaces a run still going. Tag builds are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   # The tests (Rust unit tests, and the UI logic scripts) run before anything ships; the release needs them to pass.
   test:
-    runs-on: ubuntu-22.04
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -27,16 +34,11 @@ jobs:
         with:
           workspaces: src-tauri
 
-      - name: Linux system libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential libwebkit2gtk-4.1-dev libxdo-dev libssl-dev             libayatana-appindicator3-dev librsvg2-dev patchelf
-
       - run: npm ci
       - run: npm run vendor
       - run: cargo test --bins --manifest-path src-tauri/Cargo.toml # --bins: the two programs in src-tauri/examples no longer compile (they lack the scope and tftp modules)
-      - run: |
-          for t in scripts/test-*.mjs; do node "$t"; done
+      - shell: bash
+        run: for t in scripts/test-*.mjs; do node "$t"; done
 
   build:
     strategy:
@@ -46,7 +48,6 @@ jobs:
           - { os: windows-latest, label: windows-x64 }
           - { os: macos-latest, label: macos-arm64 }      # Apple Silicon
           - { os: macos-15-intel, label: macos-x64 }      # Intel
-          - { os: ubuntu-22.04, label: linux-x64 }        # the oldest supported glibc, so the AppImage runs widely
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -61,13 +62,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-
-      - name: Linux system libraries
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
-            libayatana-appindicator3-dev librsvg2-dev patchelf
 
       - run: npm ci
 
