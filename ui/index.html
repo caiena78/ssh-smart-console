@@ -70,6 +70,7 @@
     details > summary { list-style: none; display: flex; align-items: center; gap: 6px; padding: 5px 6px; cursor: pointer; color: var(--muted); border-radius: var(--r); user-select: none; }
     details > summary::-webkit-details-marker { display: none; }
     details > summary:hover { color: var(--text); }
+    details > summary.sel { color: var(--text); background: var(--bg2); }
     details > summary .chev { transition: transform .12s; }
     details[open] > summary .chev { transform: rotate(90deg); }
     details > summary .count { margin-left: auto; font-size: 11px; color: var(--muted); }
@@ -884,6 +885,7 @@
   // ---- folders of your own: selecting several sessions, dragging, and the folder menu
   const picked = new Set();                  // the sessions selected in the list (Ctrl or Shift + click)
   let pickAnchor = null, dragging = null;    // dragging: { sessions: [...] } or { folder: "A/B" }
+  let selFolder = "";                        // the folder path last clicked (or holding the last clicked session): where the + button adds
   const rowEls = new Map(), rowOrder = [];   // rebuilt with the list
   const folderOfPath = p => (p === "Sessions" ? "" : p); // the top-level bucket shows the sessions that have no folder
   const allFolders = () => ST.folderPaths(sessions, folders);
@@ -895,6 +897,8 @@
       picked.clear();
       for (const x of rowOrder.slice(Math.min(a, b), Math.max(a, b) + 1)) picked.add(x);
     } else { picked.clear(); picked.add(s); pickAnchor = s; }
+    selFolder = ST.cleanPath(s.folder || "");
+    document.querySelectorAll("#list summary.sel").forEach(el => el.classList.remove("sel"));
     paintSel();
   }
   const targetsOf = s => (picked.has(s) && picked.size > 1 ? [...picked].filter(x => sessions.includes(x)) : [s]); // a menu on a selected session acts on the selection
@@ -1082,8 +1086,14 @@
       const d = h("details", { class: depth ? "sub" : "", open: open ? "" : null },
         h("summary", {}, ic("right"), h("span", {}, name), h("span", { class: "count" }, String(total(node)))));
       d.firstChild.firstChild.classList.add("chev");
+      const sum = d.firstChild;
+      sum.classList.toggle("sel", !picked.size && selFolder === folderOfPath(path));
+      sum.addEventListener("click", () => {
+        selFolder = folderOfPath(path); picked.clear(); paintSel();
+        document.querySelectorAll("#list summary.sel").forEach(el => el.classList.remove("sel"));
+        sum.classList.add("sel");
+      });
       if (can("admin")) {
-        const sum = d.firstChild;
         sum.oncontextmenu = e => { e.preventDefault(); e.stopPropagation(); folderMenu(path, e); };
         dropTarget(sum, folderOfPath(path));
         if (path !== "Sessions") { // the top level cannot be moved
@@ -1105,7 +1115,7 @@
   $("filter").oninput = renderList;
 
   async function editSession(idx, kind = "ssh") {
-    const cur = idx >= 0 ? sessions[idx] : {};
+    const cur = idx >= 0 ? sessions[idx] : { folder: selFolder }; // a new session starts in the selected folder
     let type = cur.type || kind; // "ssh" or "serial"
     const src = isSerial(cur) ? { name: cur.name, folder: cur.folder } : cur; // the SSH fields start empty for a serial console
     const f = {};
@@ -1221,7 +1231,8 @@
     });
     if (saved && andConnect) openSession(saved);
   }
-  $("addSession").onclick = $("newTab").onclick = () => editSession(-1);
+  $("newTab").onclick = () => editSession(-1);
+  $("addSession").onclick = () => openMenu($("addSession"), [["plus", "Add SSH session", "", () => editSession(-1)], ["folder", "Add folder", "", () => newFolder(selFolder)]]);
 
   // live pager for the active tab
   async function editPager() {
