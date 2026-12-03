@@ -14,7 +14,7 @@
   function hlCompiled() {
     const rules = settings.highlights || [], key = JSON.stringify(rules);
     if (hlCache.key !== key) {
-      const ok = rules.filter(r => COLORS[r.color] && r.re && (() => { try { new RegExp(r.re); return true; } catch { return false; } })());
+      const ok = rules.filter(r => COLORS[r.color] && r.re && (() => { try { return !new RegExp(r.re, "i").test("") && !/\\[1-9k]/.test(r.re); } catch { return false; } })()); // a rule that can match nothing would color between every character; backreferences break once rules are joined
       hlCache = { key, sgr: ok.map(r => COLORS[r.color]), re: ok.length ? new RegExp(ok.map((r, i) => `(?<hl${i}>${r.re})`).join("|"), "gi") : null };
     }
     return hlCache;

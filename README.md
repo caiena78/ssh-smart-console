@@ -1296,7 +1296,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 
 ### Version
 
-The version is **0.3.2** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
+The version is **0.4.0** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
 
 ### Installers for each platform
 
