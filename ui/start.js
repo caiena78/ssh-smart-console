@@ -15,7 +15,7 @@
   renderMenubar();
   (async () => {
     await loadConfig(); // sessions and settings come from config.json
-    renderList(); renderTabs(); renderTerms();
+    renderList(); renderTabs(); renderTerms(); renderCmdBar();
     await refreshPolicy();
     if (!WEB) {
       quiet(invoke("vault_set_idle", { minutes: settings.idleLock ?? 15 }));
@@ -25,9 +25,9 @@
     if (!WEB || can("admin")) { try { const si = await invoke("shells"); if (si) shellInfo = si; } catch {} }
     updateStatus();
     await reconcile(); // join the sessions that are already open
-    await reconcileTerms(); // and the terminals
+    if (!DETACHED) await reconcileTerms(); // and the terminals
     // The desktop opens a terminal on launch. A browser opens nothing for you: open the terminal (admins) yourself when you want it.
-    if (!WEB) requestAnimationFrame(async () => {
+    if (!WEB && !DETACHED) requestAnimationFrame(async () => {
       const s = settings.startup || "default";
       const last = s === "last" ? load("lastTerms", null) : null;
       if (Array.isArray(last)) await restoreTerms(last); // [] is a real answer: you closed them all

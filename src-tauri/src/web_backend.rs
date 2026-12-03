@@ -35,7 +35,7 @@ pub fn is_saved_session(cfg: &Value, cmd: &str, a: &Value) -> bool {
         }
         // the options must match too, or an operator could add their own jump host (or the agent) to a saved session
         let opt = |v: &Value, k: &str| text(&v["opts"][k]);
-        let same_opts = text(&s["jump"]) == opt(a, "jump") && (s["agent"] == true) == (a["opts"]["agent"] == true);
+        let same_opts = text(&s["jump"]) == opt(a, "jump") && (s["agent"] == true) == (a["opts"]["agent"] == true) && text(&s["forwards"]) == opt(a, "forwards");
         is_ssh(s) && same_opts && !text(&a["host"]).is_empty() && text(&s["host"]) == text(&a["host"]) && port(&s["port"]) == port(&a["port"])
             && text(&s["user"]) == text(&a["user"]) && text(&s["credential"]) == text(&a["credential"]) && text(&s["key"]) == text(&a["key"])
     }))
@@ -74,6 +74,7 @@ pub async fn web_dispatch(app: tauri::AppHandle, cmd: &str, a: Value, role: web:
         "serial_break" => jv(serial_break(st, arg!(a, "id")).await?),
         "ssh_write" => jv(ssh_write(st, arg!(a, "id"), arg!(a, "data")).await?),
         "ssh_resize" => jv(ssh_resize(st, arg!(a, "id"), arg!(a, "rows"), arg!(a, "cols")).await?),
+        "ssh_send_login" => jv(ssh_send_login(st, arg!(a, "id"), arg!(a, "credential"), arg!(a, "field")).await?),
         "ssh_forget_host_key" => jv(ssh_forget_host_key(app.clone(), arg!(a, "host"), arg!(a, "port"))?),
         "ssh_close" => { ssh_close(app.clone(), st, arg!(a, "id")); Ok(Value::Null) }
         "ssh_rename" => jv(ssh_rename(app.clone(), st, arg!(a, "id"), arg!(a, "name"))?),
@@ -238,7 +239,7 @@ mod web_tests {
         let src = include_str!("web_backend.rs");
         let dispatch = &src[src.find("async fn web_dispatch").unwrap()..src.find("struct WebBackend").unwrap()];
         // closed on purpose: they open a dialog or an editor on this computer, end the app, or change the web interface itself
-        let closed = ["quit", "export_sessions", "import_sessions", "import_securecrt", "vault_backup", "prompt_choose", "prompt_open", "web_status", "web_configure", "web_set_visibility", "web_set_log", "tftp_set_log", "remote_probe", "remote_open", "remote_invoke", "tftp_status", "tftp_set", "open_repo", "discovery_interfaces", "discovery_status", "discovery_start", "discovery_stop"];
+        let closed = ["quit", "export_sessions", "import_sessions", "import_securecrt", "window_open", "sftp_list", "sftp_download", "sftp_upload", "sftp_mkdir", "sftp_rename", "sftp_remove", "vault_backup", "prompt_choose", "prompt_open", "web_status", "web_configure", "web_set_visibility", "web_set_log", "tftp_set_log", "remote_probe", "remote_open", "remote_invoke", "tftp_status", "tftp_set", "open_repo", "discovery_interfaces", "discovery_status", "discovery_start", "discovery_stop"];
         let cmds = registered();
         assert!(cmds.len() > 60, "found only {} commands", cmds.len());
         for c in &cmds {
@@ -275,6 +276,7 @@ mod web_tests {
         // a jump host or the agent the admin did not save cannot be added by the caller
         let with = |o: Value| { let mut a = ssh("10.1.1.1", json!(22), "admin", "c1"); a["opts"] = o; a };
         assert!(!is_saved_session(&cfg, "ssh_connect", &with(json!({"jump": "edge"}))) && !is_saved_session(&cfg, "ssh_connect", &with(json!({"agent": true}))));
+        assert!(!is_saved_session(&cfg, "ssh_connect", &with(json!({"forwards": "8080:10.9.9.9:22"}))), "a port forward the admin did not save");
         assert!(is_saved_session(&cfg, "ssh_connect", &with(json!({"jump": "", "agent": false, "jumpPassword": "x"}))), "empty options are a plain connection");
         assert!(!is_saved_session(&cfg, "serial_connect", &json!({"port": "COM9"})) && !is_saved_session(&cfg, "serial_connect", &json!({})));
         assert!(!is_saved_session(&cfg, "ssh_connect", &json!({"host": "COM3", "port": 22})), "a serial entry is not an SSH session");

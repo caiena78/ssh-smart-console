@@ -26,6 +26,9 @@ pub struct Opts {
     /// Start every line with the time it was received.
     #[serde(default)]
     pub stamp: bool,
+    /// Start a new file (`name.2.log`, `name.3.log`...) once the current one reaches this many MB. 0 = never.
+    #[serde(default)]
+    pub rotate_mb: u64,
 }
 fn yes() -> bool {
     true
@@ -161,6 +164,10 @@ pub struct Logger {
     text: bool,
     stamp: bool,
     clean: Cleaner,
+    limit: u64,   // bytes at which the file rotates; 0 = never
+    written: u64, // bytes in the current file
+    base: PathBuf,
+    part: u32,
 }
 
 impl Logger {
@@ -171,7 +178,29 @@ impl Logger {
         let mut f = OpenOptions::new();
         f.create(true).write(true);
         if o.append { f.append(true); } else { f.truncate(true); }
-        Ok(Self { file: f.open(path)?, path: path.to_path_buf(), text: o.format != "raw", stamp: o.stamp, clean: Cleaner::new() })
+        let file = f.open(path)?;
+        let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self { file, path: path.to_path_buf(), text: o.format != "raw", stamp: o.stamp, clean: Cleaner::new(), limit: o.rotate_mb.saturating_mul(1 << 20), written, base: path.to_path_buf(), part: 1 })
+    }
+
+    /// Switch to `name.<n>.ext` next to the original file, so no single log grows without bound.
+    fn rotate(&mut self) -> std::io::Result<()> {
+        self.file.flush()?;
+        self.part += 1;
+        let stem = self.base.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let ext = self.base.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        let next = self.base.with_file_name(format!("{stem}.{}{ext}", self.part));
+        self.file = OpenOptions::new().create(true).append(true).open(&next)?;
+        self.path = next;
+        self.written = 0;
+        Ok(())
+    }
+
+    fn put(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.file.write_all(bytes)?;
+        self.written += bytes.len() as u64;
+        if self.limit > 0 && self.written >= self.limit { self.rotate()?; }
+        Ok(())
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
@@ -180,7 +209,7 @@ impl Logger {
 
     pub fn write_at(&mut self, bytes: &[u8], now: &DateTime<Local>) -> std::io::Result<()> {
         if !self.text {
-            return self.file.write_all(bytes);
+            return self.put(bytes);
         }
         let prefix = if self.stamp { now.format("[%Y-%m-%d %H:%M:%S] ").to_string() } else { String::new() };
         let mut out = String::new();
@@ -189,7 +218,7 @@ impl Logger {
             out.push_str(&l);
             out.push('\n');
         }
-        if out.is_empty() { Ok(()) } else { self.file.write_all(out.as_bytes()) }
+        if out.is_empty() { Ok(()) } else { self.put(out.as_bytes()) }
     }
 
     /// Save the unfinished last line and flush. Called when logging stops or the session ends.
@@ -264,7 +293,7 @@ mod tests {
     fn where_the_file_goes() {
         let now = Local.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
         let home = PathBuf::from("/home/u");
-        let o = |file: &str, dir: &str| Opts { file: file.into(), dir: dir.into(), format: "text".into(), append: true, stamp: false };
+        let o = |file: &str, dir: &str| Opts { file: file.into(), dir: dir.into(), format: "text".into(), append: true, stamp: false, rotate_mb: 0 };
         assert_eq!(resolve(&o("", ""), "sw", "h", Some(&home), &now), home.join("ssh-claude-logs").join("sw_20260102_030405.log"));
         assert_eq!(resolve(&o("", "~/mylogs/"), "sw", "h", Some(&home), &now), home.join("mylogs").join("sw_20260102_030405.log"));
         assert_eq!(resolve(&o("~/x/&H.log", ""), "sw", "10.1.1.1", Some(&home), &now), home.join("x").join("10.1.1.1.log"));
@@ -277,7 +306,7 @@ mod tests {
         d
     }
     fn opts(format: &str, append: bool, stamp: bool) -> Opts {
-        Opts { file: String::new(), dir: String::new(), format: format.into(), append, stamp }
+        Opts { file: String::new(), dir: String::new(), format: format.into(), append, stamp, rotate_mb: 0 }
     }
 
     #[test]
@@ -303,6 +332,20 @@ mod tests {
         assert_eq!(std::fs::read(&p).unwrap(), b"\x1b[1mone\r\ntwo\r\n", "appended");
         { Logger::open(&p, &opts("raw", false, false)).unwrap().write(b"fresh").unwrap(); }
         assert_eq!(std::fs::read(&p).unwrap(), b"fresh", "replaced");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_big_log_continues_in_a_numbered_file() {
+        let d = tmp("rotate");
+        let p = d.join("s.log");
+        let mut l = Logger::open(&p, &Opts { rotate_mb: 1, ..opts("raw", true, false) }).unwrap();
+        let chunk = vec![b'x'; 600 * 1024];
+        for _ in 0..3 { l.write(&chunk).unwrap(); } // 1.8 MB: the second write crosses 1 MB, the third starts the next file
+        assert_eq!(l.path, d.join("s.2.log"));
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), 1200 * 1024);
+        assert_eq!(std::fs::metadata(d.join("s.2.log")).unwrap().len(), 600 * 1024);
+        drop(l);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

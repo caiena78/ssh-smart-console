@@ -17,7 +17,7 @@
     document.body.style.fontSize = look.size + "px";
     r.colorScheme = look.bg0 > "#888888" ? "light" : "dark"; // shortcut: a string compare of the hex, fine for the presets and most picks; a mid-tone pick may choose the wrong native control style
     Object.assign(THEME, { background: look.bg0, foreground: look.text, cursor: look.accent, cursorAccent: look.bg0, selectionBackground: look.accent + "55" });
-    for (const m of [terms, ssh]) for (const x of m.values()) if (x && x.term) { x.term.options.theme = { ...THEME }; x.term.options.fontFamily = getComputedStyle(document.documentElement).getPropertyValue("--mono"); x.fit && x.fit.fit(); }
+    for (const m of [terms, ssh]) for (const x of m.values()) if (x && x.term) { x.term.options.theme = x.cfg ? themeFor(x.cfg) : { ...THEME }; x.term.options.fontFamily = getComputedStyle(document.documentElement).getPropertyValue("--mono"); x.fit && x.fit.fit(); }
   }
   applyLook();
   function lookWindow() {
@@ -83,6 +83,7 @@
       "-",
       ["sliders", "Colors and fonts...", "Change the colors, fonts and text size", lookWindow],
       ["sliders", "Terminal shell...", "", shellSettings],
+      ["sliders", "Terminal defaults and color schemes...", "Terminal type, font, Backspace and colors for sessions", termDefaultsWindow],
       ["pencil", "Claude's instructions...", "The prompt file, and where it is", promptSettings],
       ["sliders", "Plugins...", "Build command sets with a plugin", pluginsWindow],
       ["", "Neighbor discovery...", "Listen for the CDP/LLDP of the switch you are plugged into", discoveryWindow],
@@ -90,17 +91,24 @@
       "-",
       ["", appControlOn ? "Turn off AI app control" : "Turn on AI app control", "Lets the AI open sessions and change the app, with your approval", toggleAppControl],
     ],
+    Tools: () => [
+      ["", "Send to sessions...", "Type commands into several tabs at once", () => sendToSessions()],
+      ["", "Command library...", "Saved command sets, with optional buttons under the tabs", libraryWindow],
+      ...library().map(e => ["", "Run: " + e.name, "On the active tab", () => runLibrary(e)]),
+      "-",
+      ["", "Keyword colors...", "Color words such as down or err-disabled in the output", highlightWindow],
+    ],
     Help: () => [["help", "How the AI uses your sessions", "", help], ["help", "About...", "Version and the GitHub page", about]],
   };
   // In a browser a role limits the menus; the server refuses what a role may not do either way.
   const WEB_NEVER = ["Quit", "TFTP server...", "Neighbor discovery...", "Import sessions...", "Import SecureCRT sessions...", "Export sessions...", "Back up vault...", "Remote servers..."]; // these open dialogs on the host computer
-  const WEB_ADMIN = ["New session...", "New serial console...", "New terminal", "Reopen closed terminal", "Sync with NetBox...", "Web users...", "Hide terminal panel", "Show terminal panel",
+  const WEB_ADMIN = ["Terminal defaults and color schemes...", "Command library...", "Keyword colors...", "New session...", "New serial console...", "New terminal", "Reopen closed terminal", "Sync with NetBox...", "Web users...", "Hide terminal panel", "Show terminal panel",
     "Terminal shell...", "Claude's instructions...", "Turn off AI app control", "Turn on AI app control"];
-  const WEB_OPERATOR = ["Plugins...", "Reopen closed session"];
+  const WEB_OPERATOR = ["Plugins...", "Reopen closed session", "Send to sessions..."];
   function menuItems(name) {
     let items = MENUS[name]();
     if (!WEB) return items.filter(i => i === "-" || i[1] !== "Web users...");
-    items = items.filter(i => i === "-" || (!WEB_NEVER.includes(i[1]) && (can("admin") || !WEB_ADMIN.includes(i[1])) && (can("operator") || !WEB_OPERATOR.includes(i[1]))));
+    items = items.filter(i => i === "-" || (!WEB_NEVER.includes(i[1]) && (can("admin") || !WEB_ADMIN.includes(i[1])) && (can("operator") || !(WEB_OPERATOR.includes(i[1]) || i[1].startsWith("Run: ")))));
     return items.filter((i, k, a) => !(i === "-" && (k === 0 || k === a.length - 1 || a[k - 1] === "-")));
   }
   function renderMenubar() {

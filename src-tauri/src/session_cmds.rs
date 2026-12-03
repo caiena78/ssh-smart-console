@@ -11,6 +11,8 @@ pub struct ConnOpts {
     pub agent: bool,          // log in with the keys in the SSH agent
     pub jump: String,         // the name of a saved session to go through (ProxyJump); its address and login are read from config.json
     pub jump_password: String,
+    pub term: String,         // the terminal type to ask the device for (default xterm-256color)
+    pub forwards: String,     // local port forwards, one `listen:host:port` per line
 }
 
 /// A saved session's login, the way `ssh_connect` would use it: its vault login, key file or agent. `password` is typed by the user.
@@ -43,7 +45,7 @@ pub async fn ssh_connect(
     let keys = host_keys(&host, port);
     // Keepalive: every 30 s unless the setting says otherwise (0 = off). A device that ignores them would be dropped after three misses.
     let secs = cfg["settings"]["keepalive"].as_u64().unwrap_or(30);
-    let mut net = ssh::Net { keepalive: (secs > 0).then(|| Duration::from_secs(secs)), jump: None };
+    let mut net = ssh::Net { keepalive: (secs > 0).then(|| Duration::from_secs(secs)), jump: None, term: Some(opts.term.trim().to_string()).filter(|t| !t.is_empty()), forwards: ssh::parse_forwards(&opts.forwards)? };
     if !opts.jump.trim().is_empty() {
         let j = cfg["sessions"].as_array().and_then(|l| l.iter().find(|s| s["name"] == opts.jump.trim() && is_ssh(s)))
             .ok_or_else(|| format!("The jump host \"{}\" is not a saved SSH session.", opts.jump))?;
@@ -80,6 +82,22 @@ pub async fn ssh_write(st: State<'_, App>, id: u32, data: String) -> Result<(), 
         s.send(&data).await.map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Type a saved login's username or password into an open session, for the auto-login rules. The secret goes from the vault straight to the
+/// device and never reaches the window. Admin only over the web: a lower role could otherwise aim a vault password at any session it can open.
+#[tauri::command]
+pub async fn ssh_send_login(st: State<'_, App>, id: u32, credential: String, field: String) -> Result<(), String> {
+    let text = with_vault(&st, |v| {
+        let c = v.content.credentials.iter().find(|c| c.id == credential).ok_or("That login is no longer in the vault.")?;
+        match field.as_str() {
+            "username" => Ok(c.username.clone()),
+            "password" => Ok(c.password.clone()),
+            _ => Err("The field must be username or password.".to_string()),
+        }
+    })?;
+    let s = session(&st, id).ok_or("That session is gone.")?;
+    s.send(&text).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -212,6 +230,24 @@ pub async fn tcp_connect(
     let name = st.hub.add(id, &label, format!("{host}:{port} {}", if telnet { "telnet" } else { "tcp" }), Arc::new(s), (poff.trim().into(), pon.trim().into()));
     emit_all(&app, "ssh-opened", json!({"id": id, "name": name}));
     Ok(json!({"id": id, "name": name, "log": log_path}))
+}
+
+/// Open another window of the app that takes over some open tabs (Move to a new window). The window gets the tabs' ids and their settings;
+/// the sessions themselves stay where they are. Closing the window gives the tabs back to the main window. Desktop only.
+#[tauri::command]
+pub async fn window_open(app: tauri::AppHandle, st: State<'_, App>, ids: Vec<u32>, cfgs: Value) -> Result<String, String> {
+    let label = format!("win-{}", st.next_remote.fetch_add(1, Ordering::SeqCst));
+    let init = format!("window.__DETACHED = {};", json!({"label": label, "ids": ids, "cfgs": cfgs}));
+    let win = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("index.html".into()))
+        .title("Smart SSH Console").inner_size(1100.0, 760.0).initialization_script(&init)
+        .build().map_err(|e| e.to_string())?;
+    let (a, l) = (app.clone(), label.clone());
+    win.on_window_event(move |ev| {
+        if matches!(ev, tauri::WindowEvent::Destroyed) {
+            let _ = a.emit("tabs-returned", json!({"label": l})); // the main window shows its tabs again, as joined tabs
+        }
+    });
+    Ok(label)
 }
 
 /// For the user's own "Send break" button. The AI has no tool for this.

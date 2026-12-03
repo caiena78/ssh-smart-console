@@ -3,7 +3,20 @@
   // ================= SSH tabs =================
   const ssh = new Map(), sshPending = {};
   let activeSsh = null, mcpUp = false;
-  listen("ssh-data", e => route(ssh, sshPending, e.payload.id, new Uint8Array(e.payload.data)));
+  let splitIds = null; // two tab ids shown side by side, or null
+  // Moving a tab to a new window: each session has one owner window. The main window remembers which ids it handed off (id -> window label) and
+  // ignores them; a moved-tab window only looks at its own ids. A window that does not show a session throws its output away.
+  const handedOff = new Map(), ownIds = new Set(DETACHED ? DETACHED.ids : []);
+  const foreign = id => (DETACHED ? !ownIds.has(id) : handedOff.has(id));
+  const announce = id => window.__TAURI__.event.emit("tab-owned", { id, label: DETACHED.label });
+  listen("tab-owned", e => { if (!DETACHED || e.payload.label !== DETACHED.label) { handedOff.delete(e.payload.id); if (!DETACHED) handedOff.set(e.payload.id, e.payload.label); else ownIds.delete(e.payload.id); dropTab(e.payload.id); renderTabs(); } });
+  listen("tabs-returned", e => { for (const [id, l] of [...handedOff]) if (l === e.payload.label) handedOff.delete(id); wantReconcile(); }); // that window closed: its tabs come back as joined tabs
+  listen("ssh-data", e => {
+    if (foreign(e.payload.id)) return;
+    const bytes = new Uint8Array(e.payload.data);
+    tapOutput(e.payload.id, bytes); // auto-login rules and scripts read the plain output; the terminal gets the colored one
+    route(ssh, sshPending, e.payload.id, highlight(e.payload.id, bytes));
+  });
   listen("log-error", e => { const s = ssh.get(e.payload.id); if (s) { s.logging = false; renderTabs(); } toast(String(e.payload.error), "error"); });
   listen("ssh-closed", e => {
     const s = ssh.get(e.payload.id);
@@ -34,25 +47,57 @@
     t.term.resize(snap.cols, snap.rows);
     t.term.write(new Uint8Array(snap.data));
     ssh.set(info.id, { id: info.id, name: info.name, orig: info.name, logging: false, logPath: "", el, ...t, cfg: cfgFromInfo(info), closed: !!info.closed, attached: true });
+    tapReady(info.id);
     if (can("operator") && !info.closed) { t.term.onData(d => quiet(invoke("ssh_write", { id: info.id, data: d }))); watchPaste(el, info.id, t.term); }
     flush(sshPending, info.id, t.term);
     if (info.closed) t.term.write("\r\n\x1b[31m[disconnected]\x1b[0m\r\n");
     if (activeSsh === null) activate(info.id);
   }
+  // Take over a session another window handed us: unlike attach(), this window owns it (rules, scripts, reconnect, resizing).
+  async function adopt(info, cfg) {
+    const el = h("div", { class: "termdiv" });
+    el.style.display = "none";
+    $("sshwrap").append(el);
+    const t = mkTerm(el);
+    styleTerm(t.term, cfg);
+    let snap;
+    try { snap = await invoke("ssh_snapshot", { id: info.id }); } catch { t.term.dispose(); el.remove(); return; }
+    if (ssh.has(info.id)) { t.term.dispose(); el.remove(); return; }
+    t.term.resize(snap.cols, snap.rows);
+    t.term.write(new Uint8Array(snap.data));
+    ssh.set(info.id, { id: info.id, name: info.name, orig: info.name, logging: false, logPath: "", el, ...t, cfg: { ...cfg }, closed: !!info.closed });
+    tapReady(info.id);
+    t.term.onData(d => quiet(invoke("ssh_write", { id: info.id, data: backspaceKey(cfg, d) })));
+    watchPaste(el, info.id, t.term);
+    t.term.onResize(({ rows, cols }) => quiet(invoke("ssh_resize", { id: info.id, rows, cols })));
+    flush(sshPending, info.id, t.term);
+    if (info.closed) t.term.write("\r\n\x1b[31m[disconnected]\x1b[0m\r\n");
+    if (activeSsh === null) activate(info.id);
+    announce(info.id);
+  }
+  // Move a tab to a window of its own. The session keeps running; this window just stops showing it.
+  async function detachTab(s) {
+    if (s.attached) { toast("Move the tab from the window that opened it.", "info"); return; }
+    let label;
+    try { label = await invoke("window_open", { ids: [s.id], cfgs: { [s.id]: s.cfg } }); } catch (e) { toast(String(e), "error"); return; }
+    if (DETACHED) ownIds.delete(s.id); else handedOff.set(s.id, label);
+    dropTab(s.id); renderTabs();
+  }
   function dropTab(id) {
     const s = ssh.get(id);
     if (!s) return;
-    s.term.dispose(); s.el.remove(); ssh.delete(id);
+    s.term.dispose(); s.el.remove(); ssh.delete(id); decoders.delete(id);
+    if (splitIds?.includes(id)) splitIds = null;
     if (activeSsh === id) { activeSsh = null; const next = [...ssh.keys()].pop(); if (next !== undefined) activate(next); }
   }
   async function reconcile() { // make this window's tabs match the sessions the app really has open
     if (connecting) { wantReconcile(); return; }
     let list;
-    try { list = await invoke("ssh_list"); } catch { return; }
+    try { list = (await invoke("ssh_list")).filter(i => !foreign(i.id)); } catch { return; }
     const ids = new Set(list.map(i => i.id));
     for (const i of list) {
       const s = ssh.get(i.id);
-      if (!s) { await attach(i); continue; }
+      if (!s) { await (DETACHED?.cfgs?.[i.id] ? adopt(i, DETACHED.cfgs[i.id]) : attach(i)); continue; }
       if (s.name !== i.name) s.name = i.name;
       if (i.closed && !s.closed) { s.closed = true; s.term.write("\r\n\x1b[31m[disconnected]\x1b[0m\r\n"); }
     }
@@ -70,7 +115,11 @@
     for (const s of ssh.values()) {
       const t = h("div", {
         class: "tab" + (s.id === activeSsh ? " on" : ""), title: where(s.cfg),
-        onclick: () => activate(s.id),
+        onclick: () => activate(s.id), draggable: "true",
+        ondragstart: e => { e.dataTransfer.setData("text/plain", String(s.id)); e.dataTransfer.effectAllowed = "move"; },
+        ondragover: e => { e.preventDefault(); e.currentTarget.classList.add("dragover"); },
+        ondragleave: e => e.currentTarget.classList.remove("dragover"),
+        ondrop: e => { e.preventDefault(); moveTab(+e.dataTransfer.getData("text/plain"), s.id); },
         onauxclick: e => { if (e.button === 1) closeSsh(s.id); },
         oncontextmenu: e => { e.preventDefault(); tabMenu(s, e); },
       }, led(s.closed ? "down" : "ok"), s.logging ? h("i", { class: "rec", title: "Saving to " + s.logPath }) : null, h("span", { class: "nm" }, s.name), btn("x", "Close session", () => closeSsh(s.id)));
@@ -81,12 +130,36 @@
     updateStatus();
   }
 
+  // Drag a tab onto another to put it in that place.
+  function moveTab(from, to) {
+    if (from === to || !ssh.has(from) || !ssh.has(to)) { renderTabs(); return; }
+    const order = [...ssh.entries()], i = order.findIndex(([k]) => k === from), [item] = order.splice(i, 1);
+    order.splice(order.findIndex(([k]) => k === to), 0, item);
+    ssh.clear(); for (const [k, v] of order) ssh.set(k, v);
+    renderTabs();
+  }
+  // Show two tabs side by side: `id` next to the tab that is active now. Clicking a tab in a split replaces the pane you were typing in.
+  function splitWith(id) {
+    if (id === activeSsh || !ssh.has(id) || activeSsh === null) { toast("Click another tab first, then right-click the one to show beside it.", "info"); return; }
+    splitIds = [activeSsh, id];
+    activate(id);
+  }
+  function unsplit() { splitIds = null; if (activeSsh !== null) activate(activeSsh); }
   function activate(id) {
     const s = ssh.get(id);
     if (!s) return;
+    if (splitIds && !splitIds.includes(id)) splitIds = splitIds.map(x => (x === activeSsh ? id : x));
+    if (splitIds && !splitIds.every(x => ssh.has(x))) splitIds = null;
     activeSsh = id;
-    for (const o of ssh.values()) o.el.style.display = o.id === id ? "block" : "none";
-    if (!s.attached) s.fit.fit();
+    const shown = splitIds || [id];
+    for (const o of ssh.values()) {
+      const i = shown.indexOf(o.id), two = shown.length > 1;
+      o.el.style.display = i < 0 ? "none" : "block";
+      o.el.style.left = two && i === 1 ? "50%" : ""; o.el.style.right = two && i === 0 ? "50%" : "";
+      o.el.style.borderLeft = two && i === 1 ? "1px solid var(--line)" : "";
+      if (i >= 0 && !o.attached) o.fit.fit();
+      if (!o.focusHooked) { o.focusHooked = true; o.el.addEventListener("focusin", () => { if (splitIds && activeSsh !== o.id) activate(o.id); }); } // click into the other pane
+    }
     s.term.focus();
     quiet(invoke("set_active", { id }));
     renderTabs();
@@ -101,13 +174,14 @@
     if (!s) return;
     if (keep) remember(closedSessions, { cfg: s.cfg });
     quiet(invoke("ssh_close", { id }));
-    s.term.dispose(); s.el.remove(); ssh.delete(id);
+    s.term.dispose(); s.el.remove(); ssh.delete(id); decoders.delete(id);
+    if (splitIds?.includes(id)) splitIds = null;
     if (activeSsh === id) { activeSsh = null; const next = [...ssh.keys()].pop(); if (next !== undefined) activate(next); }
     renderTabs();
   }
 
   // Saving a session to a file (like PuTTY's logging). The options live on the saved session as logOn, logFile, logFormat, logAppend, logStamp.
-  const logOptsOf = cfg => (cfg.logOn ? { file: cfg.logFile || "", dir: settings.logDir || "", format: cfg.logFormat || "text", append: cfg.logAppend !== false, stamp: !!cfg.logStamp } : null);
+  const logOptsOf = cfg => (cfg.logOn || settings.logAll ? { file: cfg.logFile || "", dir: settings.logDir || "", format: cfg.logFormat || "text", append: cfg.logAppend !== false, stamp: !!cfg.logStamp, rotate_mb: +settings.logRotate || 0 } : null);
   const LOG_HELP = "Codes in the file name: &N session name, &H host, &Y &M &D date, &T time, && an ampersand. A folder that does not exist is created.";
   function logFields(init) { // the controls shared by the session editor and the tab menu's Start logging
     const file = h("input", { type: "text", value: init.logFile || "", placeholder: `Default: ${settings.logDir || "~/ssh-claude-logs"}/&N_&Y&M&D_&T.log` });
@@ -148,6 +222,7 @@
     for (const o of ssh.values()) o.el.style.display = "none";
     $("sshEmpty").hidden = true;
     const t = mkTerm(el);
+    styleTerm(t.term, cfg); // this session's color scheme and font size, or the defaults
     t.fit.fit();
     const serial = isSerial(cfg);
     t.term.write(`\x1b[2m${serial ? `Opening ${cfg.port}` : `Connecting to ${cfg.host}`}...\x1b[0m\r\n`);
@@ -163,11 +238,13 @@
         : await invoke("ssh_connect", {
             ...common, name: cfg.name || cfg.host, host: cfg.host, port: +cfg.port || 22, user: cfg.user, key: cfg.key || "", password: pw,
             credential: cfg.credential || "", // a vault login: the app looks up the secret itself
-            opts: { agent: !!cfg.agent, jump: cfg.jump || "", jumpPassword: jumpPw },
+            opts: { agent: !!cfg.agent, jump: cfg.jump || "", jumpPassword: jumpPw, term: termOpt(cfg, "term", ""), forwards: cfg.forwards || "" },
           });
       t.term.write("\x1bc"); // clear "Connecting..." in write order (reset() could run before that text is parsed)
+      if (DETACHED) { ownIds.add(r.id); announce(r.id); }
       ssh.set(r.id, { id: r.id, name: r.name, orig: r.name, logging: !!r.log, logPath: r.log || "", el, ...t, cfg: { ...cfg }, closed: false, ...(cfg.reconnect ? { pw, jpw: jumpPw } : {}) });
-      t.term.onData(d => quiet(invoke("ssh_write", { id: r.id, data: d })));
+      tapReady(r.id);
+      t.term.onData(d => quiet(invoke("ssh_write", { id: r.id, data: backspaceKey(cfg, d) })));
       watchPaste(el, r.id, t.term);
       t.term.onResize(({ rows, cols }) => quiet(invoke("ssh_resize", { id: r.id, rows, cols })));
       flush(sshPending, r.id, t.term);

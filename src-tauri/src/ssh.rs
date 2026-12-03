@@ -25,6 +25,56 @@ pub struct Jump { pub host: String, pub port: u16, pub user: String, pub auth: A
 pub struct Net {
     pub keepalive: Option<Duration>, // ask the server this often whether it is still there; None = never
     pub jump: Option<Jump>,
+    pub term: Option<String>, // the terminal type asked for; None = xterm-256color
+    pub forwards: Vec<Forward>,
+}
+
+/// One local port forward (like `ssh -L`): connections to 127.0.0.1:`listen` are carried through the session to `host`:`port`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Forward { pub listen: u16, pub host: String, pub port: u16 }
+
+/// `8080:10.1.1.1:80`, one per line; blank lines and `#` comments are ignored. shortcut: local forwards only, on 127.0.0.1; no remote (-R),
+/// dynamic (-D) or X11 forwarding.
+pub fn parse_forwards(text: &str) -> Result<Vec<Forward>, String> {
+    let mut out = vec![];
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let p: Vec<&str> = line.split(':').collect();
+        let (l, h, d) = match p[..] { [l, h, d] if !h.is_empty() => (l, h, d), _ => return Err(format!("Port forward \"{line}\": write it as listen-port:host:port, for example 8080:10.1.1.1:80.")) };
+        let (Ok(listen), Ok(port)) = (l.parse::<u16>(), d.parse::<u16>()) else { return Err(format!("Port forward \"{line}\": the ports must be numbers from 1 to 65535.")) };
+        if listen == 0 || port == 0 { return Err(format!("Port forward \"{line}\": the ports must be numbers from 1 to 65535.")); }
+        out.push(Forward { listen, host: h.to_string(), port });
+    }
+    Ok(out)
+}
+
+/// Listen for each forward and carry its connections through `handle`. The returned set owns the listeners: dropping it (the session going
+/// away) stops them, and a listener also stops by itself once the connection has ended, so a reconnect can bind the same port again.
+/// A port that cannot be bound is returned as a message and skipped; the session still opens.
+async fn forward_all(handle: &Arc<client::Handle<Handler>>, list: Vec<Forward>, closed: &Arc<AtomicBool>) -> (tokio::task::JoinSet<()>, Vec<String>) {
+    let (mut set, mut problems) = (tokio::task::JoinSet::new(), vec![]);
+    for f in list {
+        let listener = match tokio::net::TcpListener::bind(("127.0.0.1", f.listen)).await {
+            Ok(l) => l,
+            Err(e) => { problems.push(format!("\r\n[port forward {}: cannot listen on 127.0.0.1:{}: {e}]\r\n", f.listen, f.listen)); continue; }
+        };
+        let (h, closed) = (handle.clone(), closed.clone());
+        set.spawn(async move {
+            let mut conns = tokio::task::JoinSet::new(); // dropped with this task, which ends every open forwarded connection
+            loop {
+                while conns.try_join_next().is_some() {}
+                tokio::select! {
+                    r = listener.accept() => {
+                        let Ok((mut sock, peer)) = r else { continue };
+                        let Ok(ch) = h.channel_open_direct_tcpip(f.host.clone(), f.port.into(), "127.0.0.1", peer.port().into()).await else { continue };
+                        let mut stream = ch.into_stream();
+                        conns.spawn(async move { let _ = tokio::io::copy_bidirectional(&mut sock, &mut stream).await; });
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => if closed.load(Ordering::SeqCst) { break },
+                }
+            }
+        });
+    }
+    (set, problems)
 }
 
 struct Screen {
@@ -187,7 +237,7 @@ pub trait Console: Write + Send {
 
 enum Link {
     // dropping a handle closes its connection; the jump host's must outlive the session, because the session runs inside it
-    Ssh { write: ChannelWriteHalf<client::Msg>, _handle: client::Handle<Handler>, _jump: Option<client::Handle<Handler>> },
+    Ssh { write: ChannelWriteHalf<client::Msg>, handle: Arc<client::Handle<Handler>>, _jump: Option<client::Handle<Handler>>, _forwards: tokio::task::JoinSet<()> },
     Console(Mutex<Box<dyn Console>>),
 }
 
@@ -196,6 +246,7 @@ pub struct Session {
     screen: Arc<Mutex<Screen>>,
     closed: Arc<AtomicBool>,          // set when the other end closes or the cable is pulled; also tells a serial reader to stop
     run_lock: tokio::sync::Mutex<()>, // serializes run() so parallel tool calls do not interleave keystrokes
+    sftp: tokio::sync::OnceCell<Arc<russh_sftp::client::SftpSession>>, // opened the first time the file browser asks
 }
 
 impl Drop for Session {
@@ -249,11 +300,14 @@ impl Session {
         };
         login(&mut h, user, auth).await?;
         let ch = h.channel_open_session().await?;
-        ch.request_pty(true, "xterm-256color", cols.into(), rows.into(), 0, 0, &[]).await?;
+        ch.request_pty(true, net.term.as_deref().unwrap_or("xterm-256color"), cols.into(), rows.into(), 0, 0, &[]).await?;
         ch.request_shell(true).await?;
         let (mut rd, write) = ch.split();
 
         let (screen, closed) = new_screen(r, c);
+        let h = Arc::new(h);
+        let (forwards, problems) = forward_all(&h, net.forwards, &closed).await;
+        for p in problems { on_data(p.as_bytes()); }
         let (s, closed2) = (screen.clone(), closed.clone());
         tokio::spawn(async move {
             while let Some(m) = rd.wait().await {
@@ -269,7 +323,7 @@ impl Session {
             closed2.store(true, Ordering::SeqCst);
             on_close();
         });
-        Ok(Self { link: Link::Ssh { write, _handle: h, _jump: jump }, screen, closed, run_lock: Default::default() })
+        Ok(Self { link: Link::Ssh { write, handle: h, _jump: jump, _forwards: forwards }, screen, closed, run_lock: Default::default(), sftp: Default::default() })
     }
 
     /// A session over a serial console. `reader` is read on its own thread; it should time out regularly
@@ -300,7 +354,17 @@ impl Session {
             stop.store(true, Ordering::SeqCst);
             on_close();
         });
-        Ok(Self { link: Link::Console(Mutex::new(console)), screen, closed, run_lock: Default::default() })
+        Ok(Self { link: Link::Console(Mutex::new(console)), screen, closed, run_lock: Default::default(), sftp: Default::default() })
+    }
+
+    /// The SFTP subsystem of this SSH session, on a channel of its own next to the shell (opened once, then reused).
+    pub async fn sftp(&self) -> Result<Arc<russh_sftp::client::SftpSession>, Err> {
+        let Link::Ssh { handle, .. } = &self.link else { return Err("File transfer works on SSH sessions only.".into()) };
+        self.sftp.get_or_try_init(|| async {
+            let ch = handle.channel_open_session().await?;
+            ch.request_subsystem(true, "sftp").await.map_err(|_| -> Err { "This device does not offer SFTP. Much network gear only allows SCP, or has no file transfer over SSH at all.".into() })?;
+            Ok::<_, Err>(Arc::new(russh_sftp::client::SftpSession::new(ch.into_stream()).await?))
+        }).await.cloned()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -467,6 +531,15 @@ impl Session {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn port_forwards_are_parsed_and_bad_ones_refused() {
+        assert_eq!(super::parse_forwards("8080:10.1.1.1:80\n\n# note\n 2222:core-1:22 ").unwrap(),
+            vec![super::Forward { listen: 8080, host: "10.1.1.1".into(), port: 80 }, super::Forward { listen: 2222, host: "core-1".into(), port: 22 }]);
+        for bad in ["8080", "8080:host", "x:host:80", "8080:host:0", "0:host:80", "8080::80", "70000:h:80", "1:2:3:4"] {
+            assert!(super::parse_forwards(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn pager_detection() {
         for p in ["--More--", " --More-- ", "-- MORE --, next page: Space", "---(more 40%)---", "---- More ----"] {
             assert!(super::is_pager_prompt(p), "{p}");
@@ -495,6 +568,84 @@ mod tests {
 }
 
 /// A serial console tested against a simulated router, since no cable is needed to prove the session logic.
+/// Tests against a real sshd, skipped unless SSHD_TEST is set to `user|private-key-file|port` (a throwaway sshd on 127.0.0.1 with that key authorized).
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn target() -> Option<(String, String, u16)> {
+        let v = std::env::var("SSHD_TEST").ok()?;
+        let p: Vec<&str> = v.split('|').collect();
+        Some((p[0].to_string(), p[1].to_string(), p[2].parse().ok()?))
+    }
+
+    #[tokio::test]
+    async fn a_local_port_forward_carries_a_connection_and_ends_with_the_session() {
+        let Some((user, key, port)) = target() else { return };
+        let net = Net { forwards: parse_forwards(&format!("18651:127.0.0.1:{port}")).unwrap(), ..Default::default() };
+        let s = Session::connect("127.0.0.1", port, &user, Auth::Key { path: key, passphrase: None }, 24, 80, None, net, |_| {}, || {}).await.expect("connect");
+        let mut c = tokio::net::TcpStream::connect("127.0.0.1:18651").await.expect("the forward listens");
+        let mut banner = [0u8; 8];
+        c.read_exact(&mut banner).await.unwrap();
+        assert_eq!(&banner[..4], b"SSH-", "the far side answered through the tunnel");
+        c.write_all(b"SSH-2.0-test\r\n").await.unwrap();
+        drop(c);
+        drop(s); // closing the tab stops the listener and frees the port
+        let mut gone = false;
+        for _ in 0..50 {
+            if tokio::net::TcpStream::connect("127.0.0.1:18651").await.is_err() { gone = true; break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(gone, "the forward still listens after the session was dropped");
+    }
+
+    #[tokio::test]
+    async fn a_session_through_a_jump_host_runs_a_command() {
+        let Some((user, key, port)) = target() else { return };
+        let jump = Jump { host: "127.0.0.1".into(), port, user: user.clone(), auth: Auth::Key { path: key.clone(), passphrase: None }, keys: None };
+        let net = Net { jump: Some(jump), keepalive: Some(Duration::from_secs(30)), ..Default::default() };
+        let s = Session::connect("127.0.0.1", port, &user, Auth::Key { path: key, passphrase: None }, 24, 80, None, net, |_| {}, || {}).await.expect("connect through the jump");
+        let out = s.run("echo through-the-jump-$((20+22))", "", "", Duration::from_secs(15)).await.unwrap(); // run() waits for the shell's prompt first
+        assert!(out.contains("through-the-jump-42"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn the_file_browser_lists_uploads_downloads_and_deletes() {
+        use tokio::io::AsyncWriteExt;
+        let Some((user, key, port)) = target() else { return };
+        let s = Session::connect("127.0.0.1", port, &user, Auth::Key { path: key, passphrase: None }, 24, 80, None, Net::default(), |_| {}, || {}).await.expect("connect");
+        let sftp = s.sftp().await.expect("the sftp subsystem opens");
+        let dir = format!("/tmp/crt-sftp-test-{}", std::process::id());
+        sftp.create_dir(dir.clone()).await.unwrap();
+        let mut f = sftp.create(format!("{dir}/hello.txt")).await.unwrap();
+        f.write_all(b"hello over sftp").await.unwrap();
+        f.shutdown().await.unwrap();
+        let names: Vec<String> = sftp.read_dir(dir.clone()).await.unwrap().map(|e| e.file_name()).collect();
+        assert!(names.contains(&"hello.txt".to_string()), "{names:?}");
+        let mut back = String::new();
+        sftp.open(format!("{dir}/hello.txt")).await.unwrap().read_to_string(&mut back).await.unwrap();
+        assert_eq!(back, "hello over sftp");
+        assert!(Arc::ptr_eq(&sftp, &s.sftp().await.unwrap()), "the channel is opened once and reused");
+        sftp.rename(format!("{dir}/hello.txt"), format!("{dir}/bye.txt")).await.unwrap();
+        sftp.remove_file(format!("{dir}/bye.txt")).await.unwrap();
+        sftp.remove_dir(dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_port_that_is_taken_is_reported_and_the_session_still_opens() {
+        let Some((user, key, port)) = target() else { return };
+        let _busy = std::net::TcpListener::bind("127.0.0.1:18652").unwrap();
+        let said = Arc::new(Mutex::new(String::new()));
+        let said2 = said.clone();
+        let net = Net { forwards: parse_forwards(&format!("18652:127.0.0.1:{port}")).unwrap(), ..Default::default() };
+        let s = Session::connect("127.0.0.1", port, &user, Auth::Key { path: key, passphrase: None }, 24, 80, None, net,
+            move |d| said2.lock().unwrap().push_str(&String::from_utf8_lossy(d)), || {}).await.expect("connects anyway");
+        assert!(said.lock().unwrap().contains("cannot listen on 127.0.0.1:18652"), "{}", said.lock().unwrap());
+        drop(s);
+    }
+}
+
 #[cfg(test)]
 mod legacy_tests {
     #[test]

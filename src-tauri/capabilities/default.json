@@ -1,5 +1,5 @@
 {
   "identifier": "default",
-  "windows": ["main", "remote-*"],
+  "windows": ["main", "remote-*", "win-*"],
   "permissions": ["core:default", "core:window:allow-set-size", "core:window:allow-close", "dialog:default"]
 }

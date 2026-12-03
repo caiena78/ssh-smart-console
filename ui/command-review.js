@@ -22,7 +22,7 @@
   }
 
   let appQueue = Promise.resolve(); // one approval prompt at a time
-  listen("app-request", e => handleApp(e.payload, Date.now()));
+  listen("app-request", e => { if (!DETACHED) handleApp(e.payload, Date.now()); }); // one window answers the AI, not every window
   async function handleApp({ id, action, args }, t0) {
     if (action === "review_command") return reviewCommand({ id, args }, t0); // internal, never offered to the AI
     if (action === "policy_blocked") return showBlocked(args); // a notice: nobody waits for an answer

@@ -117,7 +117,7 @@
     if (!ok) return;
     const v = lg.value();
     try {
-      s.logPath = await invoke("log_start", { id: s.id, name: s.name, host: s.cfg.host || s.cfg.port || "", opts: { file: v.logFile, dir: settings.logDir || "", format: v.logFormat, append: v.logAppend, stamp: v.logStamp } });
+      s.logPath = await invoke("log_start", { id: s.id, name: s.name, host: s.cfg.host || s.cfg.port || "", opts: { file: v.logFile, dir: settings.logDir || "", format: v.logFormat, append: v.logAppend, stamp: v.logStamp, rotate_mb: +settings.logRotate || 0 } });
       s.logging = true; renderTabs(); toast("Saving this session to " + s.logPath, "ok");
     } catch (e) { toast(String(e), "error"); }
   }
@@ -139,6 +139,10 @@
       ["", "Close tabs to the right", "", () => closeMany(all.slice(i + 1), "the tabs to the right"), "", i === all.length - 1],
       ["", "Close all tabs", "", () => closeMany(all, "all tabs")],
       "-",
+      splitIds?.includes(s.id) ? ["", "Close the split", "", unsplit] : ["", "Show beside the active tab", "Two sessions side by side", () => splitWith(s.id), "", all.length < 2 || s.id === activeSsh],
+      ...(WEB || isSerial(s.cfg) || isNet(s.cfg) ? [] : [["", "Files (SFTP)...", "Browse, upload and download", () => sftpWindow(s), "", s.closed]]),
+      ["", "Send commands...", "Type commands into this session, with waits", () => sendToSessions([s]), "", s.closed || s.attached],
+      ...(WEB || s.attached ? [] : [["", "Move to a new window", "Its own window, for another monitor", () => detachTab(s), "", s.closed]]),
       ["plus", "Clone session", "Another connection to the same device", () => openSession({ ...s.cfg })],
       ["", "Session options...", saved ? "" : "Save the session first", () => { const k = savedIndex(s.cfg); if (k >= 0) editSession(k); else toast("This tab is not a saved session yet. Choose Save session first.", "info"); }, "", !saved],
       ["sliders", "Font...", "", () => fontDialog(s)],

@@ -3,6 +3,7 @@
   const { invoke } = window.__TAURI__.core;
   const { listen } = window.__TAURI__.event;
   const WEB = !!window.__WEB__; // true in a browser (the server adds the shim), false in the desktop window
+  const DETACHED = window.__DETACHED || null; // set by the app in a window opened with "Move to a new window": { label, ids, cfgs }
   const ROLE = WEB ? window.__WEB__.role : "admin"; // the desktop window belongs to the person at the computer
   const RANK = { viewer: 0, operator: 1, admin: 2 };
   const can = r => RANK[ROLE] >= RANK[r];
@@ -160,11 +161,12 @@
   const layout = Object.assign({ side: 260, ssh: null, panel: true, sidebar: true }, load("layout", {}));
   function applyLayout() {
     // Hidden sidebar: its two grid cells are removed, so the main area must take the only column.
-    $("body").style.gridTemplateColumns = layout.sidebar ? `${layout.side}px 5px 1fr` : "1fr";
-    $("body").classList.toggle("nosidebar", !layout.sidebar);
+    const side = layout.sidebar && !DETACHED; // a window that only holds moved tabs has no sidebar or terminal panel, and does not save that choice
+    $("body").style.gridTemplateColumns = side ? `${layout.side}px 5px 1fr` : "1fr";
+    $("body").classList.toggle("nosidebar", !side);
     if (layout.ssh) $("sshwrap").style.flex = `0 0 ${layout.ssh}px`;
     if (WEB && !can("admin")) layout.panel = false; // no shell on the host for viewers and operators
-    $("main").classList.toggle("nopanel", !layout.panel);
+    $("main").classList.toggle("nopanel", !layout.panel || !!DETACHED);
   }
   function toggleSidebar() { layout.sidebar = !layout.sidebar; save("layout", layout); applyLayout(); }
   $("hideSide").onclick = $("showSide").onclick = toggleSidebar; // the panel's own button hides it, the tab bar's brings it back; the choice is remembered

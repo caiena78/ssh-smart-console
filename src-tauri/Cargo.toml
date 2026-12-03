@@ -13,7 +13,7 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 portable-pty = "0.9"
 russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "io-util", "fs"] }
 vt100 = "0.18"
 axum = { version = "0.8", features = ["ws"] }
 # web interface: HTTPS with rustls on ring (no aws-lc, so no cmake/nasm needed), a self-signed certificate made at first use
@@ -32,6 +32,7 @@ serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 tauri-plugin-dialog = "2"
 # serial consoles; without libudev so Linux builds need no extra system package (ports are found through /sys instead)
+russh-sftp = "4"
 serialport = { version = "4", default-features = false }
 # NetBox client: a small blocking HTTP client. native-tls uses the operating system's certificate store, so a
 # NetBox signed by an internal CA works once the OS trusts that CA. (Linux builds need the OpenSSL development package.)

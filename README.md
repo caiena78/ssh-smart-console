@@ -22,7 +22,11 @@ It is also a command-line tool: `sshctl` lets you drive an open session from Pow
 - **NetBox sync.** Pull your device inventory from NetBox into the sidebar, with filters you choose, folders built from a template (tenant, region, site, role...), and overrides for special cases. A preview shows what would change before anything does. See [NetBox sync](#netbox-sync).
 - **Command line.** `sshctl` works from any shell inside the app's terminals.
 - **Plugins.** Your own scripts (Python) build command sets for a session; the AI can run them and write new ones for you to approve. See [Plugins](#plugins).
-- **Logging.** Save any session to a file, with a log folder and file name you choose.
+- **Logging.** Save any session to a file, with a log folder and file name you choose, optionally every session automatically, and starting a new file when one gets big.
+- **Scripts and macros.** Send commands to several tabs at once, a command library with buttons under the tabs, scripts that wait for output, auto-login rules, and keyword colors. See [Automating sessions](#automating-sessions).
+- **File browser (SFTP).** Browse, upload, download, rename and delete files on an SSH session. See [File browser](#file-browser-sftp).
+- **Port forwards, terminal options and windows.** Local port forwards on an SSH session, a terminal type, font, Backspace key and color scheme per session (with defaults), and tabs that move to a window of their own for another monitor.
+- **Split view and tab reordering.** Two tabs side by side; drag a tab to move it.
 - **Secrets.** Plugins get `{{secret:...}}` placeholders that the app fills in only when you paste, optionally from HashiCorp Vault. The AI never sees the values.
 - **Built-in TFTP server.** Copy configs and code to and from devices. Off until you turn it on; Claude can see whether it is on but cannot change it. See [TFTP server](#tftp-server).
 - **Neighbor discovery.** Plug into a switch port and see which switch and port it is: listens for CDP and LLDP and shows the switch name, IP, port and software version. See [Neighbor discovery](#neighbor-discovery-cdp--lldp).
@@ -146,7 +150,7 @@ The sessions are shown in folders, and you can make your own. A folder can be in
 - **Sessions that came from NetBox.** Moving one marks it as **moved** (its tag reads **NetBox · moved**), and the NetBox sync then treats it as you have chosen. See [Sessions you moved out of the NetBox tree](#sessions-you-moved-out-of-the-netbox-tree).
 - Only admins can change folders in the web interface.
 
-Not included, because the app has no such thing yet: SFTP, new windows, tab groups, desktop shortcuts, Find Next, Refresh and Arrange Tree.
+Not included, because the app has no such thing yet: SFTP, new windows, tab groups, desktop shortcuts, Refresh and Arrange Tree.
 
 ### Right-click menu on a session tab
 
@@ -158,6 +162,8 @@ Not included, because the app has no such thing yet: SFTP, new windows, tab grou
 | **Clone session** | Opens another connection to the same device. |
 | **Session options...** | Edits the saved session this tab came from. Grey if the tab is not saved. |
 | **Font...** | Terminal font size for this tab, or for all new tabs and terminals. |
+| **Show beside the active tab** / **Close the split** | Shows two tabs side by side. Click into either pane to type there; clicking another tab replaces the pane you were in. |
+| **Send commands...** | Opens *Send to sessions* with this tab ticked. |
 | **Start logging...** / **Stop logging** | Saves this tab to a file while it is open. See [Saving a session to a file](#saving-a-session-to-a-file-logging). |
 | **Save session...** | Adds this tab's connection to your saved sessions. Grey if it is already saved. |
 
@@ -206,7 +212,11 @@ A session is a saved connection. Its fields:
 | Jump host | Another saved SSH session to connect through first (like `ssh -J`). The jump session's own login is used for the hop, and its host key is checked separately. |
 | SSH agent | Log in with the keys held by an SSH agent: Pageant or Windows' OpenSSH agent on Windows, `SSH_AUTH_SOCK` elsewhere. At most three keys are offered, so a device that allows three attempts is not locked out. |
 | Reconnect | Retry five times (after 5, 10, 20, 40 and 80 seconds) if the connection drops. It stops at once if the login is refused. A typed password is kept in the window's memory for this, only for sessions with this box ticked, and is never saved. |
+| Port forwards | One per line, `8080:10.1.1.20:80`: opening `http://127.0.0.1:8080` on this computer reaches `10.1.1.20` port 80 from the device's side, through the session. They listen on this computer only, close with the tab, and a port that is already taken is reported in the tab while the session still opens. Local forwards only: no remote, dynamic (SOCKS) or X11 forwarding. |
+| Terminal type, Font size, Backspace sends, Color scheme | Per session. Empty uses the defaults below. Terminal type is what an SSH device is told your terminal is (default `xterm-256color`; some old gear wants `vt100`). Backspace sends Delete (default) or Ctrl+H. |
 | Pager | A vendor preset, plus the two commands that turn the pager off and restore it. See [Pagers](#pagers---more--). |
+
+**View → Terminal defaults and color schemes...** sets those four for every session that does not set its own, and keeps your saved color schemes (a name with background, text and cursor colors; three come built in). A scheme applies to one tab's terminal and survives a change of the app's own colors.
 
 SSH sessions send a keepalive every 30 seconds, so a dead link is noticed and a firewall does not time the session out. Set `"keepalive": 0` under `settings` in `config.json` to turn it off, or another number of seconds to change it.
 
@@ -260,8 +270,43 @@ Like PuTTY, a session can be saved to a text file as you work, for SSH and seria
 - **What to save:** *Readable text* removes colours, cursor movement and window-title codes and applies backspaces, so a `--More--` prompt leaves nothing behind. *Everything the device sent* keeps every byte.
 - **Append or overwrite:** what to do when the log file already exists. *Append* adds to the end; *Overwrite* starts the file again each time the session connects or logging starts.
 - **Time stamps:** optionally start every line with `[2026-11-28 09:15:00]`, the time the line arrived.
+- **Every session, and big files:** in **View → Terminal shell...** tick *Save every session to a log file automatically* (each session uses its own log settings, or the defaults above), and set *Start a new log file at (MB)*. A log that reaches that size continues in `name.2.log`, `name.3.log` and so on in the same folder. Zero means never.
 
 If a log file cannot be opened, the connection is not made and you are told why. If writing fails part-way (disk full, drive removed), logging stops with a message and the session carries on. The last, unfinished line (a prompt waiting for you) is saved when the next line arrives or logging stops. Logs are plain files with no encryption: they contain whatever the device showed, which can include configuration and secrets, so keep the folder somewhere appropriate. Typed passwords are not echoed by devices, so they do not appear.
+
+### File browser (SFTP)
+
+Right-click an SSH tab → **Files (SFTP)...**. It opens the login folder; click a folder to go in, **.. (up)** to go back, or type a path and press Enter. Each file has Download, Rename and Delete (Delete asks again in place; a folder must be empty). **Upload files...** sends files you pick, and **New folder** makes one in the current folder. Local files are only ever chosen in the app's own file dialogs.
+
+It opens a second channel on the same connection, so it needs no new login. Much network gear has no SFTP (it offers SCP only, or nothing); the browser then says so and closes. It is not offered for serial, telnet or raw TCP tabs, and it is never available in the web interface, because it reads and writes files on the computer running the app. Folders are not transferred recursively, and there is no drag and drop.
+
+### Moving a tab to its own window
+
+Right-click a tab → **Move to a new window**. A second window opens with that tab, with no sidebar or terminal panel, and the tab leaves the first window. The session keeps running and the new window owns it: rules, scripts, reconnect and resizing work there. Closing the window gives its tabs back to the main window as joined tabs (they keep running, but they no longer run rules or reconnect on their own). A typed password is never handed over, so a moved tab that is set to reconnect only reconnects when it logs in with a vault login, a key or the agent. Only the main window answers the AI's requests.
+
+### Automating sessions
+
+**Tools → Send to sessions...** types the same commands into several tabs at once: tick the tabs, write one command per line, Send. Only sessions this window opened are listed. It uses the same script lines as the library below.
+
+**Script lines** (in Send to sessions, the library and auto-login rules):
+
+| Line | Meaning |
+|---|---|
+| `show version` | Type it and press Enter |
+| `@send text` | Type it without Enter |
+| `@ctrl c` | Press a control key (`@ctrl c` is Ctrl+C) |
+| `@wait text` or `@wait text 10s` | Wait until the text appears in the output (not case sensitive; 30 seconds unless you say otherwise). On timeout the script stops with a message. Output from before the script started is not waited for. |
+| `@sleep 500` | Pause for 500 ms (at most 60 s) |
+| `# note` | A comment |
+| `{{username}}`, `{{password}}` | Type the session's saved vault login. The secret goes from the app to the device and never into the window. |
+
+**Command library** (*Tools → Command library...*): named scripts you run often. Each is in the *Tools* menu as `Run: name` and, if you tick *Show as a button*, as a button under the tabs. Running one sends it to the active tab. Only an admin edits the library when you use the web interface.
+
+**Auto-login rules** (in the session's own dialog): one per line, `text to wait for => what to send`, for example `login: => {{username}}` then `Password: => {{password}}`. Each rule runs once per connection and works for SSH, serial, telnet and raw TCP. It is the way to sign in to a telnet or console device. A rule that types `{{username}}` or `{{password}}` needs a saved login on the session, and over the web only an admin's window can send one.
+
+**Keyword colors** (*Tools → Keyword colors...*): one rule per line, a color then a regular expression, for example `red: down|err-disabled`. Not case sensitive. It colors new output in every tab and changes nothing in logs or in what the AI reads. A word split across two network reads is missed, and the color ends in the default color.
+
+Scripts and rules run in the window that opened the tab, so a second window or a browser that only joined the session never types into it. If that window is closed, the rules stop.
 
 ### Importing and exporting
 
@@ -1372,12 +1417,14 @@ cargo run --example ssh_cli -- 127.0.0.1 2222 <user> <path-to-client_key>
 
 ## Not built yet
 
+- **Terminals:** Xmodem, Ymodem and Zmodem file transfer on serial, custom key mappings, remote and dynamic port forwards, X11 forwarding, SFTP of whole folders, and SCP
 - **Connections:** SOCKS and HTTP proxies (a jump host works today), telnet window size and terminal type, an anti-idle string, a settings screen for the keepalive time, and flow control when importing SecureCRT serial sessions
 - **NetBox extras:** automatic periodic sync, console-server port sync, and running a sync from the command line
 - **Serial extras:** logging a console to a file, signing in automatically at the login prompt, DTR/RTS control, and choosing what the Backspace key sends
 - **A discovery file** so `sshctl` works from a terminal that was not started by the app (today it needs `SSH_CLAUDE_TOKEN`)
 - **`sshctl` improvements:** output without the echoed command and prompt, `--timeout`, a command file as input, running one command on several devices, a PowerShell module with tab completion, and an `attach` mode
-- **Split terminals**, and drag-to-reorder for tabs
+- **Split terminals** in the terminal panel (the SSH tabs do split)
+- **Scripting:** loops, variables and branches in scripts, and running scripts from the command line or without a window
 - **Testing on macOS and Linux**, and an installer
 - **Locking the vault when the computer sleeps**
 

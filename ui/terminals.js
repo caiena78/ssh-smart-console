@@ -159,6 +159,8 @@
     sel.onchange = () => { input.value = sel.value; };
     const dir = h("input", { type: "text", value: settings.startDir || "", placeholder: "Your home folder" });
     const ldir = h("input", { type: "text", value: settings.logDir || "", placeholder: "~/ssh-claude-logs" });
+    const logAll = h("input", { type: "checkbox" }), logRot = h("input", { type: "number", min: "0", value: String(settings.logRotate || 0) });
+    logAll.checked = !!settings.logAll;
     const pasteSel = h("select", {}, h("option", { value: "multi" }, "Pastes of more than one line"), h("option", { value: "always" }, "Every paste"), h("option", { value: "never" }, "Never: paste straight in"));
     pasteSel.value = settings.pasteConfirm || "multi";
     const hostKeySel = h("select", {}, h("option", { value: "on" }, "Yes (recommended)"), h("option", { value: "off" }, "No: accept any key"));
@@ -182,8 +184,10 @@
         field("Show the paste box for", pasteSel, "A box showing what is about to be pasted into an SSH tab, where you can edit it first.", true),
         field("Check SSH host keys", hostKeySel, "Remembers each device's key the first time you connect and refuses the connection if the key changes later, so a fake device cannot get your password. Turn it off only for lab gear whose keys keep changing.", true),
         field("Log folder", ldir, "Where session logs go when a session's log file name is left empty.", true),
+        h("label", { class: "check wide" }, logAll, h("span", {}, "Save every session to a log file automatically")),
+        field("Start a new log file at (MB)", logRot, "0 = never. A long session continues in name.2.log, name.3.log and so on.", true),
         field("Start folder", dir, "Where new terminals open. Leave empty for your home folder. If the folder does not exist, the home folder is used.", true)),
-      actions: [{ label: "Cancel" }, { label: "Save", kind: "primary", onClick: () => { settings.startup = startupSel.value; settings.claudeDir = cdir.value.trim(); settings.pasteConfirm = pasteSel.value; settings.verifyHostKeys = hostKeySel.value !== "off"; settings.logDir = ldir.value.trim(); settings.startDir = dir.value.trim(); settings.shell = input.value.trim(); saveConfig(); updateStatus(); } }],
+      actions: [{ label: "Cancel" }, { label: "Save", kind: "primary", onClick: () => { settings.startup = startupSel.value; settings.claudeDir = cdir.value.trim(); settings.pasteConfirm = pasteSel.value; settings.verifyHostKeys = hostKeySel.value !== "off"; settings.logDir = ldir.value.trim(); settings.logAll = logAll.checked; settings.logRotate = Math.max(0, +logRot.value || 0); settings.startDir = dir.value.trim(); settings.shell = input.value.trim(); saveConfig(); updateStatus(); } }],
     });
   }
 
