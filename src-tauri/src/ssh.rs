@@ -155,11 +155,24 @@ async fn open(config: Arc<client::Config>, addr: (&str, u16), keys: Option<HostK
     client::connect(config, addr, Handler { keys, why: why.clone() }).await.map_err(|e| why_text(&why, e))
 }
 
+/// How long to wait for a device (or proxy, or jump host) to answer before giving up. Without it a host that accepts the connection and then says
+/// nothing leaves the tab on "Connecting..." forever.
+#[cfg(not(test))]
+const CONNECT_WAIT: Duration = Duration::from_secs(20);
+#[cfg(test)]
+const CONNECT_WAIT: Duration = Duration::from_secs(1);
+
+async fn within<T>(what: &str, f: impl std::future::Future<Output = Result<T, Err>>) -> Result<T, Err> {
+    tokio::time::timeout(CONNECT_WAIT, f).await.unwrap_or_else(|_| Err(format!("No answer from {what} after {} seconds.", CONNECT_WAIT.as_secs()).into()))
+}
+
 async fn open_hop(config: Arc<client::Config>, host: &str, port: u16, keys: Option<HostKeys>, proxy: &Option<crate::proxy::Proxy>) -> Result<client::Handle<Handler>, Err> {
-    match proxy {
-        None => open(config, (host, port), keys).await,
-        Some(p) => open_over(config, crate::proxy::connect(p, host, port).await?, keys).await,
-    }
+    within(&format!("{host}:{port}"), async {
+        match proxy {
+            None => open(config, (host, port), keys).await,
+            Some(p) => open_over(config, crate::proxy::connect(p, host, port).await?, keys).await,
+        }
+    }).await
 }
 
 async fn open_over(config: Arc<client::Config>, stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static, keys: Option<HostKeys>) -> Result<client::Handle<Handler>, Err> {
@@ -305,7 +318,7 @@ impl Session {
                 login(&mut jh, &j.user, j.auth).await.map_err(|e| -> Err { format!("{what}: {e}").into() })?;
                 let ch = jh.channel_open_direct_tcpip(host, port.into(), "127.0.0.1", 0).await
                     .map_err(|e| -> Err { format!("{what} could not reach {host}:{port}: {e}").into() })?;
-                (open_over(config, ch.into_stream(), keys).await?, Some(jh))
+                (within(&format!("{host}:{port}"), open_over(config, ch.into_stream(), keys)).await?, Some(jh))
             }
         };
         login(&mut h, user, auth).await?;
@@ -581,6 +594,20 @@ mod tests {
 
 /// A serial console tested against a simulated router, since no cable is needed to prove the session logic.
 /// Tests against a real sshd, skipped unless SSHD_TEST is set to `user|private-key-file|port` (a throwaway sshd on 127.0.0.1 with that key authorized).
+#[cfg(test)]
+mod silent_host_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_host_that_accepts_and_never_speaks_is_given_up_on() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move { let _held = l.accept().await; tokio::time::sleep(Duration::from_secs(30)).await; });
+        let e = Session::connect("127.0.0.1", port, "u", Auth::Password("p".into()), 24, 80, None, Net::default(), |_| {}, || {}).await.err().expect("must fail, not hang");
+        assert!(e.to_string().contains("No answer from 127.0.0.1"), "{e}");
+    }
+}
+
 #[cfg(test)]
 mod live_tests {
     use super::*;
