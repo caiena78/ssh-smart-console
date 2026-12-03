@@ -29,7 +29,7 @@ pub fn required_role(cmd: &str) -> Option<Role> {
     use Role::*;
     Some(match cmd {
         "config_load" | "mcp_status" | "vault_status" | "hc_status" | "plugin_list" | "ssh_list" | "ssh_snapshot" | "policy_get" | "policy_test" | "policy_summary" | "policy_preset" | "web_me" | "app_info" => Viewer,
-        "ssh_connect" | "serial_connect" | "serial_ports" | "serial_break" | "ssh_write" | "ssh_resize" | "ssh_close" | "ssh_rename"
+        "ssh_connect" | "serial_connect" | "tcp_connect" | "serial_ports" | "serial_break" | "ssh_write" | "ssh_resize" | "ssh_close" | "ssh_rename"
         | "set_active" | "set_pager" | "plugin_run" | "plugin_read" | "secret_resolve" | "vault_list" | "vault_touch" => Operator,
         "config_save" | "ssh_forget_host_key" | "log_start" | "log_stop" | "policy_set" | "set_app_control" | "app_reply"
         | "vault_create" | "vault_unlock" | "vault_lock" | "vault_change_password" | "vault_save_credential" | "vault_delete_credential"
@@ -39,7 +39,7 @@ pub fn required_role(cmd: &str) -> Option<Role> {
         | "prompt_write" | "pty_start" | "pty_write" | "pty_resize" | "pty_kill" | "pty_list" | "pty_snapshot" | "shells"
         | "web_users_list" | "web_users_add" | "web_users_set" | "web_users_delete" | "web_audit" => Admin,
         // these open a file dialog or an editor on the computer the app runs on, or end the app
-        "quit" | "export_sessions" | "import_sessions" | "vault_backup" | "prompt_choose" | "prompt_open" => return None,
+        "quit" | "export_sessions" | "import_sessions" | "import_securecrt" | "vault_backup" | "prompt_choose" | "prompt_open" => return None,
         _ => return None,
     })
 }

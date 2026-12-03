@@ -17,14 +17,26 @@ pub fn jv<T: serde::Serialize>(v: T) -> Result<Value, String> {
 /// Run one command for a web client. web/roles.rs has already checked the caller's role against required_role(); a command named
 /// there but missing here simply fails. Arguments use the names the page sends (camelCase, as the desktop window sends them).
 /// Is this connection one of the saved sessions in `cfg` (the saved config)? The host, port, user, saved login and key file must all match.
+/// A saved session that is SSH: not a serial console, telnet or raw TCP entry.
+pub fn is_ssh(s: &Value) -> bool {
+    !matches!(s["type"].as_str(), Some("serial" | "telnet" | "tcp"))
+}
+
 pub fn is_saved_session(cfg: &Value, cmd: &str, a: &Value) -> bool {
     let text = |v: &Value| match v { Value::String(s) => s.trim().to_string(), Value::Number(n) => n.to_string(), _ => String::new() };
     let port = |v: &Value| Some(text(v)).filter(|p| !p.is_empty()).unwrap_or_else(|| "22".into());
     cfg["sessions"].as_array().is_some_and(|list| list.iter().any(|s| {
+        if cmd == "tcp_connect" { // the saved entry's type says telnet or raw, so a page cannot turn one into the other
+            let kind = if a["telnet"] == true { "telnet" } else { "tcp" };
+            return s["type"] == kind && !text(&a["host"]).is_empty() && text(&s["host"]) == text(&a["host"]) && text(&s["port"]) == text(&a["port"]);
+        }
         if cmd == "serial_connect" {
             return s["type"] == "serial" && !text(&a["port"]).is_empty() && text(&s["port"]) == text(&a["port"]);
         }
-        s["type"] != "serial" && !text(&a["host"]).is_empty() && text(&s["host"]) == text(&a["host"]) && port(&s["port"]) == port(&a["port"])
+        // the options must match too, or an operator could add their own jump host (or the agent) to a saved session
+        let opt = |v: &Value, k: &str| text(&v["opts"][k]);
+        let same_opts = text(&s["jump"]) == opt(a, "jump") && (s["agent"] == true) == (a["opts"]["agent"] == true);
+        is_ssh(s) && same_opts && !text(&a["host"]).is_empty() && text(&s["host"]) == text(&a["host"]) && port(&s["port"]) == port(&a["port"])
             && text(&s["user"]) == text(&a["user"]) && text(&s["credential"]) == text(&a["credential"]) && text(&s["key"]) == text(&a["key"])
     }))
 }
@@ -45,7 +57,7 @@ pub fn hc_from_config(cfg: &Value) -> (Vec<String>, String) {
 }
 
 pub async fn web_dispatch(app: tauri::AppHandle, cmd: &str, a: Value, role: web::Role) -> Result<Value, String> {
-    if matches!(cmd, "ssh_connect" | "serial_connect") && role < web::Role::Admin {
+    if matches!(cmd, "ssh_connect" | "serial_connect" | "tcp_connect") && role < web::Role::Admin {
         saved_session_allows(&app, cmd, &a)?;
     }
     let st = app.state::<App>();
@@ -53,9 +65,11 @@ pub async fn web_dispatch(app: tauri::AppHandle, cmd: &str, a: Value, role: web:
         "ssh_list" => jv(ssh_list(st)),
         "ssh_snapshot" => ssh_snapshot(st, arg!(a, "id")),
         "ssh_connect" => jv(ssh_connect(app.clone(), st, arg!(a, "name"), arg!(a, "host"), arg!(a, "port"), arg!(a, "user"), arg!(a, "key"), arg!(a, "password"),
-            arg!(a, "credential"), arg!(a, "poff"), arg!(a, "pon"), arg!(a, "rows"), arg!(a, "cols"), arg!(a, "log")).await?),
+            arg!(a, "credential"), arg!(a, "poff"), arg!(a, "pon"), arg!(a, "rows"), arg!(a, "cols"), arg!(a, "log"), arg!(a, "opts")).await?),
         "serial_connect" => jv(serial_connect(app.clone(), st, arg!(a, "name"), arg!(a, "port"), arg!(a, "baud"), arg!(a, "dataBits"), arg!(a, "parity"), arg!(a, "stopBits"),
             arg!(a, "flow"), arg!(a, "poff"), arg!(a, "pon"), arg!(a, "rows"), arg!(a, "cols"), arg!(a, "log")).await?),
+        "tcp_connect" => jv(tcp_connect(app.clone(), st, arg!(a, "name"), arg!(a, "host"), arg!(a, "port"), arg!(a, "telnet"), arg!(a, "poff"), arg!(a, "pon"),
+            arg!(a, "rows"), arg!(a, "cols"), arg!(a, "log")).await?),
         "serial_ports" => jv(serial_ports()),
         "serial_break" => jv(serial_break(st, arg!(a, "id")).await?),
         "ssh_write" => jv(ssh_write(st, arg!(a, "id"), arg!(a, "data")).await?),
@@ -224,7 +238,7 @@ mod web_tests {
         let src = include_str!("web_backend.rs");
         let dispatch = &src[src.find("async fn web_dispatch").unwrap()..src.find("struct WebBackend").unwrap()];
         // closed on purpose: they open a dialog or an editor on this computer, end the app, or change the web interface itself
-        let closed = ["quit", "export_sessions", "import_sessions", "vault_backup", "prompt_choose", "prompt_open", "web_status", "web_configure", "web_set_visibility", "web_set_log", "tftp_set_log", "remote_probe", "remote_open", "remote_invoke", "tftp_status", "tftp_set", "open_repo", "discovery_interfaces", "discovery_status", "discovery_start", "discovery_stop"];
+        let closed = ["quit", "export_sessions", "import_sessions", "import_securecrt", "vault_backup", "prompt_choose", "prompt_open", "web_status", "web_configure", "web_set_visibility", "web_set_log", "tftp_set_log", "remote_probe", "remote_open", "remote_invoke", "tftp_status", "tftp_set", "open_repo", "discovery_interfaces", "discovery_status", "discovery_start", "discovery_stop"];
         let cmds = registered();
         assert!(cmds.len() > 60, "found only {} commands", cmds.len());
         for c in &cmds {
@@ -258,6 +272,10 @@ mod web_tests {
                     ssh("10.1.1.1", json!(2222), "admin", "c1"), ssh("10.1.1.1", json!(22), "admin", ""), ssh("", json!(22), "", "")] {
             assert!(!is_saved_session(&cfg, "ssh_connect", &bad), "{bad}");
         }
+        // a jump host or the agent the admin did not save cannot be added by the caller
+        let with = |o: Value| { let mut a = ssh("10.1.1.1", json!(22), "admin", "c1"); a["opts"] = o; a };
+        assert!(!is_saved_session(&cfg, "ssh_connect", &with(json!({"jump": "edge"}))) && !is_saved_session(&cfg, "ssh_connect", &with(json!({"agent": true}))));
+        assert!(is_saved_session(&cfg, "ssh_connect", &with(json!({"jump": "", "agent": false, "jumpPassword": "x"}))), "empty options are a plain connection");
         assert!(!is_saved_session(&cfg, "serial_connect", &json!({"port": "COM9"})) && !is_saved_session(&cfg, "serial_connect", &json!({})));
         assert!(!is_saved_session(&cfg, "ssh_connect", &json!({"host": "COM3", "port": 22})), "a serial entry is not an SSH session");
         assert!(!is_saved_session(&Value::Null, "ssh_connect", &ssh("10.1.1.1", json!(22), "admin", "c1")), "no saved sessions, nothing");

@@ -110,6 +110,8 @@
     #sshwrap { flex: 3 1 0; }
     .termdiv { position: absolute; inset: 0; display: none; padding: 8px 0 0 10px; }
     .termdiv.fixed { overflow: auto; }
+    .tsearch { position: absolute; top: 6px; right: 18px; z-index: 5; display: flex; gap: 4px; padding: 4px; background: var(--bg1); border: 1px solid var(--line); border-radius: 4px; }
+    .tsearch input { width: 200px; }
     .empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: var(--muted); text-align: center; padding: 20px; }
     .empty .ic svg { width: 40px; height: 40px; stroke-width: 1.1; opacity: .7; }
     .empty b { color: var(--text); font-size: 15px; font-weight: 600; margin-top: 6px; }

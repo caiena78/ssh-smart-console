@@ -23,7 +23,8 @@
   // A session is SSH (host, user) or a serial console (port, line settings). `type` is only set for serial.
   const isSerial = c => c.type === "serial";
   const framing = c => `${c.baud || 9600} ${c.data || 8}${{ odd: "O", even: "E" }[c.parity] || "N"}${c.stop || 1}`;
-  const where = c => (isSerial(c) ? `${c.port} ${framing(c)}` : `${c.user}@${c.host}:${c.port || 22}`);
+  const isNet = c => c.type === "telnet" || c.type === "tcp";
+  const where = c => (isNet(c) ? `${c.host}:${c.port} ${c.type}` : isSerial(c) ? `${c.port} ${framing(c)}` : `${c.user}@${c.host}:${c.port || 22}`);
 
   // ---------- tiny DOM helpers ----------
   const h = (tag, props = {}, ...kids) => {
@@ -118,14 +119,30 @@
   const isShortcut = e => e.ctrlKey && !e.altKey && (e.code === "Backquote" || e.code === "PageUp" || e.code === "PageDown" || (e.shiftKey && (e.code === "KeyN" || e.code === "KeyT" || e.code === "KeyB")));
 
   // VS Code style: Ctrl+C copies when text is selected (else it is sent); Ctrl+Shift+C always copies.
+  // Search the terminal's scrollback. Enter = next match, Shift+Enter = previous, Esc closes.
+  function findBar(el, term, search) {
+    let bar = el.querySelector(".tsearch");
+    if (bar) { bar.querySelector("input").select(); return; }
+    const q = h("input", { type: "text", placeholder: "Find in this terminal" });
+    const go = back => q.value && (back ? search.findPrevious(q.value) : search.findNext(q.value));
+    const close = () => { search.clearSelection(); bar.remove(); term.focus(); };
+    q.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); go(e.shiftKey); } else if (e.key === "Escape") close(); };
+    q.oninput = () => { search.clearSelection(); go(false); };
+    bar = h("div", { class: "tsearch" }, q, btn("up", "Previous match (Shift+Enter)", () => go(true)), btn("down", "Next match (Enter)", () => go(false)), btn("x", "Close (Esc)", close));
+    el.append(bar);
+    q.focus();
+  }
   function mkTerm(el, fixed = false) { // fixed: a joined session keeps its own size, so the window does not refit it
     const term = new Terminal({ fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--mono"), fontSize: settings.fontSize || 14, scrollback: 5000, cursorBlink: true, theme: THEME });
     const fit = new FitAddon.FitAddon();
     term.loadAddon(fit);
+    const search = new SearchAddon.SearchAddon();
+    term.loadAddon(search);
     term.open(el);
     if (!fixed) new ResizeObserver(() => { if (el.offsetParent) fit.fit(); }).observe(el); // refit on any layout change
     term.attachCustomKeyEventHandler(e => {
       if (e.type !== "keydown" || !e.ctrlKey) return true;
+      if (e.shiftKey && e.code === "KeyF") { e.preventDefault(); findBar(el, term, search); return false; } // Ctrl+Shift+F: not Ctrl+F, which readline and IOS use
       if (isShortcut(e)) return false; // the window-level handler runs it
       if ((e.key === "c" || e.key === "C") && (e.shiftKey || term.hasSelection())) {
         if (term.hasSelection()) quiet(navigator.clipboard.writeText(term.getSelection()));

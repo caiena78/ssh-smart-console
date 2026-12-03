@@ -51,6 +51,20 @@ pub async fn import_sessions(app: tauri::AppHandle) -> Result<Value, String> {
     serde_json::from_slice(&bytes).map_err(|e| format!("That file is not valid JSON: {e}"))
 }
 
+/// Pick a SecureCRT Sessions folder (by default %APPDATA%\VanDyke\Config\Sessions) and read the sessions in it. The folder is chosen
+/// in this dialog, not sent by the UI. Returns {sessions, notSessions}, or null if cancelled.
+#[tauri::command]
+pub async fn import_securecrt(app: tauri::AppHandle) -> Result<Value, String> {
+    let mut dlg = app.dialog().file().set_title("Choose SecureCRT's Sessions folder");
+    if let Some(d) = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("VanDyke").join("Config").join("Sessions")).filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(d);
+    }
+    let Some(dir) = dlg.blocking_pick_folder() else { return Ok(Value::Null) };
+    let dir = dir.into_path().map_err(|e| e.to_string())?;
+    let (sessions, skipped) = tokio::task::spawn_blocking(move || securecrt::read_tree(&dir)).await.map_err(|e| e.to_string())?;
+    Ok(json!({"sessions": sessions, "notSessions": skipped}))
+}
+
 #[tauri::command]
 pub fn quit(app: tauri::AppHandle) {
     app.exit(0);

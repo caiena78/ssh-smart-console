@@ -11,6 +11,7 @@ It is also a command-line tool: `sshctl` lets you drive an open session from Pow
 
 ## Features
 
+- **SecureCRT-style basics.** Jump hosts, SSH agent login (Pageant and Windows OpenSSH), keepalive with automatic reconnect, telnet and raw TCP tabs, search in a terminal's scrollback, and an importer for SecureCRT's Sessions folder. See [Sessions](#sessions).
 - **SSH tabs.** Open as many sessions as you like at once, with a colored link light on each tab (green connected, red dropped). Sessions come from a saved list in the sidebar, organized in folders.
 - **Serial consoles.** Console into a device through a USB or built-in serial port. A console is a tab like any other, with the same saved sessions, pager handling, and AI access as SSH, plus a **Send break** button for interrupting a boot. See [Serial consoles](#serial-consoles).
 - **Terminal panel.** VS Code style: several terminals at once, listed on the right, each one renameable and killable. The default shell is PowerShell on Windows and your login shell on macOS and Linux, and you can choose any other.
@@ -202,13 +203,28 @@ A session is a saved connection. Its fields:
 | Username | Used when no saved login is chosen |
 | Folder | The group in the sidebar |
 | Private key file | Path to an SSH key. Leave empty to use a password. |
+| Jump host | Another saved SSH session to connect through first (like `ssh -J`). The jump session's own login is used for the hop, and its host key is checked separately. |
+| SSH agent | Log in with the keys held by an SSH agent: Pageant or Windows' OpenSSH agent on Windows, `SSH_AUTH_SOCK` elsewhere. At most three keys are offered, so a device that allows three attempts is not locked out. |
+| Reconnect | Retry five times (after 5, 10, 20, 40 and 80 seconds) if the connection drops. It stops at once if the login is refused. A typed password is kept in the window's memory for this, only for sessions with this box ticked, and is never saved. |
 | Pager | A vendor preset, plus the two commands that turn the pager off and restore it. See [Pagers](#pagers---more--). |
+
+SSH sessions send a keepalive every 30 seconds, so a dead link is noticed and a firewall does not time the session out. Set `"keepalive": 0` under `settings` in `config.json` to turn it off, or another number of seconds to change it.
 
 How the app signs in:
 
 1. **Saved login chosen:** it uses the vault. The vault must be unlocked, and you're asked to unlock it if not. If a key file is also set, the login's key passphrase is used for it, otherwise its password is used.
 2. **Key file, no saved login:** it uses the key. Keys protected by a passphrase need a saved login that holds the passphrase.
 3. **Neither:** it asks for a password each time, and never stores it.
+
+### Telnet and raw TCP
+
+Choose **Telnet** or **Raw TCP** at the top of the session dialog for a terminal server, an old switch, or any device that listens on a TCP port. There is no login field: the device asks at its own prompt. They are tabs like the others, with the same saved sessions, logging, pager handling and AI access.
+
+Telnet answers the device's option requests and hides them from the screen. It accepts only echo and suppress-go-ahead and refuses everything else, so it sends no window size or terminal type. Raw TCP sends and shows bytes exactly as they are.
+
+### Importing from SecureCRT
+
+**Import SecureCRT sessions...** (in the same menu as Import sessions) reads SecureCRT's Sessions folder (it opens at `%APPDATA%\VanDyke\Config\Sessions` when that exists) and keeps its folder tree. SSH, Telnet, Raw and Serial sessions come across with their address, port, username, key file, serial line settings and a firewall of type "Session:" as the jump host. SecureCRT's saved passwords are encrypted with its own key and are **not** imported: pick a vault login on the sessions you use. Sessions of other kinds (RLogin, TAPI) and SSH sessions with no username are skipped and counted. The reader follows SecureCRT's documented file format and was not tested against a real installation, so check a few imported sessions.
 
 ### Serial consoles
 
@@ -1052,6 +1068,7 @@ Install the web-view packages your distribution needs for Tauri apps (for Debian
 | **Ctrl+\`** | Hide or show the terminal panel |
 | **Ctrl+Shift+\`** | New terminal |
 | **Ctrl+Shift+T** | Reopen the terminal you closed |
+| **Ctrl+Shift+F** | Search the scrollback of the terminal you are in (Enter next, Shift+Enter previous, Esc closes) |
 | **Ctrl+PageUp / PageDown** | Previous or next SSH tab |
 | **Ctrl+C** | Copy, when text is selected in a terminal (otherwise it is sent to the program, as usual) |
 | **Ctrl+Shift+C** | Always copy |
@@ -1355,11 +1372,19 @@ cargo run --example ssh_cli -- 127.0.0.1 2222 <user> <path-to-client_key>
 
 ## Not built yet
 
+- **Connections:** SOCKS and HTTP proxies (a jump host works today), telnet window size and terminal type, an anti-idle string, a settings screen for the keepalive time, and flow control when importing SecureCRT serial sessions
 - **NetBox extras:** automatic periodic sync, console-server port sync, and running a sync from the command line
 - **Serial extras:** logging a console to a file, signing in automatically at the login prompt, DTR/RTS control, and choosing what the Backspace key sends
 - **A discovery file** so `sshctl` works from a terminal that was not started by the app (today it needs `SSH_CLAUDE_TOKEN`)
 - **`sshctl` improvements:** output without the echoed command and prompt, `--timeout`, a command file as input, running one command on several devices, a PowerShell module with tab completion, and an `attach` mode
-- **Importing SecureCRT sessions**
 - **Split terminals**, and drag-to-reorder for tabs
 - **Testing on macOS and Linux**, and an installer
 - **Locking the vault when the computer sleeps**
+
+---
+
+## License
+
+Smart SSH Console is open source under the [MIT License](LICENSE). Copyright (c) 2026 Chad Aiena.
+
+**No warranty, no liability.** This software is provided "as is". It opens connections to network devices and can send commands to them, including commands chosen by an AI. Anyone who uses it does so at their own risk. The author and contributors are not responsible or liable for any damage, outage, data loss, security incident, or other consequence of using this project, however it comes about. The full legal wording is in the [LICENSE](LICENSE) file.

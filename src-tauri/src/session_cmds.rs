@@ -4,24 +4,56 @@ use super::*;
 
 // ---------- SSH sessions (one per tab) ----------
 
+/// What a saved session adds to a plain SSH connection. Absent (an older page) means a direct connection with a password or key.
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ConnOpts {
+    pub agent: bool,          // log in with the keys in the SSH agent
+    pub jump: String,         // the name of a saved session to go through (ProxyJump); its address and login are read from config.json
+    pub jump_password: String,
+}
+
+/// A saved session's login, the way `ssh_connect` would use it: its vault login, key file or agent. `password` is typed by the user.
+fn saved_login(st: &App, s: &Value, password: String) -> Result<(String, ssh::Auth), String> {
+    let text = |k: &str| s[k].as_str().unwrap_or("").to_string();
+    let (user, auth) = resolve_login(st, &text("credential"), text("user"), &text("key"), password)?;
+    Ok((user, if s["agent"] == true { ssh::Auth::Agent } else { auth }))
+}
+
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn ssh_connect(
     app: tauri::AppHandle, st: State<'_, App>,
     name: String, host: String, port: u16, user: String, key: String, password: String, credential: String,
-    poff: String, pon: String, rows: u16, cols: u16, log: Option<log::Opts>,
+    poff: String, pon: String, rows: u16, cols: u16, log: Option<log::Opts>, opts: Option<ConnOpts>,
 ) -> Result<Value, String> {
+    let opts = opts.unwrap_or_default();
     let (user, auth) = resolve_login(&st, &credential, user, &key, password)?;
+    let auth = if opts.agent { ssh::Auth::Agent } else { auth };
+    let cfg = config_load(app.clone()).unwrap_or(Value::Null);
     let id = st.hub.alloc_id();
     let label = if name.trim().is_empty() { host.clone() } else { name.trim().to_string() };
     let log_path = match &log { Some(o) => Some(start_log(&st, id, o, &label, &host)?), None => None };
     let (a1, a2, logs) = (app.clone(), app.clone(), st.logs.clone());
     let logs2 = logs.clone();
     // Host keys are checked unless the saved setting says false. Read here, not taken from the caller, so a web page cannot switch it off.
-    let verify = config_load(app.clone()).map(|c| c["settings"]["verifyHostKeys"] != false).unwrap_or(true);
-    let keys = if verify { Some(hostkeys::HostKeys { file: config_dir(&app)?.join("known_hosts.json"), id: hostkeys::id(&host, port) }) } else { None };
+    let verify = cfg["settings"]["verifyHostKeys"] != false;
+    let known = config_dir(&app)?.join("known_hosts.json");
+    let host_keys = |h: &str, p: u16| verify.then(|| hostkeys::HostKeys { file: known.clone(), id: hostkeys::id(h, p) });
+    let keys = host_keys(&host, port);
+    // Keepalive: every 30 s unless the setting says otherwise (0 = off). A device that ignores them would be dropped after three misses.
+    let secs = cfg["settings"]["keepalive"].as_u64().unwrap_or(30);
+    let mut net = ssh::Net { keepalive: (secs > 0).then(|| Duration::from_secs(secs)), jump: None };
+    if !opts.jump.trim().is_empty() {
+        let j = cfg["sessions"].as_array().and_then(|l| l.iter().find(|s| s["name"] == opts.jump.trim() && is_ssh(s)))
+            .ok_or_else(|| format!("The jump host \"{}\" is not a saved SSH session.", opts.jump))?;
+        let (jport, (juser, jauth)) = (j["port"].as_str().and_then(|p| p.parse().ok()).or(j["port"].as_u64().map(|p| p as u16)).unwrap_or(22), saved_login(&st, j, opts.jump_password)?);
+        let jhost = j["host"].as_str().unwrap_or("").to_string();
+        net.jump = Some(ssh::Jump { keys: host_keys(&jhost, jport), host: jhost, port: jport, user: juser, auth: jauth });
+    }
     // shortcut: raw bytes go to the UI as a JSON number array; fine for a PoC, switch to a binary channel if slow.
     let s = ssh::Session::connect(
-        &host, port, &user, auth, rows, cols, keys,
+        &host, port, &user, auth, rows, cols, keys, net,
         feeder(a1, logs, id),
         move || { logs2.lock().unwrap().remove(&id); emit_all(&a2, "ssh-closed", json!({"id": id})); },
     )
@@ -152,6 +184,33 @@ pub async fn serial_connect(
     .map_err(|e| { st.logs.lock().unwrap().remove(&id); e.to_string() })?;
     let name = st.hub.add(id, &label, format!("{port} {}", settings.framing()), Arc::new(s), (poff.trim().into(), pon.trim().into()));
     emit_all(&app, "ssh-opened", json!({"id": id, "name": name})); // every other window shows the new tab
+    Ok(json!({"id": id, "name": name, "log": log_path}))
+}
+
+/// A telnet or raw TCP console: the same tab, screen and AI access as SSH. Telnet has no login of its own here: the device asks at its prompt.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn tcp_connect(
+    app: tauri::AppHandle, st: State<'_, App>,
+    name: String, host: String, port: u16, telnet: bool,
+    poff: String, pon: String, rows: u16, cols: u16, log: Option<log::Opts>,
+) -> Result<Value, String> {
+    let host = host.trim().to_string();
+    if host.is_empty() {
+        return Err("Enter a host.".into());
+    }
+    let id = st.hub.alloc_id();
+    let label = if name.trim().is_empty() { host.clone() } else { name.trim().to_string() };
+    let log_path = match &log { Some(o) => Some(start_log(&st, id, o, &label, &host)?), None => None };
+    let (a1, a2, logs) = (app.clone(), app.clone(), st.logs.clone());
+    let logs2 = logs.clone();
+    let h2 = host.clone();
+    let s = tokio::task::spawn_blocking(move || tcp::open(&h2, port, telnet, rows, cols, feeder(a1, logs, id),
+        move || { logs2.lock().unwrap().remove(&id); emit_all(&a2, "ssh-closed", json!({"id": id})); }))
+        .await.map_err(|e| e.to_string())?
+        .map_err(|e| { st.logs.lock().unwrap().remove(&id); e.to_string() })?;
+    let name = st.hub.add(id, &label, format!("{host}:{port} {}", if telnet { "telnet" } else { "tcp" }), Arc::new(s), (poff.trim().into(), pon.trim().into()));
+    emit_all(&app, "ssh-opened", json!({"id": id, "name": name}));
     Ok(json!({"id": id, "name": name, "log": log_path}))
 }
 

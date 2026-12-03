@@ -123,11 +123,25 @@
       value: () => ({ logFile: file.value.trim(), logFormat: format.value, logAppend: append.value === "append", logStamp: stamp.checked }) };
   }
 
-  async function connect(cfg, pw = "") {
+  async function connect(cfg, pw = "", jumpPw = "", retry = false) {
     connecting++; // while this window is opening a session, it does not also "join" it
-    try { return await connectInner(cfg, pw); } finally { connecting--; wantReconcile(); }
+    try { return await connectInner(cfg, pw, jumpPw, retry); } finally { connecting--; wantReconcile(); }
   }
-  async function connectInner(cfg, pw = "") {
+  // A dropped connection is retried by the window that opened it (never by one that joined it), with growing pauses, five times.
+  // It stops at once when the login was refused: trying again with the same password would lock an account.
+  // The password is kept in this window's memory for that, only for sessions set to reconnect, and never saved.
+  async function autoReconnect(old) {
+    for (let n = 1; n <= 5 && ssh.has(old.id); n++) {
+      old.term.write(`\x1b[33m[reconnecting in ${5 * 2 ** (n - 1)} s, attempt ${n} of 5]\x1b[0m\r\n`);
+      await new Promise(r => setTimeout(r, 5000 * 2 ** (n - 1)));
+      if (!ssh.has(old.id)) return; // the user closed the tab
+      const err = await connect(old.cfg, old.pw || "", old.jpw || "", true);
+      if (err === true) { closeSsh(old.id, false); return; }
+      if (/authentication failed/i.test(err)) { old.term.write("\x1b[31m[the login was refused, not trying again]\x1b[0m\r\n"); return; }
+    }
+    if (ssh.has(old.id)) old.term.write("\x1b[31m[gave up reconnecting]\x1b[0m\r\n");
+  }
+  async function connectInner(cfg, pw = "", jumpPw = "", retry = false) {
     const el = h("div", { class: "termdiv" });
     el.style.display = "block";
     $("sshwrap").append(el);
@@ -139,7 +153,9 @@
     t.term.write(`\x1b[2m${serial ? `Opening ${cfg.port}` : `Connecting to ${cfg.host}`}...\x1b[0m\r\n`);
     try {
       const common = { poff: cfg.poff || "", pon: cfg.pon || "", rows: t.term.rows, cols: t.term.cols, log: logOptsOf(cfg) };
-      const r = serial
+      const r = isNet(cfg)
+        ? await invoke("tcp_connect", { ...common, name: cfg.name || cfg.host, host: cfg.host, port: +cfg.port || 23, telnet: cfg.type === "telnet" })
+        : serial
         ? await invoke("serial_connect", {
             ...common, name: cfg.name || cfg.port, port: cfg.port, baud: +cfg.baud || 9600, dataBits: +cfg.data || 8,
             parity: cfg.parity || "none", stopBits: +cfg.stop || 1, flow: cfg.flow || "none",
@@ -147,19 +163,22 @@
         : await invoke("ssh_connect", {
             ...common, name: cfg.name || cfg.host, host: cfg.host, port: +cfg.port || 22, user: cfg.user, key: cfg.key || "", password: pw,
             credential: cfg.credential || "", // a vault login: the app looks up the secret itself
+            opts: { agent: !!cfg.agent, jump: cfg.jump || "", jumpPassword: jumpPw },
           });
       t.term.write("\x1bc"); // clear "Connecting..." in write order (reset() could run before that text is parsed)
-      ssh.set(r.id, { id: r.id, name: r.name, orig: r.name, logging: !!r.log, logPath: r.log || "", el, ...t, cfg: { ...cfg }, closed: false });
+      ssh.set(r.id, { id: r.id, name: r.name, orig: r.name, logging: !!r.log, logPath: r.log || "", el, ...t, cfg: { ...cfg }, closed: false, ...(cfg.reconnect ? { pw, jpw: jumpPw } : {}) });
       t.term.onData(d => quiet(invoke("ssh_write", { id: r.id, data: d })));
       watchPaste(el, r.id, t.term);
       t.term.onResize(({ rows, cols }) => quiet(invoke("ssh_resize", { id: r.id, rows, cols })));
       flush(sshPending, r.id, t.term);
       activate(r.id);
+      return true;
     } catch (err) {
       t.term.dispose(); el.remove();
-      if (!serial && String(err).includes("host key has changed") && await replaceHostKey(cfg, err)) return connectInner(cfg, pw);
-      toast(serial ? String(err) : `Could not connect to ${cfg.host}: ${err}`, "error"); // the serial error already names the port
+      if (!serial && !retry && String(err).includes("host key has changed") && await replaceHostKey(cfg, err)) return connectInner(cfg, pw, jumpPw);
+      if (!retry) toast(serial ? String(err) : `Could not connect to ${cfg.host}: ${err}`, "error"); // the serial error already names the port
       if (activeSsh !== null) activate(activeSsh); else renderTabs();
+      return String(err);
     }
   }
 
@@ -186,13 +205,13 @@
     return value;
   }
   async function openSession(cfg) {
-    if (isSerial(cfg)) return connect(cfg); // a console cable has no password to ask for
-    if (cfg.credential) { // the secret comes from the vault, which must be open
-      if (!(await unlockVault())) return;
-      return connect(cfg);
-    }
-    const pw = cfg.key ? "" : await askPassword(cfg);
+    if (isSerial(cfg) || isNet(cfg)) return connect(cfg); // a console cable, telnet and raw TCP have no password to ask for first
+    const j = cfg.jump && sessions.find(x => !x.type && x.name === cfg.jump);
+    if ((cfg.credential || j?.credential) && !(await unlockVault())) return; // a vault login: the secret comes from the vault, which must be open
+    const pw = cfg.credential || cfg.key || cfg.agent ? "" : await askPassword(cfg);
     if (pw === null) return;
-    return connect(cfg, pw);
+    let jpw = ""; // the jump host needs its own password unless it has a vault login, a key or the agent
+    if (j && !j.credential && !j.key && !j.agent) { jpw = await askPassword(j); if (jpw === null) return; }
+    return connect(cfg, pw, jpw);
   }
 

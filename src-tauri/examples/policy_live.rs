@@ -26,7 +26,7 @@ async fn main() {
         eprintln!("usage: policy_live <host> <port> <user> <keyfile>");
         std::process::exit(2);
     }
-    let s = ssh::Session::connect(&a[1], a[2].parse().unwrap(), &a[3], ssh::Auth::Key { path: a[4].clone(), passphrase: None }, 40, 120, None, |_| {}, || {}).await.expect("connect");
+    let s = ssh::Session::connect(&a[1], a[2].parse().unwrap(), &a[3], ssh::Auth::Key { path: a[4].clone(), passphrase: None }, 40, 120, None, Default::default(), |_| {}, || {}).await.expect("connect");
     s.wait_for("$", Duration::from_secs(20)).await;
     let hub = Arc::new(mcp::Hub::new("t".into()));
     let id = hub.alloc_id();

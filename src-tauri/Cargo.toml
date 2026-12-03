@@ -3,6 +3,7 @@ name = "smart-ssh-console"
 version = "0.3.2"
 repository = "https://github.com/caiena78/ssh-smart-console"
 edition = "2021"
+license = "MIT"
 default-run = "smart-ssh-console"
 
 [build-dependencies]

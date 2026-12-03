@@ -13,6 +13,18 @@ pub type Err = Box<dyn std::error::Error + Send + Sync>;
 pub enum Auth {
     Key { path: String, passphrase: Option<String> },
     Password(String),
+    /// Keys held by an SSH agent: Pageant or Windows OpenSSH's agent on Windows, `SSH_AUTH_SOCK` elsewhere. Nothing secret reaches this app.
+    Agent,
+}
+
+/// A host to go through to reach the target (ProxyJump): connect and log in here, then open the target's connection inside it.
+pub struct Jump { pub host: String, pub port: u16, pub user: String, pub auth: Auth, pub keys: Option<HostKeys> }
+
+/// Connection options beyond the address and login. `Default` is a plain direct connection with no keepalive.
+#[derive(Default)]
+pub struct Net {
+    pub keepalive: Option<Duration>, // ask the server this often whether it is still there; None = never
+    pub jump: Option<Jump>,
 }
 
 struct Screen {
@@ -81,6 +93,76 @@ impl client::Handler for Handler {
     }
 }
 
+/// Turn a failed connect into text: a refused host key carries its own reason, which the handler's error type cannot hold.
+fn why_text(why: &Mutex<String>, e: russh::Error) -> Err {
+    let w = why.lock().unwrap().clone();
+    if w.is_empty() { e.into() } else { w.into() }
+}
+
+async fn open(config: Arc<client::Config>, addr: (&str, u16), keys: Option<HostKeys>) -> Result<client::Handle<Handler>, Err> {
+    let why = Arc::new(Mutex::new(String::new()));
+    client::connect(config, addr, Handler { keys, why: why.clone() }).await.map_err(|e| why_text(&why, e))
+}
+
+async fn open_over(config: Arc<client::Config>, stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static, keys: Option<HostKeys>) -> Result<client::Handle<Handler>, Err> {
+    let why = Arc::new(Mutex::new(String::new()));
+    client::connect_stream(config, stream, Handler { keys, why: why.clone() }).await.map_err(|e| why_text(&why, e))
+}
+
+/// At most this many agent keys are offered: a device that allows three attempts drops the connection (or locks the account) after that.
+const AGENT_KEYS_MAX: usize = 3;
+
+async fn login(h: &mut client::Handle<Handler>, user: &str, auth: Auth) -> Result<(), Err> {
+    let res = match auth {
+        // shortcut: RSA keys fall back to SHA-1 signatures; use best_supported_rsa_hash if a switch needs RSA.
+        Auth::Key { path, passphrase } => {
+            let key = keys::load_secret_key(path, passphrase.as_deref())?;
+            h.authenticate_publickey(user, keys::PrivateKeyWithHashAlg::new(Arc::new(key), None)).await?
+        }
+        Auth::Password(pw) => h.authenticate_password(user, pw).await?,
+        Auth::Agent => agent_login(h, user).await?,
+    };
+    if res.success() { Ok(()) } else { Err("authentication failed".into()) }
+}
+
+#[cfg(windows)]
+async fn agent_login(h: &mut client::Handle<Handler>, user: &str) -> Result<client::AuthResult, Err> {
+    use keys::agent::client::AgentClient;
+    // Windows' own OpenSSH agent first, then Pageant
+    match AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
+        Ok(a) => agent_try(h, user, a).await,
+        Err(_) => match AgentClient::connect_pageant().await {
+            Ok(a) => agent_try(h, user, a).await,
+            Err(_) => Err("No SSH agent is running (neither Windows OpenSSH's ssh-agent service nor Pageant).".into()),
+        },
+    }
+}
+
+#[cfg(not(windows))]
+async fn agent_login(h: &mut client::Handle<Handler>, user: &str) -> Result<client::AuthResult, Err> {
+    let a = keys::agent::client::AgentClient::connect_env().await.map_err(|_| -> Err { "No SSH agent is running (SSH_AUTH_SOCK is not set or not reachable).".into() })?;
+    agent_try(h, user, a).await
+}
+
+async fn agent_try<S: keys::agent::client::AgentStream + Unpin + Send + 'static>(
+    h: &mut client::Handle<Handler>, user: &str, mut agent: keys::agent::client::AgentClient<S>,
+) -> Result<client::AuthResult, Err> {
+    let ids = agent.request_identities().await?;
+    if ids.is_empty() {
+        return Err("The SSH agent holds no keys. Add one with ssh-add (or load it in Pageant).".into());
+    }
+    for id in ids.iter().take(AGENT_KEYS_MAX) {
+        let key = id.public_key().into_owned();
+        let hash = if key.algorithm().is_rsa() { h.best_supported_rsa_hash().await?.flatten() } else { None };
+        match h.authenticate_publickey_with(user, key, hash, &mut agent).await {
+            Ok(r) if r.success() => return Ok(r),
+            Ok(_) => {}
+            Err(e) => return Err(format!("the SSH agent could not sign: {e}").into()),
+        }
+    }
+    Err("authentication failed: the server accepted none of the SSH agent's keys".into())
+}
+
 fn new_screen(rows: NonZeroU16, cols: NonZeroU16) -> (Arc<Mutex<Screen>>, Arc<AtomicBool>) {
     let screen = Screen { parser: vt100::Parser::new(rows, cols, 2000), last_output: Instant::now(), capture: None, total: 0 };
     (Arc::new(Mutex::new(screen)), Arc::new(AtomicBool::new(false)))
@@ -104,7 +186,8 @@ pub trait Console: Write + Send {
 }
 
 enum Link {
-    Ssh { write: ChannelWriteHalf<client::Msg>, _handle: client::Handle<Handler> }, // dropping the handle closes the connection
+    // dropping a handle closes its connection; the jump host's must outlive the session, because the session runs inside it
+    Ssh { write: ChannelWriteHalf<client::Msg>, _handle: client::Handle<Handler>, _jump: Option<client::Handle<Handler>> },
     Console(Mutex<Box<dyn Console>>),
 }
 
@@ -143,29 +226,28 @@ fn preferred_with_legacy() -> russh::Preferred {
 
 impl Session {
     /// `on_data` receives every raw chunk from the server (the UI uses it to feed its terminal pane).
+    #[allow(clippy::too_many_arguments)]
     pub async fn connect(
-        host: &str, port: u16, user: &str, auth: Auth, rows: u16, cols: u16, keys: Option<HostKeys>,
+        host: &str, port: u16, user: &str, auth: Auth, rows: u16, cols: u16, keys: Option<HostKeys>, net: Net,
         on_data: impl Fn(&[u8]) + Send + 'static,
         on_close: impl FnOnce() + Send + 'static,
     ) -> Result<Self, Err> {
         let (Some(r), Some(c)) = (NonZeroU16::new(rows), NonZeroU16::new(cols)) else {
             return Err("terminal size must be non-zero".into());
         };
-        let why = Arc::new(Mutex::new(String::new()));
-        let mut h = client::connect(Arc::new(client::Config { preferred: preferred_with_legacy(), ..Default::default() }), (host, port), Handler { keys, why: why.clone() })
-            .await
-            .map_err(|e| -> Err { let w = why.lock().unwrap().clone(); if w.is_empty() { e.into() } else { w.into() } })?;
-        let res = match auth {
-            // shortcut: RSA keys fall back to SHA-1 signatures; use best_supported_rsa_hash if a switch needs RSA.
-            Auth::Key { path, passphrase } => {
-                let key = keys::load_secret_key(path, passphrase.as_deref())?;
-                h.authenticate_publickey(user, keys::PrivateKeyWithHashAlg::new(Arc::new(key), None)).await?
+        let config = Arc::new(client::Config { preferred: preferred_with_legacy(), keepalive_interval: net.keepalive, ..Default::default() });
+        let (mut h, jump) = match net.jump {
+            None => (open(config, (host, port), keys).await?, None),
+            Some(j) => {
+                let what = format!("the jump host {}", j.host);
+                let mut jh = open(config.clone(), (j.host.as_str(), j.port), j.keys).await.map_err(|e| -> Err { format!("{what}: {e}").into() })?;
+                login(&mut jh, &j.user, j.auth).await.map_err(|e| -> Err { format!("{what}: {e}").into() })?;
+                let ch = jh.channel_open_direct_tcpip(host, port.into(), "127.0.0.1", 0).await
+                    .map_err(|e| -> Err { format!("{what} could not reach {host}:{port}: {e}").into() })?;
+                (open_over(config, ch.into_stream(), keys).await?, Some(jh))
             }
-            Auth::Password(pw) => h.authenticate_password(user, pw).await?,
         };
-        if !res.success() {
-            return Err("authentication failed".into());
-        }
+        login(&mut h, user, auth).await?;
         let ch = h.channel_open_session().await?;
         ch.request_pty(true, "xterm-256color", cols.into(), rows.into(), 0, 0, &[]).await?;
         ch.request_shell(true).await?;
@@ -187,7 +269,7 @@ impl Session {
             closed2.store(true, Ordering::SeqCst);
             on_close();
         });
-        Ok(Self { link: Link::Ssh { write, _handle: h }, screen, closed, run_lock: Default::default() })
+        Ok(Self { link: Link::Ssh { write, _handle: h, _jump: jump }, screen, closed, run_lock: Default::default() })
     }
 
     /// A session over a serial console. `reader` is read on its own thread; it should time out regularly

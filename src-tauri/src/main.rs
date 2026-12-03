@@ -24,10 +24,12 @@ mod remote;
 mod remote_cmds;
 mod scope;
 mod secret_cmds;
+mod securecrt;
 mod secrets;
 mod serial;
 mod shell;
 mod ssh;
+mod tcp;
 mod tftp;
 mod vault;
 mod vault_cmds;
@@ -469,7 +471,7 @@ fn main() {
             next_remote: AtomicU32::new(1),
         })
         .invoke_handler(tauri::generate_handler![
-            session_cmds::ssh_connect, session_cmds::ssh_forget_host_key, session_cmds::ssh_write, session_cmds::ssh_resize, session_cmds::ssh_close, session_cmds::ssh_rename, session_cmds::log_start, session_cmds::log_stop, session_cmds::set_active, session_cmds::set_pager, session_cmds::mcp_status,
+            session_cmds::ssh_connect, session_cmds::tcp_connect, config_cmds::import_securecrt, session_cmds::ssh_forget_host_key, session_cmds::ssh_write, session_cmds::ssh_resize, session_cmds::ssh_close, session_cmds::ssh_rename, session_cmds::log_start, session_cmds::log_stop, session_cmds::set_active, session_cmds::set_pager, session_cmds::mcp_status,
             session_cmds::serial_ports, serial_connect, session_cmds::serial_break, app_reply, set_app_control, tftp_status, tftp_set, tftp_set_log, app_info, open_repo, discovery_interfaces, discovery_status, discovery_start, discovery_stop,
             prompt_cmds::prompt_info, prompt_cmds::prompt_choose, prompt_cmds::prompt_use_default, prompt_cmds::prompt_reset, prompt_cmds::prompt_open, prompt_cmds::prompt_read, prompt_cmds::prompt_write,
             pty_cmds::pty_start, pty_cmds::pty_write, pty_cmds::pty_resize, pty_cmds::pty_kill, pty_cmds::pty_list, pty_cmds::pty_snapshot, pty_cmds::shells,

@@ -320,26 +320,45 @@
     const stopSel = pick([["1", "1"], ["2", "2"]], String(ser.stop || "1"));
     const flowSel = pick([["none", "None"], ["hardware", "Hardware (RTS/CTS)"], ["software", "Software (XON/XOFF)"]], ser.flow || "none");
 
+    // the rows that only SSH has: telnet and raw TCP sign in at the device's own prompt
+    const loginRows = [field("Saved login", credSel, credNote, true),
+      field("Username", f.user, "", true),
+      field("Private key file", f.key, "Leave empty to use a password. You are asked for it each time you connect.", true)];
     const grpSsh = h("div", { class: "grp" },
       field("Host or IP address", f.host), field("Port", f.port),
-      field("Saved login", credSel, credNote, true),
-      field("Username", f.user, "", true),
-      field("Private key file", f.key, "Leave empty to use a password. You are asked for it each time you connect.", true));
+      ...loginRows);
+    // Agent login, a jump host, and reconnecting on their own
+    const agentOn = h("input", { type: "checkbox" }), reOn = h("input", { type: "checkbox" });
+    agentOn.checked = !!cur.agent; reOn.checked = !!cur.reconnect;
+    const jumpSel = h("select", {}, h("option", { value: "" }, "None (connect directly)"),
+      ...sessions.filter((x, i) => i !== idx && !x.type && x.name).map(x => h("option", { value: x.name }, x.name)));
+    jumpSel.value = sessions.some(x => !x.type && x.name === cur.jump) ? cur.jump : "";
+    const sshOnly = [field("Jump host", jumpSel, "Connect through another saved SSH session first (like ssh -J). That session's own login is used for the hop.", true),
+      h("label", { class: "check wide" }, agentOn, h("span", {}, "Log in with the keys in my SSH agent (Pageant or the Windows OpenSSH agent)"))];
+    grpSsh.append(...sshOnly, h("label", { class: "check wide" }, reOn, h("span", {}, "Reconnect automatically if the connection drops")));
     const grpSerial = h("div", { class: "grp" },
       field("Serial port", h("div", { class: "pwrow" }, portIn, refresh), "", true),
       h("div", { class: "wide" }, portHint),
       field("Baud rate", baud), field("Data bits", dataSel),
       field("Parity", paritySel), field("Stop bits", stopSel),
       field("Flow control", flowSel, "Most network gear uses 9600, 8 data bits, no parity, 1 stop bit, no flow control.", true));
-    const segSsh = h("button", { type: "button" }, "SSH"), segSer = h("button", { type: "button" }, "Serial console");
+    const segSsh = h("button", { type: "button" }, "SSH"), segSer = h("button", { type: "button" }, "Serial console"),
+      segTel = h("button", { type: "button" }, "Telnet"), segTcp = h("button", { type: "button" }, "Raw TCP");
     const setType = t => {
       type = t;
-      grpSsh.hidden = t !== "ssh"; grpSerial.hidden = t !== "serial";
+      const net = t === "telnet" || t === "tcp"; // telnet and raw TCP share the SSH address fields but not its login
+      grpSsh.hidden = t !== "ssh" && !net; grpSerial.hidden = t !== "serial";
+      for (const r of [...loginRows, ...sshOnly]) r.hidden = net;
+      if (net && f.port.value === "22") f.port.value = t === "telnet" ? "23" : "";
+      if (t === "ssh" && /^(23|)$/.test(f.port.value)) f.port.value = "22";
       segSsh.classList.toggle("on", t === "ssh"); segSer.classList.toggle("on", t === "serial");
+      segTel.classList.toggle("on", t === "telnet"); segTcp.classList.toggle("on", t === "tcp");
       if (t === "serial" && !portList.children.length) loadPorts();
     };
     segSsh.onclick = () => setType("ssh");
     segSer.onclick = () => setType("serial");
+    segTel.onclick = () => setType("telnet");
+    segTcp.onclick = () => setType("tcp");
 
     const lg = logFields(cur), lgOn = h("input", { type: "checkbox" });
     lgOn.checked = !!cur.logOn;
@@ -347,7 +366,7 @@
     lgOn.onchange = () => { lgBox.hidden = !lgOn.checked; };
     lgBox.hidden = !lgOn.checked;
     const body = h("div", { class: "form" }, folderList, portList, bauds,
-      h("div", { class: "seg wide" }, segSsh, segSer),
+      h("div", { class: "seg wide" }, segSsh, segTel, segTcp, segSer),
       cur.netbox ? h("p", {}, "This session is managed by the NetBox sync. Its name, folder, address and login are replaced the next time you sync, so change the rules in NetBox settings instead.") : null,
       field("Name", f.name), field("Folder", f.folder),
       grpSsh, grpSerial,
@@ -364,11 +383,19 @@
         if (!port) { toast("Choose or type a serial port.", "error"); return false; }
         if (!/^\d+$/.test(b) || +b === 0) { toast("The baud rate must be a number such as 9600.", "error"); return false; }
         s = { type: "serial", folder: v("folder"), name: v("name") || port, port, baud: b, data: dataSel.value, parity: paritySel.value, stop: stopSel.value, flow: flowSel.value };
+      } else if (type === "telnet" || type === "tcp") {
+        s = { type, folder: v("folder"), name: v("name") || v("host"), host: v("host"), port: v("port") || (type === "telnet" ? "23" : "") };
+        if (!s.host) { toast("Enter a host.", "error"); return false; }
+        if (!/^\d+$/.test(s.port)) { toast("Enter the port number.", "error"); return false; }
+        if (reOn.checked) s.reconnect = true;
       } else {
         s = Object.fromEntries(["name", "folder", "host", "port", "user", "key"].map(k => [k, v(k)]));
         if (!s.host || !s.user) { toast("Enter a host and a username.", "error"); return false; }
         s.name = s.name || s.host;
         s.credential = vaultState.unlocked ? credSel.value : (cur.credential || ""); // locked: keep whatever it had
+        if (agentOn.checked) s.agent = true;
+        if (jumpSel.value) s.jump = jumpSel.value;
+        if (reOn.checked) s.reconnect = true;
       }
       s.poff = pg.off.value.trim(); s.pon = pg.on.value.trim();
       if (lgOn.checked) Object.assign(s, { logOn: true }, lg.value()); // nothing is stored for a session that is not logged

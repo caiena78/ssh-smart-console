@@ -55,7 +55,8 @@
       ["", "Reopen closed session", closedSessions.length ? closedSessions[closedSessions.length - 1].cfg.name : "", reopenSession, "", !closedSessions.length],
       "-",
       ["server", "Sync with NetBox...", "", () => netboxWindow("sync")],
-      ["", "Import sessions...", "", importSessions],
+      ["", "Import sessions...", "", () => importSessions()],
+      ["", "Import SecureCRT sessions...", "", () => importSessions("import_securecrt")],
       ["", "Export sessions...", "", exportSessions],
       ["server", WEB ? "Web users..." : "Web interface...", WEB ? "Add people and set what they may do" : "Let people use this app from a browser", WEB ? webUsersDialog : webSettings],
       ["server", "Remote servers...", "Use another computer's sessions from here", remoteServers],
@@ -92,7 +93,7 @@
     Help: () => [["help", "How the AI uses your sessions", "", help], ["help", "About...", "Version and the GitHub page", about]],
   };
   // In a browser a role limits the menus; the server refuses what a role may not do either way.
-  const WEB_NEVER = ["Quit", "TFTP server...", "Neighbor discovery...", "Import sessions...", "Export sessions...", "Back up vault...", "Remote servers..."]; // these open dialogs on the host computer
+  const WEB_NEVER = ["Quit", "TFTP server...", "Neighbor discovery...", "Import sessions...", "Import SecureCRT sessions...", "Export sessions...", "Back up vault...", "Remote servers..."]; // these open dialogs on the host computer
   const WEB_ADMIN = ["New session...", "New serial console...", "New terminal", "Reopen closed terminal", "Sync with NetBox...", "Web users...", "Hide terminal panel", "Show terminal panel",
     "Terminal shell...", "Claude's instructions...", "Turn off AI app control", "Turn on AI app control"];
   const WEB_OPERATOR = ["Plugins...", "Reopen closed session"];

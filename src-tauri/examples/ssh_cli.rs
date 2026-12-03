@@ -12,7 +12,7 @@ use std::time::Duration;
 #[tokio::main]
 async fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let s = ssh::Session::connect(&a[1], a[2].parse().unwrap(), &a[3], ssh::Auth::Key { path: a[4].clone(), passphrase: None }, 40, 120, None, |_| {}, || {})
+    let s = ssh::Session::connect(&a[1], a[2].parse().unwrap(), &a[3], ssh::Auth::Key { path: a[4].clone(), passphrase: None }, 40, 120, None, Default::default(), |_| {}, || {})
         .await
         .expect("connect");
     assert!(s.wait_for("$", Duration::from_secs(20)).await, "no shell prompt:\n{}", s.screen());

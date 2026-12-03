@@ -282,21 +282,22 @@
   }
 
   // ---- sessions in and out of files
-  async function importSessions() {
+  async function importSessions(cmd = "import_sessions") { // cmd: "import_securecrt" reads SecureCRT's Sessions folder instead of a file
     let doc;
-    try { doc = await invoke("import_sessions"); } catch (e) { toast(String(e), "error"); return; }
+    try { doc = await invoke(cmd); } catch (e) { toast(String(e), "error"); return; }
     if (doc == null) return; // cancelled
     const incoming = Array.isArray(doc) ? doc : doc.sessions;
     if (!Array.isArray(incoming)) { toast("That file does not contain a list of sessions.", "error"); return; }
     let added = 0, skipped = 0;
     for (const s of incoming) {
       if (!s || typeof s !== "object") { skipped++; continue; }
-      const serial = s.type === "serial";
-      const valid = serial ? typeof s.port === "string" && s.port : typeof s.host === "string" && s.host && typeof s.user === "string" && s.user;
+      const serial = s.type === "serial", net = s.type === "telnet" || s.type === "tcp";
+      const valid = serial ? typeof s.port === "string" && s.port : net ? typeof s.host === "string" && s.host : typeof s.host === "string" && s.host && typeof s.user === "string" && s.user;
       if (!valid) { skipped++; continue; }
       const dup = sessions.some(o => (o.folder || "") === (s.folder || "") && (serial
         ? isSerial(o) && o.port === s.port
-        : !isSerial(o) && o.host === s.host && o.user === s.user && String(o.port || 22) === String(s.port || 22)));
+        : net ? o.type === s.type && o.host === s.host && String(o.port) === String(s.port)
+        : !isSerial(o) && !isNet(o) && o.host === s.host && o.user === s.user && String(o.port || 22) === String(s.port || 22)));
       if (dup) { skipped++; continue; }
       // Only known fields are copied, as text. Nothing from the file can add a login reference or anything else.
       const common = { folder: String(s.folder || ""), poff: String(s.poff || ""), pon: String(s.pon || "") };
@@ -305,11 +306,16 @@
             data: ["5", "6", "7", "8"].includes(String(s.data)) ? String(s.data) : "8",
             parity: ["odd", "even"].includes(s.parity) ? s.parity : "none", stop: String(s.stop) === "2" ? "2" : "1",
             flow: ["hardware", "software"].includes(s.flow) ? s.flow : "none" }
-        : { ...common, name: String(s.name || s.host), host: s.host, port: String(s.port || "22"), user: s.user, key: String(s.key || "") });
+        : net ? { ...common, type: s.type, name: String(s.name || s.host), host: s.host, port: String(+s.port > 0 ? +s.port : s.type === "telnet" ? 23 : "") }
+        : { ...common, name: String(s.name || s.host), host: s.host, port: String(s.port || "22"), user: s.user, key: String(s.key || ""),
+            ...(typeof s.jump === "string" && s.jump ? { jump: s.jump } : {}) });
       added++;
     }
+    // a jump host only makes sense if a saved SSH session of that name exists
+    for (const s of sessions) if (s.jump && !sessions.some(o => !o.type && o.name === s.jump)) delete s.jump;
     saveConfig(); renderList();
     toast(`Imported ${added} session${added === 1 ? "" : "s"}${skipped ? `. Skipped ${skipped} (duplicates, or missing a host or username)` : ""}.`, added ? "ok" : "info");
+    if (doc.notSessions) toast(`${doc.notSessions} file${doc.notSessions === 1 ? " was" : "s were"} not a session this app can open (RLogin, TAPI and the like). Passwords are not imported: choose a vault login on the sessions you open.`, "info");
   }
   async function exportSessions() {
     const clean = sessions.map(({ credential, netbox, ...rest }) => rest); // vault references and sync markers mean nothing on another machine
