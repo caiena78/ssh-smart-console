@@ -335,7 +335,8 @@
     jumpSel.value = sessions.some(x => !x.type && x.name === cur.jump) ? cur.jump : "";
     const fwd = h("textarea", { rows: 2, placeholder: "8080:10.1.1.20:80", value: cur.forwards || "" });
     fwd.value = cur.forwards || "";
-    const sshOnly = [field("Port forwards", fwd, "One per line: a port on this computer, the address to reach from the device's side, and its port. 8080:10.1.1.20:80 makes http://127.0.0.1:8080 reach 10.1.1.20 port 80 through this session. Only this computer can use them, and they close with the tab.", true),
+    const proxyIn = h("input", { type: "text", placeholder: "socks5://10.1.1.5:1080", value: cur.proxy || "" });
+    const sshOnly = [field("Proxy", proxyIn, "Reach the device (or the jump host) through a SOCKS5 or HTTP CONNECT proxy: socks5://host:port or http://host:port. No proxy login yet.", true), field("Port forwards", fwd, "One per line: a port on this computer, the address to reach from the device's side, and its port. 8080:10.1.1.20:80 makes http://127.0.0.1:8080 reach 10.1.1.20 port 80 through this session. Only this computer can use them, and they close with the tab.", true),
       field("Jump host", jumpSel, "Connect through another saved SSH session first (like ssh -J). That session's own login is used for the hop.", true),
       h("label", { class: "check wide" }, agentOn, h("span", {}, "Log in with the keys in my SSH agent (Pageant or the Windows OpenSSH agent)"))];
     grpSsh.append(...sshOnly, h("label", { class: "check wide" }, reOn, h("span", {}, "Reconnect automatically if the connection drops")));
@@ -365,6 +366,7 @@
 
     const expect = h("textarea", { rows: 3, placeholder: "login: => {{username}}\nPassword: => {{password}}", value: cur.expect || "" });
     expect.value = cur.expect || "";
+    const idleSend = h("input", { type: "text", placeholder: "\\r", value: cur.idleSend || "" }), idleSecs = h("input", { type: "number", min: "0", placeholder: "0 = off", value: cur.idleSecs || "" });
     const tf = termFields(cur, "Use the default");
     const lg = logFields(cur), lgOn = h("input", { type: "checkbox" });
     lgOn.checked = !!cur.logOn;
@@ -378,6 +380,8 @@
       grpSsh, grpSerial,
       h("div", { class: "sep" }),
       field("Auto-login rules", expect, "One per line: text to wait for, then =>, then what to type (and press Enter). {{username}} and {{password}} type the saved vault login without the window ever seeing it. Each rule runs once per connection. For scripts with waits, use the command library.", true),
+      field("Anti-idle string", idleSend, "Sent when you have typed nothing for the time below, to keep a device from logging you out. \\r is Enter, \\x00 a null.", true),
+      field("Anti-idle after (seconds)", idleSecs, "0 or empty = off."),
       h("div", { class: "sep" }), ...tf.rows,
       h("div", { class: "sep" }), ...pagerRows(pg),
       h("div", { class: "sep" }),
@@ -405,10 +409,12 @@
         if (agentOn.checked) s.agent = true;
         if (jumpSel.value) s.jump = jumpSel.value;
         if (fwd.value.trim()) s.forwards = fwd.value.trim();
+        if (proxyIn.value.trim()) s.proxy = proxyIn.value.trim();
         if (reOn.checked) s.reconnect = true;
       }
       s.poff = pg.off.value.trim(); s.pon = pg.on.value.trim();
       if (expect.value.trim()) s.expect = expect.value.trim();
+      if (idleSend.value && +idleSecs.value > 0) { s.idleSend = idleSend.value; s.idleSecs = String(Math.max(5, +idleSecs.value)); }
       Object.assign(s, tf.value()); // terminal type, font size, Backspace, color scheme: only the ones this session sets
       if (lgOn.checked) Object.assign(s, { logOn: true }, lg.value()); // nothing is stored for a session that is not logged
       if (cur.netbox) s.netbox = ST.cleanPath(s.folder) === ST.cleanPath(cur.folder) ? cur.netbox : { ...cur.netbox, moved: true }; // keep the marker, or the next sync would add this device again; a new folder marks it as moved

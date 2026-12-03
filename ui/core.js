@@ -126,9 +126,9 @@
     if (bar) { bar.querySelector("input").select(); return; }
     const q = h("input", { type: "text", placeholder: "Find in this terminal" });
     const go = back => q.value && (back ? search.findPrevious(q.value) : search.findNext(q.value));
-    const close = () => { search.clearSelection(); bar.remove(); term.focus(); };
+    const close = () => { term.clearSelection(); bar.remove(); term.focus(); };
     q.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); go(e.shiftKey); } else if (e.key === "Escape") close(); };
-    q.oninput = () => { search.clearSelection(); go(false); };
+    q.oninput = () => { term.clearSelection(); go(false); };
     bar = h("div", { class: "tsearch" }, q, btn("up", "Previous match (Shift+Enter)", () => go(true)), btn("down", "Next match (Enter)", () => go(false)), btn("x", "Close (Esc)", close));
     el.append(bar);
     q.focus();

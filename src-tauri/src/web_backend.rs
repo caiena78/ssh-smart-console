@@ -35,7 +35,7 @@ pub fn is_saved_session(cfg: &Value, cmd: &str, a: &Value) -> bool {
         }
         // the options must match too, or an operator could add their own jump host (or the agent) to a saved session
         let opt = |v: &Value, k: &str| text(&v["opts"][k]);
-        let same_opts = text(&s["jump"]) == opt(a, "jump") && (s["agent"] == true) == (a["opts"]["agent"] == true) && text(&s["forwards"]) == opt(a, "forwards");
+        let same_opts = text(&s["jump"]) == opt(a, "jump") && (s["agent"] == true) == (a["opts"]["agent"] == true) && text(&s["forwards"]) == opt(a, "forwards") && text(&s["proxy"]) == opt(a, "proxy");
         is_ssh(s) && same_opts && !text(&a["host"]).is_empty() && text(&s["host"]) == text(&a["host"]) && port(&s["port"]) == port(&a["port"])
             && text(&s["user"]) == text(&a["user"]) && text(&s["credential"]) == text(&a["credential"]) && text(&s["key"]) == text(&a["key"])
     }))
@@ -69,7 +69,7 @@ pub async fn web_dispatch(app: tauri::AppHandle, cmd: &str, a: Value, role: web:
         "serial_connect" => jv(serial_connect(app.clone(), st, arg!(a, "name"), arg!(a, "port"), arg!(a, "baud"), arg!(a, "dataBits"), arg!(a, "parity"), arg!(a, "stopBits"),
             arg!(a, "flow"), arg!(a, "poff"), arg!(a, "pon"), arg!(a, "rows"), arg!(a, "cols"), arg!(a, "log")).await?),
         "tcp_connect" => jv(tcp_connect(app.clone(), st, arg!(a, "name"), arg!(a, "host"), arg!(a, "port"), arg!(a, "telnet"), arg!(a, "poff"), arg!(a, "pon"),
-            arg!(a, "rows"), arg!(a, "cols"), arg!(a, "log")).await?),
+            arg!(a, "rows"), arg!(a, "cols"), arg!(a, "log"), arg!(a, "term")).await?),
         "serial_ports" => jv(serial_ports()),
         "serial_break" => jv(serial_break(st, arg!(a, "id")).await?),
         "ssh_write" => jv(ssh_write(st, arg!(a, "id"), arg!(a, "data")).await?),
@@ -277,6 +277,7 @@ mod web_tests {
         let with = |o: Value| { let mut a = ssh("10.1.1.1", json!(22), "admin", "c1"); a["opts"] = o; a };
         assert!(!is_saved_session(&cfg, "ssh_connect", &with(json!({"jump": "edge"}))) && !is_saved_session(&cfg, "ssh_connect", &with(json!({"agent": true}))));
         assert!(!is_saved_session(&cfg, "ssh_connect", &with(json!({"forwards": "8080:10.9.9.9:22"}))), "a port forward the admin did not save");
+        assert!(!is_saved_session(&cfg, "ssh_connect", &with(json!({"proxy": "socks5://10.9.9.9:1080"}))), "a proxy the admin did not save");
         assert!(is_saved_session(&cfg, "ssh_connect", &with(json!({"jump": "", "agent": false, "jumpPassword": "x"}))), "empty options are a plain connection");
         assert!(!is_saved_session(&cfg, "serial_connect", &json!({"port": "COM9"})) && !is_saved_session(&cfg, "serial_connect", &json!({})));
         assert!(!is_saved_session(&cfg, "ssh_connect", &json!({"host": "COM3", "port": 22})), "a serial entry is not an SSH session");

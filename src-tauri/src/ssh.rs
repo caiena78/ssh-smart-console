@@ -27,6 +27,7 @@ pub struct Net {
     pub jump: Option<Jump>,
     pub term: Option<String>, // the terminal type asked for; None = xterm-256color
     pub forwards: Vec<Forward>,
+    pub proxy: Option<crate::proxy::Proxy>, // reach the first hop (the jump host, or the target) through this SOCKS5 / HTTP CONNECT proxy
 }
 
 /// One local port forward (like `ssh -L`): connections to 127.0.0.1:`listen` are carried through the session to `host`:`port`.
@@ -154,6 +155,13 @@ async fn open(config: Arc<client::Config>, addr: (&str, u16), keys: Option<HostK
     client::connect(config, addr, Handler { keys, why: why.clone() }).await.map_err(|e| why_text(&why, e))
 }
 
+async fn open_hop(config: Arc<client::Config>, host: &str, port: u16, keys: Option<HostKeys>, proxy: &Option<crate::proxy::Proxy>) -> Result<client::Handle<Handler>, Err> {
+    match proxy {
+        None => open(config, (host, port), keys).await,
+        Some(p) => open_over(config, crate::proxy::connect(p, host, port).await?, keys).await,
+    }
+}
+
 async fn open_over(config: Arc<client::Config>, stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static, keys: Option<HostKeys>) -> Result<client::Handle<Handler>, Err> {
     let why = Arc::new(Mutex::new(String::new()));
     client::connect_stream(config, stream, Handler { keys, why: why.clone() }).await.map_err(|e| why_text(&why, e))
@@ -233,6 +241,8 @@ fn feed(screen: &Mutex<Screen>, data: &[u8]) {
 pub trait Console: Write + Send {
     /// Hold the line in the break state (`true`) or release it (`false`); a Cisco device is interrupted into ROMMON this way.
     fn set_break(&mut self, on: bool) -> Result<(), Err>;
+    /// The window changed size. Only telnet (NAWS) cares; a serial line has no way to say so.
+    fn resize(&mut self, _rows: u16, _cols: u16) -> Result<(), Err> { Ok(()) }
 }
 
 enum Link {
@@ -288,10 +298,10 @@ impl Session {
         };
         let config = Arc::new(client::Config { preferred: preferred_with_legacy(), keepalive_interval: net.keepalive, ..Default::default() });
         let (mut h, jump) = match net.jump {
-            None => (open(config, (host, port), keys).await?, None),
+            None => (open_hop(config, host, port, keys, &net.proxy).await?, None),
             Some(j) => {
                 let what = format!("the jump host {}", j.host);
-                let mut jh = open(config.clone(), (j.host.as_str(), j.port), j.keys).await.map_err(|e| -> Err { format!("{what}: {e}").into() })?;
+                let mut jh = open_hop(config.clone(), &j.host, j.port, j.keys, &net.proxy).await.map_err(|e| -> Err { format!("{what}: {e}").into() })?;
                 login(&mut jh, &j.user, j.auth).await.map_err(|e| -> Err { format!("{what}: {e}").into() })?;
                 let ch = jh.channel_open_direct_tcpip(host, port.into(), "127.0.0.1", 0).await
                     .map_err(|e| -> Err { format!("{what} could not reach {host}:{port}: {e}").into() })?;
@@ -411,7 +421,9 @@ impl Session {
     pub async fn resize(&self, rows: u16, cols: u16) -> Result<(), Err> {
         let (Some(r), Some(c)) = (NonZeroU16::new(rows), NonZeroU16::new(cols)) else { return Ok(()) };
         if let Link::Ssh { write, .. } = &self.link {
-            write.window_change(cols.into(), rows.into(), 0, 0).await?; // a serial line has no way to tell the device
+            write.window_change(cols.into(), rows.into(), 0, 0).await?;
+        } else if let Link::Console(c) = &self.link {
+            c.lock().unwrap().resize(rows, cols).ok();
         }
         self.screen.lock().unwrap().parser.screen_mut().set_size(r, c);
         Ok(())
@@ -598,6 +610,25 @@ mod live_tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(gone, "the forward still listens after the session was dropped");
+    }
+
+    // The proxy is a real `ssh -D` (a SOCKS5 server) pointed at the same sshd. Skipped when no ssh client is installed.
+    #[tokio::test]
+    async fn a_session_through_a_socks5_proxy_runs_a_command() {
+        let Some((user, key, port)) = target() else { return };
+        let Ok(mut proxy) = std::process::Command::new("ssh").args(["-N", "-D", "18700", "-i", &key, "-p", &port.to_string(), "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", &format!("{user}@127.0.0.1")])
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() else { return };
+        let mut up = false;
+        for _ in 0..50 { if tokio::net::TcpStream::connect("127.0.0.1:18700").await.is_ok() { up = true; break; } tokio::time::sleep(Duration::from_millis(100)).await; }
+        let res = if up {
+            let net = Net { proxy: crate::proxy::parse("socks5://127.0.0.1:18700").unwrap(), ..Default::default() };
+            match Session::connect("127.0.0.1", port, &user, Auth::Key { path: key, passphrase: None }, 24, 80, None, net, |_| {}, || {}).await {
+                Ok(s) => s.run("echo via-proxy-$((20+22))", "", "", Duration::from_secs(15)).await.map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            }
+        } else { Err("the ssh -D proxy did not start".into()) };
+        proxy.kill().ok();
+        assert!(res.as_ref().is_ok_and(|o| o.contains("via-proxy-42")), "{res:?}");
     }
 
     #[tokio::test]

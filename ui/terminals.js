@@ -172,6 +172,7 @@
       ...shellInfo.list.map(p => h("option", { value: p }, labelFor(p))),
       h("option", { value: "claude" }, "Claude"));
     startupSel.value = [...startupSel.options].some(o => o.value === settings.startup) ? settings.startup : "default";
+    const keep = h("input", { type: "number", min: "0", max: "3600", value: String(settings.keepalive ?? 30), placeholder: "30" });
     const cdir = h("input", { type: "text", value: settings.claudeDir || "", placeholder: CLAUDE_DIR });
     await modal({
       title: "Terminal shell",
@@ -186,8 +187,9 @@
         field("Log folder", ldir, "Where session logs go when a session's log file name is left empty.", true),
         h("label", { class: "check wide" }, logAll, h("span", {}, "Save every session to a log file automatically")),
         field("Start a new log file at (MB)", logRot, "0 = never. A long session continues in name.2.log, name.3.log and so on.", true),
+        field("SSH keepalive (seconds)", keep, "How often an SSH session asks the device whether it is still there, so firewalls do not drop an idle connection. 0 = never. Applies to sessions opened after saving.", true),
         field("Start folder", dir, "Where new terminals open. Leave empty for your home folder. If the folder does not exist, the home folder is used.", true)),
-      actions: [{ label: "Cancel" }, { label: "Save", kind: "primary", onClick: () => { settings.startup = startupSel.value; settings.claudeDir = cdir.value.trim(); settings.pasteConfirm = pasteSel.value; settings.verifyHostKeys = hostKeySel.value !== "off"; settings.logDir = ldir.value.trim(); settings.logAll = logAll.checked; settings.logRotate = Math.max(0, +logRot.value || 0); settings.startDir = dir.value.trim(); settings.shell = input.value.trim(); saveConfig(); updateStatus(); } }],
+      actions: [{ label: "Cancel" }, { label: "Save", kind: "primary", onClick: () => { settings.startup = startupSel.value; settings.claudeDir = cdir.value.trim(); settings.pasteConfirm = pasteSel.value; settings.verifyHostKeys = hostKeySel.value !== "off"; settings.logDir = ldir.value.trim(); settings.logAll = logAll.checked; settings.logRotate = Math.max(0, +logRot.value || 0); settings.keepalive = Math.min(3600, Math.max(0, Math.round(keep.value === "" ? 30 : +keep.value || 0))); settings.startDir = dir.value.trim(); settings.shell = input.value.trim(); saveConfig(); updateStatus(); } }],
     });
   }
 

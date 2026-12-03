@@ -218,7 +218,11 @@ A session is a saved connection. Its fields:
 
 **View → Terminal defaults and color schemes...** sets those four for every session that does not set its own, and keeps your saved color schemes (a name with background, text and cursor colors; three come built in). A scheme applies to one tab's terminal and survives a change of the app's own colors.
 
-SSH sessions send a keepalive every 30 seconds, so a dead link is noticed and a firewall does not time the session out. Set `"keepalive": 0` under `settings` in `config.json` to turn it off, or another number of seconds to change it.
+SSH sessions send a keepalive every 30 seconds, so a dead link is noticed and a firewall does not time the session out. Change it in **View > Terminal shell...** (SSH keepalive, in seconds; 0 turns it off). It applies to sessions opened after you save.
+
+**Anti-idle.** In a session's dialog, set an anti-idle string and a number of seconds. When you have typed nothing for that long, the string is sent, so a device does not log you out. `\r` is Enter, `\n` a line feed, `\x00` a null byte, `\\` a backslash. At least 5 seconds.
+
+**Proxy.** In an SSH session's dialog, a proxy of the form `socks5://host:port` or `http://host:port` (HTTP CONNECT) carries the connection to the device, or to the jump host when one is set. The proxy resolves the device's name. Proxy logins are not supported yet.
 
 How the app signs in:
 
@@ -230,7 +234,7 @@ How the app signs in:
 
 Choose **Telnet** or **Raw TCP** at the top of the session dialog for a terminal server, an old switch, or any device that listens on a TCP port. There is no login field: the device asks at its own prompt. They are tabs like the others, with the same saved sessions, logging, pager handling and AI access.
 
-Telnet answers the device's option requests and hides them from the screen. It accepts only echo and suppress-go-ahead and refuses everything else, so it sends no window size or terminal type. Raw TCP sends and shows bytes exactly as they are.
+Telnet answers the device's option requests and hides them from the screen. It accepts echo and suppress-go-ahead, and when the device asks, it sends the window size (and every resize after that) and the terminal type (the session's terminal type, `xterm` if empty). Every other option is refused. Raw TCP sends and shows bytes exactly as they are.
 
 ### Importing from SecureCRT
 
@@ -1418,7 +1422,7 @@ cargo run --example ssh_cli -- 127.0.0.1 2222 <user> <path-to-client_key>
 ## Not built yet
 
 - **Terminals:** Xmodem, Ymodem and Zmodem file transfer on serial, custom key mappings, remote and dynamic port forwards, X11 forwarding, SFTP of whole folders, and SCP
-- **Connections:** SOCKS and HTTP proxies (a jump host works today), telnet window size and terminal type, an anti-idle string, a settings screen for the keepalive time, and flow control when importing SecureCRT serial sessions
+- **Connections:** proxy logins (user and password), and flow control when importing SecureCRT serial sessions
 - **NetBox extras:** automatic periodic sync, console-server port sync, and running a sync from the command line
 - **Serial extras:** logging a console to a file, signing in automatically at the login prompt, DTR/RTS control, and choosing what the Backspace key sends
 - **A discovery file** so `sshctl` works from a terminal that was not started by the app (today it needs `SSH_CLAUDE_TOKEN`)

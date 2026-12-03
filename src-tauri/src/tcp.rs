@@ -3,6 +3,8 @@
 use crate::ssh::{Console, Err, Session};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 const IAC: u8 = 255;
@@ -15,19 +17,38 @@ const SE: u8 = 240;
 const BRK: u8 = 243;
 const OPT_ECHO: u8 = 1;
 const OPT_SGA: u8 = 3; // suppress go-ahead
+const OPT_TTYPE: u8 = 24; // terminal type
+const OPT_NAWS: u8 = 31; // window size
+const SUB_CAP: usize = 64; // a longer subnegotiation is not one we understand; the rest is dropped
 
 /// Splits what the far end sent into screen text and the replies we owe it. Keeps its place between reads, since a command can be cut in two.
 #[derive(Default)]
 struct Telnet {
     state: St,
     verb: u8,
+    sub: Vec<u8>,          // the subnegotiation being read, option byte first
+    term: String,          // what to answer when asked for the terminal type
+    size: (u16, u16),      // rows, cols
+    naws: Arc<AtomicBool>, // window size was agreed: the writer may report resizes
+    ttype: bool,
+}
+
+/// The window size report: IAC SB NAWS cols rows IAC SE, with any 0xFF in the numbers doubled.
+fn naws_report(rows: u16, cols: u16) -> Vec<u8> {
+    let mut out = vec![IAC, SB, OPT_NAWS];
+    for b in cols.to_be_bytes().into_iter().chain(rows.to_be_bytes()) { out.push(b); if b == IAC { out.push(IAC); } }
+    out.extend([IAC, SE]);
+    out
 }
 #[derive(Default, Clone, Copy, PartialEq)]
 enum St { #[default] Data, Iac, Opt, Sub, SubIac }
 
 impl Telnet {
-    /// shortcut: we accept only ECHO and suppress-go-ahead (what a line-mode console needs) and refuse every other option; no window size (NAWS)
-    /// or terminal type is offered, so a device that insists on them shows a 80x24 dumb terminal. Add them if a device needs it.
+    fn new(term: &str, rows: u16, cols: u16, naws: Arc<AtomicBool>) -> Self {
+        Self { term: if term.is_empty() { "xterm".into() } else { term.into() }, size: (rows, cols), naws, ..Default::default() }
+    }
+    /// shortcut: we accept ECHO and suppress-go-ahead (what a line-mode console needs), and offer the window size and terminal type only once
+    /// the device asks for them. Every other option is refused.
     fn feed(&mut self, input: &[u8], text: &mut Vec<u8>, replies: &mut Vec<u8>) {
         for &b in input {
             match self.state {
@@ -36,21 +57,31 @@ impl Telnet {
                 St::Iac => match b {
                     IAC => { text.push(IAC); self.state = St::Data } // an escaped 0xFF in the data
                     WILL | WONT | DO | DONT => { self.verb = b; self.state = St::Opt }
-                    SB => self.state = St::Sub,
+                    SB => { self.sub.clear(); self.state = St::Sub }
                     _ => self.state = St::Data, // NOP, go-ahead and the like
                 },
                 St::Opt => {
                     match (self.verb, b) { // answer requests only, never answers, or two clients would loop forever
                         (WILL, OPT_ECHO | OPT_SGA) => replies.extend([IAC, DO, b]),
                         (WILL, _) => replies.extend([IAC, DONT, b]),
+                        (DO, OPT_NAWS) => if !self.naws.swap(true, Ordering::SeqCst) { replies.extend([IAC, WILL, b]); replies.extend(naws_report(self.size.0, self.size.1)); },
+                        (DO, OPT_TTYPE) => if !std::mem::replace(&mut self.ttype, true) { replies.extend([IAC, WILL, b]); },
                         (DO, _) => replies.extend([IAC, WONT, b]),
                         _ => {}
                     }
                     self.state = St::Data;
                 }
                 St::Sub if b == IAC => self.state = St::SubIac,
-                St::Sub => {}
-                St::SubIac => self.state = if b == SE { St::Data } else { St::Sub },
+                St::Sub => if self.sub.len() < SUB_CAP { self.sub.push(b) },
+                St::SubIac if b == SE => {
+                    if self.sub == [OPT_TTYPE, 1] && self.ttype { // SEND: answer IS <name>
+                        replies.extend([IAC, SB, OPT_TTYPE, 0]);
+                        replies.extend(self.term.bytes().filter(|&c| c != IAC));
+                        replies.extend([IAC, SE]);
+                    }
+                    self.state = St::Data;
+                }
+                St::SubIac => { if b == IAC && self.sub.len() < SUB_CAP { self.sub.push(IAC); } self.state = St::Sub } // IAC IAC inside is a data byte
             }
         }
     }
@@ -83,7 +114,7 @@ impl Read for Reader {
     }
 }
 
-struct Writer { sock: TcpStream, telnet: bool }
+struct Writer { sock: TcpStream, telnet: bool, naws: Arc<AtomicBool> }
 
 impl Write for Writer {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -105,19 +136,24 @@ impl Console for Writer {
         self.sock.write_all(&[IAC, BRK])?; // telnet's own break; held and released are the same event, so send it once
         Ok(())
     }
+    fn resize(&mut self, rows: u16, cols: u16) -> Result<(), Err> {
+        if self.telnet && self.naws.load(Ordering::SeqCst) { self.sock.write_all(&naws_report(rows, cols))?; }
+        Ok(())
+    }
 }
 
 /// Connect (blocking, so call it from a blocking task) and hand the socket to a session.
 pub fn open(
-    host: &str, port: u16, telnet: bool, rows: u16, cols: u16,
+    host: &str, port: u16, telnet: bool, term: &str, rows: u16, cols: u16,
     on_data: impl Fn(&[u8]) + Send + 'static, on_close: impl FnOnce() + Send + 'static,
 ) -> Result<Session, Err> {
     let addr = (host, port).to_socket_addrs()?.next().ok_or_else(|| format!("Cannot find {host}."))?;
     let sock = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| format!("Cannot connect to {host}:{port}: {e}."))?;
     sock.set_nodelay(true)?;
     sock.set_read_timeout(Some(Duration::from_millis(100)))?; // lets the reader thread notice a closed tab
-    let reader = Reader { sock: sock.try_clone()?, reply: sock.try_clone()?, telnet: telnet.then(Telnet::default) };
-    Session::from_console(reader, Box::new(Writer { sock, telnet }), rows, cols, on_data, on_close)
+    let naws = Arc::new(AtomicBool::new(false));
+    let reader = Reader { sock: sock.try_clone()?, reply: sock.try_clone()?, telnet: telnet.then(|| Telnet::new(term, rows, cols, naws.clone())) };
+    Session::from_console(reader, Box::new(Writer { sock, telnet, naws }), rows, cols, on_data, on_close)
 }
 
 #[cfg(test)]
@@ -133,9 +169,9 @@ mod tests {
     #[test]
     fn options_are_answered_and_hidden_from_the_screen() {
         let mut t = Telnet::default();
-        let (text, replies) = run(&mut t, &[IAC, WILL, OPT_ECHO, IAC, DO, 24, IAC, WILL, 31, b'h', b'i']);
+        let (text, replies) = run(&mut t, &[IAC, WILL, OPT_ECHO, IAC, DO, 39, IAC, WILL, 31, b'h', b'i']);
         assert_eq!(text, b"hi");
-        assert_eq!(replies, [IAC, DO, OPT_ECHO, IAC, WONT, 24, IAC, DONT, 31]);
+        assert_eq!(replies, [IAC, DO, OPT_ECHO, IAC, WONT, 39, IAC, DONT, 31]);
     }
 
     #[test]
@@ -155,6 +191,26 @@ mod tests {
         let (text, replies) = run(&mut t, &[b'x', IAC, IAC, IAC, SB, 24, 1, IAC, SE, b'y']);
         assert_eq!(text, [b'x', 255, b'y']);
         assert!(replies.is_empty());
+    }
+
+    #[test]
+    fn window_size_and_terminal_type_are_offered_only_when_asked() {
+        let naws = Arc::new(AtomicBool::new(false));
+        let mut t = Telnet::new("vt100", 255, 132, naws.clone());
+        let (_, r) = run(&mut t, &[IAC, DO, OPT_NAWS]);
+        assert_eq!(r, [IAC, WILL, OPT_NAWS, IAC, SB, OPT_NAWS, 0, 132, 0, 255, 255, IAC, SE], "rows 255 are doubled");
+        assert!(naws.load(Ordering::SeqCst));
+        assert!(run(&mut t, &[IAC, DO, OPT_NAWS]).1.is_empty(), "asking twice is not answered twice");
+        assert_eq!(run(&mut t, &[IAC, DO, OPT_TTYPE]).1, [IAC, WILL, OPT_TTYPE]);
+        // the SEND request, cut in the middle
+        assert!(run(&mut t, &[IAC, SB, OPT_TTYPE]).1.is_empty());
+        let (_, r) = run(&mut t, &[1, IAC, SE, b'z']);
+        assert_eq!(r, [&[IAC, SB, OPT_TTYPE, 0][..], b"vt100", &[IAC, SE]].concat());
+        // a subnegotiation nobody asked about, and an overlong one, are swallowed
+        let mut long = vec![IAC, SB, 99]; long.extend([7u8; 500]); long.extend([IAC, SE]);
+        assert_eq!(run(&mut t, &long), (vec![], vec![]));
+        // TTYPE SEND before the device asked for TTYPE is ignored
+        assert!(run(&mut Telnet::default(), &[IAC, SB, OPT_TTYPE, 1, IAC, SE]).1.is_empty());
     }
 
     #[test]
@@ -180,7 +236,7 @@ mod tests {
             c.write_all(b"\r\nFake IOS 1.0\r\nrouter#").unwrap();
             seen // the client's negotiation reply, then the command it typed
         });
-        let s = open("127.0.0.1", port, true, 24, 80, |_| {}, || {}).unwrap();
+        let s = open("127.0.0.1", port, true, "", 24, 80, |_| {}, || {}).unwrap();
         assert!(s.wait_for("router#", Duration::from_secs(3)).await);
         let out = s.run("show version", "", "", Duration::from_secs(5)).await.unwrap();
         assert!(out.contains("Fake IOS 1.0"), "{out}");

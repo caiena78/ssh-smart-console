@@ -33,7 +33,7 @@
     const sch = h("select", {}, h("option", { value: "" }, blank), ...Object.keys(schemes()).map(n => h("option", { value: n }, n)));
     sch.value = schemes()[init.scheme] ? init.scheme : "";
     return {
-      rows: [field("Terminal type", term, "What the device is told your terminal is (SSH only). Old gear sometimes wants vt100.", true),
+      rows: [field("Terminal type", term, "What the device is told your terminal is (SSH and telnet). Old gear sometimes wants vt100.", true),
         field("Font size", size, "8 to 32."), field("Backspace sends", bs, "", false), field("Color scheme", sch, "", true)],
       value: () => Object.fromEntries(Object.entries({ term: term.value.trim(), fontSize: size.value.trim(), backspace: bs.value, scheme: sch.value }).filter(([, v]) => v)),
     };

@@ -20,7 +20,11 @@
   listen("log-error", e => { const s = ssh.get(e.payload.id); if (s) { s.logging = false; renderTabs(); } toast(String(e.payload.error), "error"); });
   listen("ssh-closed", e => {
     const s = ssh.get(e.payload.id);
-    if (s) { s.logging = false; s.closed = true; s.term.write("\r\n\x1b[31m[disconnected]\x1b[0m\r\n"); renderTabs(); }
+    if (s) {
+      const was = s.closed; // already closed by the user's Disconnect: not a drop, so no reconnect
+      s.logging = false; s.closed = true; s.term.write("\r\n\x1b[31m[disconnected]\x1b[0m\r\n"); renderTabs();
+      if (!was && s.cfg?.reconnect && !s.attached && !s.retrying) { s.retrying = true; autoReconnect(s).finally(() => { s.retrying = false; }); }
+    }
     wantReconcile(); // another window may have closed it for good
   });
 
@@ -210,7 +214,12 @@
       await new Promise(r => setTimeout(r, 5000 * 2 ** (n - 1)));
       if (!ssh.has(old.id)) return; // the user closed the tab
       const err = await connect(old.cfg, old.pw || "", old.jpw || "", true);
-      if (err === true) { closeSsh(old.id, false); return; }
+      if (err === true) {
+        const fresh = [...ssh.values()].pop(); // the tab just opened: it took "name (2)" while the dead one still held the name
+        closeSsh(old.id, false);
+        if (fresh && fresh.name !== old.name) setTabName(fresh, old.name);
+        return;
+      }
       if (/authentication failed/i.test(err)) { old.term.write("\x1b[31m[the login was refused, not trying again]\x1b[0m\r\n"); return; }
     }
     if (ssh.has(old.id)) old.term.write("\x1b[31m[gave up reconnecting]\x1b[0m\r\n");
@@ -229,7 +238,7 @@
     try {
       const common = { poff: cfg.poff || "", pon: cfg.pon || "", rows: t.term.rows, cols: t.term.cols, log: logOptsOf(cfg) };
       const r = isNet(cfg)
-        ? await invoke("tcp_connect", { ...common, name: cfg.name || cfg.host, host: cfg.host, port: +cfg.port || 23, telnet: cfg.type === "telnet" })
+        ? await invoke("tcp_connect", { ...common, name: cfg.name || cfg.host, host: cfg.host, port: +cfg.port || 23, telnet: cfg.type === "telnet", term: termOpt(cfg, "term", "") })
         : serial
         ? await invoke("serial_connect", {
             ...common, name: cfg.name || cfg.port, port: cfg.port, baud: +cfg.baud || 9600, dataBits: +cfg.data || 8,
@@ -238,13 +247,23 @@
         : await invoke("ssh_connect", {
             ...common, name: cfg.name || cfg.host, host: cfg.host, port: +cfg.port || 22, user: cfg.user, key: cfg.key || "", password: pw,
             credential: cfg.credential || "", // a vault login: the app looks up the secret itself
-            opts: { agent: !!cfg.agent, jump: cfg.jump || "", jumpPassword: jumpPw, term: termOpt(cfg, "term", ""), forwards: cfg.forwards || "" },
+            opts: { agent: !!cfg.agent, jump: cfg.jump || "", jumpPassword: jumpPw, term: termOpt(cfg, "term", ""), forwards: cfg.forwards || "", proxy: cfg.proxy || "" },
           });
       t.term.write("\x1bc"); // clear "Connecting..." in write order (reset() could run before that text is parsed)
       if (DETACHED) { ownIds.add(r.id); announce(r.id); }
       ssh.set(r.id, { id: r.id, name: r.name, orig: r.name, logging: !!r.log, logPath: r.log || "", el, ...t, cfg: { ...cfg }, closed: false, ...(cfg.reconnect ? { pw, jpw: jumpPw } : {}) });
       tapReady(r.id);
-      t.term.onData(d => quiet(invoke("ssh_write", { id: r.id, data: backspaceKey(cfg, d) })));
+      let lastKey = Date.now();
+      t.term.onData(d => { lastKey = Date.now(); quiet(invoke("ssh_write", { id: r.id, data: backspaceKey(cfg, d) })); });
+      // Anti-idle: a string sent after N quiet seconds so the device does not log us out. The timer ends with the tab.
+      const idleMs = (+cfg.idleSecs || 0) * 1000, idleStr = String(cfg.idleSend || "").replace(/\\(x[0-9a-f]{2}|[rn\\])/gi, (m, c) => (c[0] === "x" || c[0] === "X" ? String.fromCharCode(parseInt(c.slice(1), 16)) : { r: "\r", n: "\n", "\\": "\\" }[c.toLowerCase()]));
+      if (idleMs && idleStr) {
+        const tm = setInterval(() => {
+          const s = ssh.get(r.id);
+          if (!s) return clearInterval(tm);
+          if (!s.closed && Date.now() - lastKey >= idleMs) { lastKey = Date.now(); quiet(invoke("ssh_write", { id: r.id, data: idleStr })); }
+        }, 1000);
+      }
       watchPaste(el, r.id, t.term);
       t.term.onResize(({ rows, cols }) => quiet(invoke("ssh_resize", { id: r.id, rows, cols })));
       flush(sshPending, r.id, t.term);

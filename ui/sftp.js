@@ -12,12 +12,12 @@
     const list = h("div", { class: "sftplist" });
     const note = h("span", { class: "hint" });
     const newName = h("input", { type: "text", placeholder: "New folder name" });
-    let cwd = "", first = true;
+    let cwd = "", first = true, closeWin = () => {};
     const run = async (what, fn) => { try { return { v: await fn() }; } catch (e) { toast(`${what}: ${String(e).replace(/^Error:\s*/, "")}`, "error"); return null; } };
 
     async function load(path) {
       const r = await run("Could not open the folder", () => invoke("sftp_list", { id: s.id, path }));
-      if (!r) { if (first) $("modal").hidden = true; return; } // the very first listing failed (no SFTP on this device): the message says why
+      if (!r) { if (first) closeWin(); return; } // the very first listing failed (no SFTP on this device): the message says why
       first = false;
       cwd = r.v.path; pathIn.value = cwd; list.textContent = "";
       note.textContent = `${r.v.entries.length} item${r.v.entries.length === 1 ? "" : "s"}`;
@@ -72,10 +72,10 @@
     load("");
     await modal({
       title: `Files on ${s.name}`, wide: true,
-      body: h("div", { class: "form" },
+      body: close => { closeWin = close; return h("div", { class: "form" },
         h("div", { class: "wide pwrow" }, pathIn, h("button", { class: "btn", type: "button", onclick: () => load(cwd) }, "Refresh")),
         h("div", { class: "wide pwrow" }, h("button", { class: "btn", type: "button", onclick: upload }, "Upload files..."), newName, h("button", { class: "btn", type: "button", onclick: makeDir }, "New folder"), note),
-        h("div", { class: "wide" }, list)),
+        h("div", { class: "wide" }, list)); },
       actions: [{ label: "Close" }],
     });
   }

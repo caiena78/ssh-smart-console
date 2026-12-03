@@ -5,7 +5,7 @@
   // Every chunk a session sends passes through tapOutput() (before it is written to the terminal) and, once the tab exists, through tapReady().
   const decoders = new Map(), tapPending = {};
   const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]/g;
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const pause = ms => new Promise(r => setTimeout(r, ms));
 
   // ---- keyword colours. settings.highlights = [{ color, re }]. One pass over the text, so a match is never matched again inside the colour codes.
   // shortcut: a word split between two reads is missed, and a match ends with "normal intensity, default colour", which also ends a colour the device had set.
@@ -43,7 +43,7 @@
   function tapReady(id) { // called once the tab exists, so the first lines of output (a login prompt) are not missed
     const s = ssh.get(id);
     if (!s) return;
-    s.rules = s.attached ? [] : parseRules(s.cfg.expect); s.out = ""; s.outTotal = 0; s.waiters = [];
+    s.rules = s.attached ? [] : parseRules(s.cfg.expect); s.rulesUntil = Date.now() + 60000; s.out = ""; s.outTotal = 0; s.waiters = [];
     for (const b of tapPending[id] || []) feedTap(s, b);
     delete tapPending[id];
   }
@@ -55,7 +55,9 @@
     for (const r of s.rules) {
       if (r.done) continue;
       r.buf = (r.buf + text).slice(-2000);
-      if (r.buf.toLowerCase().includes(r.wait)) { r.done = true; runScript(s, r.send); } // each rule fires once per connection
+      // only the unfinished last line counts (a prompt waits there; a banner that merely mentions "password" scrolls past), and only for a minute after connecting
+      if (Date.now() > s.rulesUntil) { r.done = true; continue; }
+      if (r.buf.slice(r.buf.lastIndexOf("\n") + 1).toLowerCase().includes(r.wait)) { r.done = true; runScript(s, r.send); } // each rule fires once per connection
     }
   }
   const since = (s, mark) => s.out.slice(Math.max(0, s.out.length - (s.outTotal - mark)));
@@ -93,7 +95,7 @@
         let m;
         if ((m = /^@wait\s+(.+?)(?:\s+(\d+)s)?$/i.exec(t))) {
           if (!(await waitFor(s, m[1], (+m[2] || 30) * 1000))) throw new Error(`Gave up waiting for "${m[1]}" in ${s.name}.`);
-        } else if ((m = /^@sleep\s+(\d+)$/i.exec(t))) await sleep(Math.min(+m[1], 60000));
+        } else if ((m = /^@sleep\s+(\d+)$/i.exec(t))) await pause(Math.min(+m[1], 60000));
         else if ((m = /^@ctrl\s+([a-z])$/i.exec(t))) await invoke("ssh_write", { id: s.id, data: String.fromCharCode(m[1].toUpperCase().charCodeAt(0) - 64) });
         else if (/^@send\s/i.test(t)) await typeText(s, t.slice(6));
         else await typeText(s, t + "\r");

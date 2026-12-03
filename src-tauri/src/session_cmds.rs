@@ -13,6 +13,7 @@ pub struct ConnOpts {
     pub jump_password: String,
     pub term: String,         // the terminal type to ask the device for (default xterm-256color)
     pub forwards: String,     // local port forwards, one `listen:host:port` per line
+    pub proxy: String,        // socks5://host:port or http://host:port, for the first hop
 }
 
 /// A saved session's login, the way `ssh_connect` would use it: its vault login, key file or agent. `password` is typed by the user.
@@ -45,7 +46,7 @@ pub async fn ssh_connect(
     let keys = host_keys(&host, port);
     // Keepalive: every 30 s unless the setting says otherwise (0 = off). A device that ignores them would be dropped after three misses.
     let secs = cfg["settings"]["keepalive"].as_u64().unwrap_or(30);
-    let mut net = ssh::Net { keepalive: (secs > 0).then(|| Duration::from_secs(secs)), jump: None, term: Some(opts.term.trim().to_string()).filter(|t| !t.is_empty()), forwards: ssh::parse_forwards(&opts.forwards)? };
+    let mut net = ssh::Net { keepalive: (secs > 0).then(|| Duration::from_secs(secs)), jump: None, term: Some(opts.term.trim().to_string()).filter(|t| !t.is_empty()), forwards: ssh::parse_forwards(&opts.forwards)?, proxy: crate::proxy::parse(&opts.proxy)? };
     if !opts.jump.trim().is_empty() {
         let j = cfg["sessions"].as_array().and_then(|l| l.iter().find(|s| s["name"] == opts.jump.trim() && is_ssh(s)))
             .ok_or_else(|| format!("The jump host \"{}\" is not a saved SSH session.", opts.jump))?;
@@ -211,7 +212,7 @@ pub async fn serial_connect(
 pub async fn tcp_connect(
     app: tauri::AppHandle, st: State<'_, App>,
     name: String, host: String, port: u16, telnet: bool,
-    poff: String, pon: String, rows: u16, cols: u16, log: Option<log::Opts>,
+    poff: String, pon: String, rows: u16, cols: u16, log: Option<log::Opts>, term: Option<String>,
 ) -> Result<Value, String> {
     let host = host.trim().to_string();
     if host.is_empty() {
@@ -223,7 +224,7 @@ pub async fn tcp_connect(
     let (a1, a2, logs) = (app.clone(), app.clone(), st.logs.clone());
     let logs2 = logs.clone();
     let h2 = host.clone();
-    let s = tokio::task::spawn_blocking(move || tcp::open(&h2, port, telnet, rows, cols, feeder(a1, logs, id),
+    let s = tokio::task::spawn_blocking(move || tcp::open(&h2, port, telnet, term.as_deref().unwrap_or("").trim(), rows, cols, feeder(a1, logs, id),
         move || { logs2.lock().unwrap().remove(&id); emit_all(&a2, "ssh-closed", json!({"id": id})); }))
         .await.map_err(|e| e.to_string())?
         .map_err(|e| { st.logs.lock().unwrap().remove(&id); e.to_string() })?;

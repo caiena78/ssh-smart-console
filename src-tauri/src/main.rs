@@ -19,6 +19,7 @@ mod plugin_cmds;
 mod plugins;
 mod policy;
 mod prompt;
+mod proxy;
 mod provider;
 mod remote;
 mod remote_cmds;
