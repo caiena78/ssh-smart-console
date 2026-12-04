@@ -10,9 +10,16 @@
   // ---- keyword colours. settings.highlights = [{ color, re }]. One pass over the text, so a match is never matched again inside the colour codes.
   // shortcut: a word split between two reads is missed, and a match ends with "normal intensity, default colour", which also ends a colour the device had set.
   const COLORS = { red: "1;31", green: "1;32", yellow: "1;33", blue: "1;34", magenta: "1;35", cyan: "1;36", white: "1;37", bold: "1" };
+  // What you get until you save your own rules in Tools > Keyword colors (saving an empty list means no colors, not these).
+  const DEFAULT_HIGHLIGHTS = [
+    { color: "red", re: "\\bdown\\b(?! drop)|err-disabled|half|\\b[1-9]\\d* input errors?|\\b[1-9]\\d* output errors?|\\b[1-9]\\d* CRC" },
+    { color: "yellow", re: "notconnected" },
+    { color: "green", re: "\\sup\\b" },
+  ];
+  const highlightRules = () => (Array.isArray(settings.highlights) ? settings.highlights : DEFAULT_HIGHLIGHTS);
   let hlCache = { key: "", re: null, sgr: [] };
   function hlCompiled() {
-    const rules = settings.highlights || [], key = JSON.stringify(rules);
+    const rules = highlightRules(), key = JSON.stringify(rules);
     if (hlCache.key !== key) {
       const ok = rules.filter(r => COLORS[r.color] && r.re && (() => { try { return !new RegExp(r.re, "i").test("") && !/\\[1-9k]/.test(r.re); } catch { return false; } })()); // a rule that can match nothing would color between every character; backreferences break once rules are joined
       hlCache = { key, sgr: ok.map(r => COLORS[r.color]), re: ok.length ? new RegExp(ok.map((r, i) => `(?<hl${i}>${r.re})`).join("|"), "gi") : null };
@@ -198,11 +205,11 @@
   // ================= keyword colours =================
   async function highlightWindow() {
     const text = h("textarea", { rows: 8, placeholder: "red: down|err-disabled|notconnect\nyellow: warning\ngreen: up\nbold: " + "\\b\\d+\\.\\d+\\.\\d+\\.\\d+\\b" });
-    text.value = (settings.highlights || []).map(r => `${r.color}: ${r.re}`).join("\n");
+    text.value = highlightRules().map(r => `${r.color}: ${r.re}`).join("\n");
     await modal({
       title: "Keyword colors",
       body: h("div", { class: "form" }, field("Rules", text, `One per line: a color (${Object.keys(COLORS).join(", ")}), a colon, then a regular expression. Matching is not case sensitive. Applies to new output in every tab; it does not change what is logged or what the AI reads.`, true)),
-      actions: [{ label: "Cancel" }, { label: "Save", kind: "primary", onClick: () => {
+      actions: [{ label: "Cancel" }, { label: "Use the defaults", onClick: () => { delete settings.highlights; saveConfig(); } }, { label: "Save", kind: "primary", onClick: () => {
         const rules = [];
         for (const line of text.value.split("\n")) {
           if (!line.trim()) continue;
