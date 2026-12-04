@@ -17,8 +17,61 @@
     document.body.style.fontSize = look.size + "px";
     r.colorScheme = look.bg0 > "#888888" ? "light" : "dark"; // shortcut: a string compare of the hex, fine for the presets and most picks; a mid-tone pick may choose the wrong native control style
     Object.assign(THEME, { background: look.bg0, foreground: look.text, cursor: look.accent, cursorAccent: look.bg0, selectionBackground: look.accent + "55" });
-    for (const m of [terms, ssh]) for (const x of m.values()) if (x && x.term) { x.term.options.theme = x.cfg ? themeFor(x.cfg) : { ...THEME }; x.term.options.fontFamily = getComputedStyle(document.documentElement).getPropertyValue("--mono"); x.fit && x.fit.fit(); }
+    for (const [m, area] of [[terms, "panel"], [ssh, "ssh"]]) for (const x of m.values()) if (x && x.term) { styleArea(x.term, area, x.cfg); x.fit && x.fit.fit(); }
+    applyAreas();
   }
+  // ---- per-area overrides: the SSH tabs, the session manager and the PowerShell/Claude panel can each have their own font, size and colors.
+  // settings.areas = { ssh|side|panel: { font, size, fg, bg } }; anything left out follows the app-wide look above. Saved in the config file.
+  const AREAS = { ssh: "SSH sessions", side: "Session manager", panel: "PowerShell / Claude terminal" };
+  const areaOf = a => settings.areas?.[a] || {};
+  const areaTheme = (area, base) => { const a = areaOf(area); return { ...base, ...(a.fg ? { foreground: a.fg, cursor: a.fg } : {}), ...(a.bg ? { background: a.bg, cursorAccent: a.bg } : {}) }; };
+  // A terminal's look: the session's own scheme and font size first, then its area's override, then the app-wide look.
+  function styleArea(term, area, cfg) {
+    const a = areaOf(area), mono = getComputedStyle(document.documentElement).getPropertyValue("--mono");
+    term.options.theme = area === "ssh" ? themeFor(cfg) : areaTheme(area, THEME);
+    term.options.fontFamily = a.font ? `"${a.font}", ${mono}` : mono;
+    const fs = +cfg?.fontSize || +a.size || (area === "ssh" ? +settings.termDefaults?.fontSize : 0) || settings.fontSize || 14;
+    if (fs >= 8 && fs <= 32) term.options.fontSize = fs;
+  }
+  function applyAreas() { // the session manager is plain page content: its own CSS variables, and zoom for the size (its rows use fixed pixel sizes)
+    const a = areaOf("side"), st = $("side").style;
+    for (const [k, v] of [["--text", a.fg], ["--bg1", a.bg]]) v ? st.setProperty(k, v) : st.removeProperty(k);
+    st.fontFamily = a.font ? `"${a.font}", ${DEF_UI}` : "";
+    st.zoom = +a.size >= 8 && +a.size <= 32 ? String(+a.size / look.size) : "";
+  }
+  function areasWindow() {
+    const before = JSON.stringify(settings.areas || {});
+    const draft = JSON.parse(before);
+    const set = (area, k, v) => { const a = (draft[area] ||= {}); if (v) a[k] = v; else delete a[k]; settings.areas = JSON.parse(JSON.stringify(draft)); applyLook(); };
+    const fonts = (id, list) => h("datalist", { id }, ...list.map(f => h("option", { value: f })));
+    const section = area => {
+      const a = draft[area] || {};
+      const font = h("input", { type: "text", value: a.font || "", placeholder: "Same as the app", list: area === "side" ? "arUi" : "arMono" });
+      font.oninput = () => set(area, "font", font.value.trim());
+      const size = h("input", { type: "number", min: "8", max: "32", value: a.size || "", placeholder: "Same" });
+      size.oninput = () => { const n = Math.round(+size.value); set(area, "size", n >= 8 && n <= 32 ? n : ""); };
+      const color = (k, dflt) => {
+        const on = h("input", { type: "checkbox" }), pick = h("input", { type: "color", value: a[k] || dflt });
+        on.checked = !!a[k];
+        const go = () => set(area, k, on.checked ? pick.value : "");
+        on.onchange = go; pick.oninput = () => { on.checked = true; go(); };
+        return h("span", { style: "display:flex;gap:8px;align-items:center" }, on, pick, h("span", { class: "hint" }, "tick to override"));
+      };
+      return [h("b", { class: "wide" }, AREAS[area]),
+        field("Font", font, "", false), field("Font size", size, "8 to 32. Empty follows the app.", false),
+        field("Text color", color("fg", look.text), "", false), field("Background", color("bg", look.bg0), "", false),
+        h("div", { class: "sep" })];
+    };
+    return modal({ // anything but Save puts the old overrides back
+      title: "Fonts and colors for each area",
+      body: h("div", {}, h("p", { class: "hint" }, "Each area can have its own look. Anything you leave empty follows Colors and fonts. A session's own color scheme and font size still win for that session."),
+        h("div", { class: "form" }, ...Object.keys(AREAS).flatMap(section)),
+        fonts("arUi", ["Bahnschrift", "Segoe UI", "Arial", "Verdana", "Tahoma", "Calibri"]), fonts("arMono", ["Cascadia Mono", "Consolas", "Courier New", "Lucida Console", "JetBrains Mono"])),
+      actions: [{ label: "Cancel" }, { label: "Clear all overrides", value: "clear", onClick: () => { settings.areas = {}; applyLook(); saveConfig(); } },
+        { label: "Save", kind: "primary", value: "saved", onClick: () => { settings.areas = JSON.parse(JSON.stringify(draft)); saveConfig(); } }],
+    }).then(v => { if (v !== "saved" && v !== "clear") { settings.areas = JSON.parse(before); applyLook(); } });
+  }
+
   applyLook();
   function lookWindow() {
     const before = { ...look };
@@ -82,6 +135,7 @@
       ["side", layout.sidebar ? "Hide sessions panel" : "Show sessions panel", "", toggleSidebar, "Ctrl+Shift+B"],
       "-",
       ["sliders", "Colors and fonts...", "Change the colors, fonts and text size", lookWindow],
+      ["sliders", "Fonts and colors per area...", "Different font, size and colors for SSH, the session manager and the terminal panel", areasWindow],
       ["sliders", "Terminal shell...", "", shellSettings],
       ["sliders", "Terminal defaults and color schemes...", "Terminal type, font, Backspace and colors for sessions", termDefaultsWindow],
       ["pencil", "Claude's instructions...", "The prompt file, and where it is", promptSettings],

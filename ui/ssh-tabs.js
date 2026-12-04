@@ -2,7 +2,7 @@
 // One of the scripts index.html loads in order; they share one global scope, so the order there matters.
   // ================= SSH tabs =================
   const ssh = new Map(), sshPending = {};
-  let activeSsh = null, mcpUp = false;
+  let activeSsh = null, mcpUp = false, mcpPort = 8765;
   let splitIds = null; // two tab ids shown side by side, or null
   // Moving a tab to a new window: each session has one owner window. The main window remembers which ids it handed off (id -> window label) and
   // ignores them; a moved-tab window only looks at its own ids. A window that does not show a session throws its output away.
@@ -44,7 +44,7 @@
     const el = h("div", { class: "termdiv fixed" });
     el.style.display = "none";
     $("sshwrap").append(el);
-    const t = mkTerm(el, true);
+    const t = mkTerm(el, true); styleArea(t.term, "ssh");
     let snap;
     try { snap = await invoke("ssh_snapshot", { id: info.id }); } catch { t.term.dispose(); el.remove(); return; }
     if (ssh.has(info.id)) { t.term.dispose(); el.remove(); return; }

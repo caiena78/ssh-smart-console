@@ -25,6 +25,7 @@
     sessions = Array.isArray(cfg?.sessions) ? cfg.sessions : [];
     folders = Array.isArray(cfg?.folders) ? cfg.folders.filter(f => typeof f === "string") : [];
     Object.assign(settings, cfg?.settings || {});
+    applyLook(); // the per-area fonts and colors live in the config file
     cfgRev = cfg?.rev || 0;
     // Once: "Your shell" was the old default and is what every existing config.json holds, so it would never pick up the new default.
     if (!WEB && !configBroken && !settings.startupMigrated) {

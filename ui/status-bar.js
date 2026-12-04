@@ -30,18 +30,18 @@
       title: vaultState.unlocked ? "Click to lock the vault" : vaultState.exists ? "Click to unlock the vault" : "Create a vault for your logins",
     }, ic(vaultState.unlocked ? "unlock" : "lock"), vaultState.unlocked ? "Vault unlocked" : vaultState.exists ? "Vault locked" : "No vault"));
     bar.append(h("span", { class: "div" }));
-    bar.append(h("span", { class: "it", title: "The local server AI tools connect to" }, led(mcpUp ? "ok" : "down"), mcpUp ? "AI server ready on :8765" : "AI server not running"));
+    bar.append(h("span", { class: "it", title: "The local server AI tools connect to" }, led(mcpUp ? "ok" : "down"), mcpUp ? "AI server ready on :" + mcpPort : "AI server not running"));
     bar.append(h("span", { class: "div" }));
     bar.append(h("button", { class: "it", title: "How the AI uses your sessions, and shortcuts", onclick: help }, ic("help"), "Help"));
   }
-  const pollMcp = async () => { try { mcpUp = await invoke("mcp_status"); } catch { mcpUp = false; } updateStatus(); };
+  const pollMcp = async () => { try { mcpPort = await invoke("mcp_status"); mcpUp = mcpPort > 0; } catch { mcpUp = false; } updateStatus(); };
 
   function help() {
     modal({
       title: "How the AI uses your sessions",
       body: h("div", {},
         h("p", {}, h("b", {}, "Claude. "), "Choose Claude from the terminal menu. It starts connected to this app and is told which sessions exist and how to use them."),
-        h("p", {}, h("b", {}, "Another AI CLI. "), "If it supports MCP, point it at ", h("code", {}, "http://127.0.0.1:8765/mcp"), ". If it can only run shell commands, it can call:"),
+        h("p", {}, h("b", {}, "Another AI CLI. "), "If it supports MCP, point it at ", h("code", {}, `http://127.0.0.1:${mcpPort || 8765}/mcp`), ". If it can only run shell commands, it can call:"),
         h("ul", {}, h("li", {}, h("code", {}, "sshctl sessions")),
                     h("li", {}, h("code", {}, 'sshctl send --session NAME "show version"')),
                     h("li", {}, h("code", {}, "sshctl screen --session NAME"))),

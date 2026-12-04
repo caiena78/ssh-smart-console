@@ -55,7 +55,7 @@
     $("terms").append(el);
     for (const o of terms.values()) o.el.style.display = "none";
     $("termEmpty").hidden = true;
-    const t = mkTerm(el);
+    const t = mkTerm(el); styleArea(t.term, "panel");
     t.fit.fit();
     ptyStarting++;
     try {
@@ -85,7 +85,7 @@
     const el = h("div", { class: "termdiv fixed" });
     el.style.display = "none";
     $("terms").append(el);
-    const t = mkTerm(el, true);
+    const t = mkTerm(el, true); styleArea(t.term, "panel");
     let snap;
     try { snap = await invoke("pty_snapshot", { id: info.id }); } catch { t.term.dispose(); el.remove(); delete termPending[info.id]; return; }
     if (terms.has(info.id)) { t.term.dispose(); el.remove(); return; }

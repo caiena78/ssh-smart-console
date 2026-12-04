@@ -269,8 +269,8 @@ pub fn set_pager(st: State<App>, id: u32, off: String, on: String) {
 }
 
 #[tauri::command]
-pub fn mcp_status(st: State<App>) -> bool {
-    st.mcp_ready.load(Ordering::SeqCst)
+pub fn mcp_status(st: State<App>) -> u16 { // the port the AI server listens on, or 0 when it is not running
+    if st.mcp_ready.load(Ordering::SeqCst) { MCP_PORT.load(Ordering::SeqCst) } else { 0 }
 }
 
 

@@ -32,7 +32,7 @@ pub fn pty_spawn(app: &tauri::AppHandle, st: &App, id: u32, rows: u16, cols: u16
     let mut cmd = shell::build_command(&shell, &command);
     cmd.env("SSH_CLAUDE_PROMPT", prompt_file(app, st)?); // where Claude's instructions are, so an AI can find and edit them
     cmd.env("TERM", "xterm-256color");
-    cmd.env("SSH_CLAUDE_PORT", PORT.to_string());
+    cmd.env("SSH_CLAUDE_PORT", MCP_PORT.load(std::sync::atomic::Ordering::SeqCst).to_string());
     cmd.env("SSH_CLAUDE_TOKEN", token);
     cmd.env("SSH_CLAUDE_MCP", mcp_cfg); // the MCP config path, for launching an AI CLI by hand
     // The chosen start folder, else the home folder (like a normal terminal; never this project's folder).

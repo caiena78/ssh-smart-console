@@ -4,6 +4,9 @@
 import assert from "node:assert/strict";
 import net from "node:net";
 import { spawn } from "node:child_process";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const EXE = process.argv[2] || "src-tauri/target/release/smart-ssh-console.exe", PORT = 9223;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -17,7 +20,7 @@ const dev = net.createServer(c => {
 }).listen(0, "127.0.0.1");
 await new Promise(r => dev.once("listening", r));
 
-const app = spawn(EXE, [], { env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${PORT}` }, stdio: "inherit" });
+const app = spawn(EXE, [], { env: { ...process.env, WEBVIEW2_USER_DATA_FOLDER: mkdtempSync(join(tmpdir(), "smoke-ui-")), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${PORT}` }, stdio: "inherit" });
 const done = code => { app.kill(); dev.close(); process.exit(code); };
 try {
   let page;
@@ -41,6 +44,11 @@ try {
   assert.equal(await js(`connect(${JSON.stringify(cfg)})`), true, "connect failed");
   await until("auto-login to answer the password prompt", "[...ssh.values()].some(s => s.out.includes('WELCOME'))");
   console.log("ok - auto-login");
+
+  // per-area look: an override reaches an open SSH tab (and the session manager), and clearing it puts the app-wide look back
+  assert.equal(await js(`settings.areas = { ssh: { fg: "#ff0000", size: 20 }, side: { bg: "#102030" } }; applyLook(); const x = [...ssh.values()][0]; x.term.options.theme.foreground + x.term.options.fontSize + $("side").style.getPropertyValue("--bg1")`), "#ff000020#102030");
+  assert.notEqual(await js(`settings.areas = {}; applyLook(); [...ssh.values()][0].term.options.theme.foreground`), "#ff0000");
+  console.log("ok - per-area look");
 
   conns[0].destroy(); // the device drops us
   for (let i = 0; conns.length < 2 && i < 100; i++) await sleep(400); // the app dials again after a pause

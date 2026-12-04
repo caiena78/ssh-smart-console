@@ -218,6 +218,8 @@ A session is a saved connection. Its fields:
 
 **View → Terminal defaults and color schemes...** sets those four for every session that does not set its own, and keeps your saved color schemes (a name with background, text and cursor colors; three come built in). A scheme applies to one tab's terminal and survives a change of the app's own colors.
 
+**View → Fonts and colors per area...** gives the SSH tabs, the session manager and the PowerShell/Claude panel each their own font, font size, text color and background. Anything left empty (or an untouched color) follows **Colors and fonts**. For an SSH tab the order is: the session's own color scheme and font size, then the SSH area, then the app-wide look. The settings are kept in `config.json`, so they are there the next time you open the app.
+
 SSH sessions send a keepalive every 30 seconds, so a dead link is noticed and a firewall does not time the session out. Change it in **View > Terminal shell...** (SSH keepalive, in seconds; 0 turns it off). It applies to sessions opened after you save.
 
 **Anti-idle.** In a session's dialog, set an anti-idle string and a number of seconds. When you have typed nothing for that long, the string is sent, so a device does not log you out. `\r` is Enter, `\n` a line feed, `\x00` a null byte, `\\` a backslash. At least 5 seconds.
@@ -1296,7 +1298,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 
 ### Version
 
-The version is **0.4.2** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
+The version is **0.4.3** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
 
 ### Installers for each platform
 

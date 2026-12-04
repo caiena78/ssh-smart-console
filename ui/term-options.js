@@ -14,12 +14,10 @@
   // so changing the app's colors does not wipe a tab's own scheme.
   function themeFor(cfg) {
     const sc = schemes()[termOpt(cfg, "scheme", "")];
-    return sc ? { ...THEME, ...sc } : { ...THEME };
+    return sc ? { ...THEME, ...sc } : areaTheme("ssh", THEME);
   }
   function styleTerm(term, cfg) {
-    term.options.theme = themeFor(cfg);
-    const fs = +termOpt(cfg, "fontSize", 0);
-    if (fs >= 8 && fs <= 32) term.options.fontSize = fs;
+    styleArea(term, "ssh", cfg); // the session's own scheme and size, else the SSH area's override, else the app-wide look
   }
   // Backspace sends DEL (0x7f) from xterm. Some old gear wants Ctrl+H (0x08).
   const backspaceKey = (cfg, data) => (data === "\x7f" && termOpt(cfg, "backspace", "del") === "bs" ? "\x08" : data);

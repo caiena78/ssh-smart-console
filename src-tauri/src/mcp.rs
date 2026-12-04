@@ -495,7 +495,7 @@ fn looks_failed(output: &str) -> bool {
 }
 
 /// `ready` flips to true once the port is bound, so the UI can show whether AI tools can connect.
-pub async fn serve(hub: Arc<Hub>, port: u16, ready: Arc<AtomicBool>) -> std::io::Result<()> {
+pub async fn serve(hub: Arc<Hub>, listener: std::net::TcpListener, ready: Arc<AtomicBool>) -> std::io::Result<()> {
     let app = Router::new()
         .route("/mcp", post(rpc))
         .route("/send", post(send_h))
@@ -504,7 +504,7 @@ pub async fn serve(hub: Arc<Hub>, port: u16, ready: Arc<AtomicBool>) -> std::io:
         .route("/app", post(app_h))
         .layer(middleware::from_fn_with_state(hub.clone(), auth))
         .with_state(hub);
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let listener = tokio::net::TcpListener::from_std(listener)?; // already bound and non-blocking
     ready.store(true, Ordering::SeqCst);
     axum::serve(listener, app).await
 }
@@ -743,10 +743,12 @@ mod tests {
     }
 
     async fn start() -> (Arc<Hub>, u16) {
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let port = l.local_addr().unwrap().port();
         let hub = Arc::new(Hub::new("secret-token".into()));
         let (h, ready) = (hub.clone(), Arc::new(AtomicBool::new(false)));
-        tokio::spawn(async move { serve(h, port, ready).await.unwrap() });
+        tokio::spawn(async move { serve(h, l, ready).await.unwrap() });
         tokio::time::sleep(Duration::from_millis(150)).await;
         (hub, port)
     }

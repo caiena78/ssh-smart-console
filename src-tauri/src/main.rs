@@ -65,7 +65,17 @@ use pty_cmds::*;
 use session_cmds::*;
 use web_backend::*;
 
-const PORT: u16 = 8765;
+const PORT: u16 = 8765; // the port the AI server tries first
+/// The port the AI server really got: PORT, or the next free one when something else holds it (see bind_mcp).
+static MCP_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(PORT);
+
+/// Listen on PORT, or the next free port after it, or any free port: a busy 8765 must not leave the AI without a server.
+fn bind_mcp() -> std::io::Result<std::net::TcpListener> {
+    let l = (PORT..PORT + 20).chain([0]).find_map(|p| std::net::TcpListener::bind(("127.0.0.1", p)).ok()).ok_or_else(|| std::io::Error::other("no free port on 127.0.0.1"))?;
+    l.set_nonblocking(true)?;
+    MCP_PORT.store(l.local_addr()?.port(), std::sync::atomic::Ordering::SeqCst);
+    Ok(l)
+}
 
 // Appended to Claude's system prompt by the "Claude" button (via --append-system-prompt-file).
 const CLAUDE_PROMPT: &str = r#"You are running inside the user's ssh-claude app. The user has one or more live SSH sessions, usually to network devices such as Cisco switches, open as tabs in the app. You are connected to those same sessions through the MCP server named "ssh", which gives you three tools:
@@ -147,7 +157,7 @@ fn emit_all(app: &tauri::AppHandle, event: &str, payload: Value) {
 
 /// The MCP config an AI CLI is started with: where the AI server is and the token that says who is asking.
 fn mcp_config_text(token: &str) -> String {
-    format!(r#"{{"mcpServers":{{"ssh":{{"type":"http","url":"http://127.0.0.1:{PORT}/mcp","headers":{{"Authorization":"Bearer {token}"}}}}}}}}"#)
+    format!(r#"{{"mcpServers":{{"ssh":{{"type":"http","url":"http://127.0.0.1:{}/mcp","headers":{{"Authorization":"Bearer {token}"}}}}}}}}"#, MCP_PORT.load(std::sync::atomic::Ordering::SeqCst))
 }
 
 /// A terminal started from the web gets an AI token and MCP config of its own, tied to that user: their Claude reaches only the sessions
@@ -366,6 +376,7 @@ fn main() {
     OsRng.fill_bytes(&mut raw);
     let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
 
+    let mcp_listener = bind_mcp().map_err(|e| eprintln!("The AI server could not start: {e}")).ok(); // before the config below, which holds the port
     let mcp_cfg = std::env::temp_dir().join("ssh-claude-mcp.json");
     std::fs::write(&mcp_cfg, mcp_config_text(&token)).expect("write mcp config");
     #[cfg(unix)]
@@ -379,8 +390,9 @@ fn main() {
     let (h, mcp_ready) = (hub.clone(), Arc::new(AtomicBool::new(false)));
     let ready = mcp_ready.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = mcp::serve(h, PORT, ready).await {
-            eprintln!("MCP server on port {PORT} failed: {e}"); // most likely another instance is running
+        let Some(l) = mcp_listener else { return };
+        if let Err(e) = mcp::serve(h, l, ready).await {
+            eprintln!("MCP server failed: {e}");
         }
     });
 
@@ -495,4 +507,17 @@ fn main() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod port_tests {
+    #[test]
+    fn a_busy_port_falls_back_to_another() {
+        let _held = std::net::TcpListener::bind(("127.0.0.1", super::PORT)); // may already be taken by something else: also fine
+        let l = super::bind_mcp().unwrap();
+        let p = l.local_addr().unwrap().port();
+        assert_ne!(p, 0);
+        assert_eq!(super::MCP_PORT.load(std::sync::atomic::Ordering::SeqCst), p);
+        if _held.is_ok() { assert_ne!(p, super::PORT, "the busy port is not handed out twice"); }
+    }
 }
