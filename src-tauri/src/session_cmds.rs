@@ -1,6 +1,7 @@
 // The SSH and serial session commands (one tab each), and the list of what is open.
 #![allow(unused_imports)]
 use super::*;
+use base64::Engine as _;
 
 // ---------- SSH sessions (one per tab) ----------
 
@@ -54,7 +55,6 @@ pub async fn ssh_connect(
         let jhost = j["host"].as_str().unwrap_or("").to_string();
         net.jump = Some(ssh::Jump { keys: host_keys(&jhost, jport), host: jhost, port: jport, user: juser, auth: jauth });
     }
-    // shortcut: raw bytes go to the UI as a JSON number array; fine for a PoC, switch to a binary channel if slow.
     let s = ssh::Session::connect(
         &host, port, &user, auth, rows, cols, keys, net,
         feeder(a1, logs, id),
@@ -120,7 +120,7 @@ pub fn start_log(st: &App, id: u32, o: &log::Opts, name: &str, host: &str) -> Re
 /// The data callback for a session: sends it to the window and, if the session is being logged, to its file.
 pub fn feeder(app: tauri::AppHandle, logs: Arc<Mutex<HashMap<u32, log::Logger>>>, id: u32) -> impl Fn(&[u8]) + Send + 'static {
     move |d: &[u8]| {
-        emit_all(&app, "ssh-data", json!({"id": id, "data": d}));
+        emit_all(&app, "ssh-data", json!({"id": id, "data": base64::engine::general_purpose::STANDARD.encode(d)})); // base64: far smaller than a JSON number list
         let mut g = logs.lock().unwrap();
         if let Some(l) = g.get_mut(&id) {
             if let Err(e) = l.write(d) { // disk full, drive gone: stop logging and say so, the session itself carries on

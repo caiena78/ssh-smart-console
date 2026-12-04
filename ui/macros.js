@@ -66,11 +66,11 @@
   // One command per line:  text = type it and press Enter  ·  @send text = type it without Enter  ·  @ctrl c = a control key
   //   @wait text [30s] = wait for it to appear in the output (default 30 s; stops the script on timeout)  ·  @sleep 500 = pause (ms)  ·  # comment
   // {{username}} and {{password}} type the session's saved vault login; the secret goes from the app to the device and never into this window.
-  function waitFor(s, needle, ms) {
+  function waitFor(s, needle, ms, run) { // `run.mark` is this script's own "waited until here"; scripts on one session must not share it
     needle = needle.toLowerCase();
-    if (since(s, s.waitMark ?? s.outTotal).toLowerCase().includes(needle)) { s.waitMark = s.outTotal; return Promise.resolve(true); }
+    if (since(s, run.mark).toLowerCase().includes(needle)) { run.mark = s.outTotal; return Promise.resolve(true); }
     return new Promise(res => {
-      const w = { needle, mark: s.waitMark ?? s.outTotal, done: ok => { clearTimeout(t); if (ok) s.waitMark = s.outTotal; res(ok); } };
+      const w = { needle, mark: run.mark, done: ok => { clearTimeout(t); if (ok) run.mark = s.outTotal; res(ok); } };
       const t = setTimeout(() => { s.waiters.splice(s.waiters.indexOf(w), 1); res(false); }, ms);
       s.waiters.push(w);
     });
@@ -86,7 +86,7 @@
   }
   async function runScript(s, script) {
     if (!s.waiters) { toast(`${s.name} cannot run scripts from this window.`, "error"); return false; }
-    s.waitMark = s.outTotal; // output from before the script started is not waited for
+    const run = { mark: s.outTotal }; // output from before the script started is not waited for
     try {
       for (const raw of String(script).split("\n")) {
         const t = raw.trim();
@@ -94,7 +94,7 @@
         if (s.closed) throw new Error(`${s.name} disconnected.`);
         let m;
         if ((m = /^@wait\s+(.+?)(?:\s+(\d+)s)?$/i.exec(t))) {
-          if (!(await waitFor(s, m[1], (+m[2] || 30) * 1000))) throw new Error(`Gave up waiting for "${m[1]}" in ${s.name}.`);
+          if (!(await waitFor(s, m[1], (+m[2] || 30) * 1000, run))) throw new Error(`Gave up waiting for "${m[1]}" in ${s.name}.`);
         } else if ((m = /^@sleep\s+(\d+)$/i.exec(t))) await pause(Math.min(+m[1], 60000));
         else if ((m = /^@ctrl\s+([a-z])$/i.exec(t))) await invoke("ssh_write", { id: s.id, data: String.fromCharCode(m[1].toUpperCase().charCodeAt(0) - 64) });
         else if (/^@send\s/i.test(t)) await typeText(s, t.slice(6));

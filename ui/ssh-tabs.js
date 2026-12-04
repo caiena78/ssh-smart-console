@@ -13,7 +13,7 @@
   listen("tabs-returned", e => { for (const [id, l] of [...handedOff]) if (l === e.payload.label) handedOff.delete(id); wantReconcile(); }); // that window closed: its tabs come back as joined tabs
   listen("ssh-data", e => {
     if (foreign(e.payload.id)) return;
-    const bytes = new Uint8Array(e.payload.data);
+    const bytes = Uint8Array.from(atob(e.payload.data), c => c.charCodeAt(0)); // base64 from the app
     tapOutput(e.payload.id, bytes); // auto-login rules and scripts read the plain output; the terminal gets the colored one
     route(ssh, sshPending, e.payload.id, highlight(e.payload.id, bytes));
   });
@@ -260,8 +260,8 @@
       if (idleMs && idleStr) {
         const tm = setInterval(() => {
           const s = ssh.get(r.id);
-          if (!s) return clearInterval(tm);
-          if (!s.closed && Date.now() - lastKey >= idleMs) { lastKey = Date.now(); quiet(invoke("ssh_write", { id: r.id, data: idleStr })); }
+          if (!s || s.closed) return clearInterval(tm);
+          if (Date.now() - lastKey >= idleMs) { lastKey = Date.now(); quiet(invoke("ssh_write", { id: r.id, data: idleStr })); }
         }, 1000);
       }
       watchPaste(el, r.id, t.term);
