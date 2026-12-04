@@ -50,6 +50,12 @@ try {
   assert.notEqual(await js(`settings.areas = {}; applyLook(); [...ssh.values()][0].term.options.theme.foreground`), "#ff0000");
   console.log("ok - per-area look");
 
+  // right-clicking a command library button offers Edit and Delete (nothing is saved here: the real config stays as it is)
+  assert.equal(await js(`const keep = settings.library; settings.library = [{ name: "smoke-btn", script: "show clock", button: true }]; renderCmdBar();
+    $("cmdbar").querySelector("button").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 50, clientY: 50 }));
+    const t = $("menu").textContent; settings.library = keep; renderCmdBar(); $("menu").hidden = true; /Edit/.test(t) && /Delete/.test(t)`), true);
+  console.log("ok - library button menu");
+
   conns[0].destroy(); // the device drops us
   for (let i = 0; conns.length < 2 && i < 100; i++) await sleep(400); // the app dials again after a pause
   assert.equal(conns.length, 2, "the app never reconnected");

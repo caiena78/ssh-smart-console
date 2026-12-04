@@ -136,7 +136,37 @@
     bar.textContent = "";
     const items = library().filter(e => e.button && e.name);
     bar.hidden = !items.length || (WEB && !can("operator"));
-    for (const e of items) bar.append(h("button", { class: "btn small", title: e.script, onclick: () => runLibrary(e) }, e.name));
+    for (const e of items) bar.append(h("button", { class: "btn small", title: e.script, onclick: () => runLibrary(e), oncontextmenu: ev => { ev.preventDefault(); libraryButtonMenu(e, ev); } }, e.name));
+  }
+  // Right-click a button under the tabs: change that entry or remove it, without opening the whole library.
+  function libraryButtonMenu(entry, ev) {
+    openMenu(null, [
+      ["pencil", "Edit...", "", () => editLibraryEntry(entry)],
+      ["trash", "Delete", "", () => deleteLibraryEntry(entry)],
+    ], true, { x: ev.clientX, y: ev.clientY });
+  }
+  async function editLibraryEntry(entry) {
+    const name = h("input", { type: "text", value: entry.name || "" }), script = h("textarea", { rows: 6 });
+    script.value = entry.script || "";
+    const btnBox = h("input", { type: "checkbox" });
+    btnBox.checked = !!entry.button;
+    await modal({
+      title: "Edit command library entry",
+      body: h("div", { class: "form" }, field("Name", name, "", true),
+        field("Commands", script, "One per line. @wait text, @sleep ms, @send text (no Enter), @ctrl c, {{username}}, {{password}}, # comment.", true),
+        h("label", { class: "check wide" }, btnBox, h("span", {}, "Show as a button under the tabs"))),
+      actions: [{ label: "Cancel" }, { label: "Save", kind: "primary", onClick: () => {
+        if (!name.value.trim() || !script.value.trim()) { toast("An entry needs a name and commands.", "error"); return false; }
+        Object.assign(entry, { name: name.value.trim(), script: script.value, button: btnBox.checked });
+        saveConfig(); renderCmdBar();
+      } }],
+    });
+  }
+  async function deleteLibraryEntry(entry) {
+    if (!(await modal({ title: "Delete this library entry?", body: h("p", {}, `"${entry.name}" will be removed from the command library and from the buttons under the tabs.`),
+      actions: [{ label: "Keep it" }, { label: "Delete", kind: "danger", value: true }] }))) return;
+    settings.library = library().filter(e => e !== entry);
+    saveConfig(); renderCmdBar();
   }
   async function libraryWindow() {
     const list = library().map(e => ({ ...e })); // edited as a copy, saved with Save
