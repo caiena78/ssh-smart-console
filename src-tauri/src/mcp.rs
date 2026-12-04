@@ -355,26 +355,109 @@ Files are plain names in that one folder (no sub-folders). A file the device wri
             }
             cmds = after;
         }
-        // The pager is only managed around read-only commands. Changes (and configuration mode, where "terminal length" is invalid) get none.
-        let all_read = cmds.iter().all(|c| policy::is_read_only(c));
-        let (poff, pon) = if all_read { (off, on) } else { (String::new(), String::new()) };
-        let mut out = note;
-        for (i, c) in cmds.iter().enumerate() {
-            // A change can sit silent while the device works (copy run start, write memory): wait for the prompt, for up to a minute at least.
-            let sent = if all_read { session.run(c, &poff, &pon, Duration::from_millis(max_wait_ms)).await }
-                       else { session.run_patient(c, &poff, &pon, Duration::from_millis(max_wait_ms.max(60_000))).await };
-            let r = sent.map_err(|e| format!("{out}Stopped at line {} of {} ({c}): {e}", i + 1, cmds.len()))?;
-            out.push_str(&r);
-            if !r.ends_with('\n') {
-                out.push('\n');
+        exec_cmds(&session, off, on, &cmds, max_wait_ms, note).await
+    }
+
+    /// The same commands to several sessions at once. ONE box for all of them: the user sees which sessions, can untick some, and edit the
+    /// commands. Nothing is sent before that, whatever the policy says about the lines (a block still refuses the whole thing).
+    pub async fn run_many(&self, names: Vec<String>, commands: Vec<String>, max_wait_ms: u64) -> Result<String, String> {
+        if commands.iter().any(|c| c.contains("{{secret:")) {
+            return Err("These commands contain {{secret:...}} placeholders. Call app_control propose_commands instead.".into());
+        }
+        let targets = self.targets(&names)?;
+        let (cmds, skipped) = clean_batch(&commands.join("
+"));
+        if cmds.is_empty() {
+            return Err("There is nothing to send. The app turns the pager off and on by itself, so terminal length, width and pager commands are left out.".into());
+        }
+        let all_names = targets.iter().map(|t| t.2.clone()).collect::<Vec<_>>();
+        let engine = self.policy();
+        let verdict = engine.evaluate_set(&cmds, Source::Ai);
+        if verdict.action == Action::Block {
+            return Err(self.scrub(self.blocked(&engine, &verdict, &all_names.join(", "))));
+        }
+        let joined = cmds.join("
+");
+        let reasons: Vec<Value> = verdict.items.iter().filter(|i| i.verdict.action == Action::Confirm)
+            .map(|i| json!({"line": i.line, "why": engine.describe(&i.verdict), "rule": i.verdict.rule})).collect();
+        let reply = self.bridge.ask("review_command", json!({"session": all_names.join(", "), "sessions": all_names, "command": joined, "count": cmds.len(), "skipped": skipped, "reasons": reasons}), Duration::from_secs(200)).await;
+        let chosen: Vec<String> = reply.as_ref().ok().and_then(|v| v["sessions"].as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+        let (text, edited) = review_outcome(reply, &joined)?;
+        let (after, _) = clean_batch(&text);
+        if after.is_empty() {
+            return Err("The user cleared the commands, so nothing was sent.".into());
+        }
+        let again = engine.evaluate_set(&after, Source::Ai);
+        if again.action == Action::Block {
+            return Err(self.scrub(self.blocked(&engine, &again, &all_names.join(", "))));
+        }
+        let targets: Vec<_> = targets.into_iter().filter(|t| chosen.iter().any(|c| c.eq_ignore_ascii_case(&t.2))).collect();
+        if targets.is_empty() {
+            return Err("The user unticked every session, so nothing was sent.".into());
+        }
+        let mut out = format!("[Sent to {} of {} session{} the user approved: {}.]
+", targets.len(), all_names.len(), if all_names.len() == 1 { "" } else { "s" }, targets.iter().map(|t| t.2.as_str()).collect::<Vec<_>>().join(", "));
+        if edited {
+            out.push_str(&format!("[The user edited the commands before sending. What actually ran:
+{}]
+", after.join("
+")));
+        }
+        for (session, (off, on), name) in targets { // one after another, so the output of each is clearly its own
+            out.push_str(&format!("=== {name} ===
+"));
+            match exec_cmds(&session, off, on, &after, max_wait_ms, String::new()).await {
+                Ok(o) => out.push_str(&o),
+                Err(e) => out.push_str(&format!("{e}
+")),
             }
-            if !all_read && looks_failed(&r) && i + 1 < cmds.len() {
-                out.push_str(&format!("[Stopped after line {} of {}: the device rejected it, so the other {} line{} not sent.]\n", i + 1, cmds.len(), cmds.len() - i - 1, if cmds.len() - i - 1 == 1 { " was" } else { "s were" }));
-                break;
+        }
+        Ok(self.scrub(out))
+    }
+
+    /// "all", or a list of session names, as the sessions to use (connected ones only for "all").
+    fn targets(&self, names: &[String]) -> Result<Vec<(Arc<Session>, (String, String), String)>, String> {
+        let mut out: Vec<(Arc<Session>, (String, String), String)> = vec![];
+        if names.iter().any(|n| n.trim().eq_ignore_ascii_case("all")) {
+            let v = self.sessions.lock().unwrap();
+            out = v.iter().filter(|e| self.scope.visible_now(Kind::Ssh, e.id) && !e.session.is_closed()).map(|e| (e.session.clone(), e.pager.clone(), e.name.clone())).collect();
+        } else {
+            for n in names {
+                let t = self.resolve(Some(n))?;
+                if !out.iter().any(|o| o.2 == t.2) {
+                    out.push(t);
+                }
             }
+        }
+        if out.is_empty() {
+            return Err("no connected SSH session to send to: ask the user to connect first".into());
         }
         Ok(out)
     }
+}
+
+/// Run the commands in one session, in order, and return what they printed (after `note`).
+async fn exec_cmds(session: &Session, off: String, on: String, cmds: &[String], max_wait_ms: u64, note: String) -> Result<String, String> {
+    // The pager is only managed around read-only commands. Changes (and configuration mode, where "terminal length" is invalid) get none.
+    let all_read = cmds.iter().all(|c| policy::is_read_only(c));
+    let (poff, pon) = if all_read { (off, on) } else { (String::new(), String::new()) };
+    let mut out = note;
+    for (i, c) in cmds.iter().enumerate() {
+        // A change can sit silent while the device works (copy run start, write memory): wait for the prompt, for up to a minute at least.
+        let sent = if all_read { session.run(c, &poff, &pon, Duration::from_millis(max_wait_ms)).await }
+                   else { session.run_patient(c, &poff, &pon, Duration::from_millis(max_wait_ms.max(60_000))).await };
+        let r = sent.map_err(|e| format!("{out}Stopped at line {} of {} ({c}): {e}", i + 1, cmds.len()))?;
+        out.push_str(&r);
+        if !r.ends_with('\n') {
+            out.push('\n');
+        }
+        if !all_read && looks_failed(&r) && i + 1 < cmds.len() {
+            out.push_str(&format!("[Stopped after line {} of {}: the device rejected it, so the other {} line{} not sent.]\n", i + 1, cmds.len(), cmds.len() - i - 1, if cmds.len() - i - 1 == 1 { " was" } else { "s were" }));
+            break;
+        }
+    }
+    Ok(out)
+
 }
 
 /// The app turns the pager off and on itself, and "terminal length 0" is invalid inside configuration mode, so these are never sent.
@@ -478,6 +561,7 @@ fn tools() -> Value {
          "inputSchema": {"type": "object", "properties": {
              "commands": {"type": "array", "items": {"type": "string"}, "description": "The commands, one per element, in order"},
              "session": session,
+             "sessions": {"type": "array", "items": {"type": "string"}, "description": "To send the SAME commands to several sessions, list their names, or [\"all\"] for every connected session, instead of 'session'. The user gets ONE box listing those sessions (they can untick some) and the commands, so never loop over sessions yourself. The result is grouped per session."},
              "max_wait_ms": {"type": "integer", "description": "Max time to wait for each command (default 10000)"}},
            "required": ["commands"]}},
         {"name": "ssh_read_screen",
@@ -512,6 +596,8 @@ async fn call(h: &Hub, p: &Value) -> Value {
             None => Err("missing 'text'".into()),
         },
         Some("ssh_send_commands") => match a["commands"].as_array() {
+            Some(list) if !list.is_empty() && list.iter().all(|c| c.is_string()) && a["sessions"].as_array().is_some_and(|s| !s.is_empty()) =>
+                h.run_many(a["sessions"].as_array().unwrap().iter().filter_map(|c| c.as_str().map(String::from)).collect(), list.iter().filter_map(|c| c.as_str().map(String::from)).collect(), a["max_wait_ms"].as_u64().unwrap_or(10_000)).await,
             Some(list) if !list.is_empty() && list.iter().all(|c| c.is_string()) =>
                 h.run_batch(which, list.iter().filter_map(|c| c.as_str().map(String::from)).collect(), a["max_wait_ms"].as_u64().unwrap_or(10_000)).await,
             _ => Err("'commands' must be a non-empty list of strings".into()),
@@ -739,6 +825,7 @@ mod tests {
         let t = tools();
         let c = t.as_array().unwrap().iter().find(|x| x["name"] == "ssh_send_commands").unwrap();
         assert_eq!(c["inputSchema"]["required"][0], "commands");
+        assert_eq!(c["inputSchema"]["properties"]["sessions"]["type"], "array", "one call can name several sessions, so there is one box");
     }
 
     #[test]

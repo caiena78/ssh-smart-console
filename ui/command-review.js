@@ -8,16 +8,19 @@
       if (left < 10000) return appReply(id, false, "The user did not respond in time, so nothing was sent.");
       let timedOut = false;
       const timer = setTimeout(() => { timedOut = true; document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); }, left);
+      const many = Array.isArray(args.sessions) && args.sessions.length > 1; // the same commands for several sessions: one box, a tick for each
+      const ticks = many ? args.sessions.map(n => { const c = h("input", { type: "checkbox" }); c.checked = true; return [n, c]; }) : [];
       const text = await textBox({
-        title: "Review before sending",
-        intro: `An AI tool wants to run ${args.count > 1 ? "these " + args.count + " commands, in order," : "this"} on ${args.session}. Change anything you need to; lines the policy blocks are refused even if you type them here. Nothing is sent until you press Send.${args.skipped ? " Terminal length/width lines were left out, because the app handles paging." : ""} It expires in ${Math.round(left / 1000)} seconds.`,
-        text: String(args.command ?? ""), okLabel: "Send to device",
-        extras: (args.reasons && args.reasons.length) ? h("div", { class: "hint", style: "margin-top:8px" }, h("b", {}, "Why you are asked:"),
+        title: many ? "Review before sending to several sessions" : "Review before sending",
+        intro: many ? `An AI tool wants to send ${args.count > 1 ? "these " + args.count + " commands, in order," : "this command"} to ${args.sessions.length} open sessions. Untick any session that should not get them, and change anything you need to; lines the policy blocks are refused even if you type them here. Nothing is sent until you press Send.` : `An AI tool wants to run ${args.count > 1 ? "these " + args.count + " commands, in order," : "this"} on ${args.session}. Change anything you need to; lines the policy blocks are refused even if you type them here. Nothing is sent until you press Send.${args.skipped ? " Terminal length/width lines were left out, because the app handles paging." : ""} It expires in ${Math.round(left / 1000)} seconds.`,
+        text: String(args.command ?? ""), okLabel: many ? "Send to ticked sessions" : "Send to device",
+        extras: many ? h("div", {}, h("b", {}, "Send to:"), h("div", { class: "asklist" }, ...ticks.map(([n, c]) => h("label", { class: "check wide" }, c, h("span", {}, n)))),
+          ...(args.reasons && args.reasons.length ? [h("div", { class: "hint", style: "margin-top:8px" }, h("b", {}, "Why you are asked:"), h("ul", { class: "asklist" }, ...args.reasons.map(r => h("li", {}, h("code", {}, r.line), " — " + r.why))))] : [])) : (args.reasons && args.reasons.length) ? h("div", { class: "hint", style: "margin-top:8px" }, h("b", {}, "Why you are asked:"),
           h("ul", { class: "asklist" }, ...args.reasons.map(r => h("li", {}, h("code", {}, r.line), " — " + r.why)))) : null,
       });
       clearTimeout(timer);
       if (text === null && timedOut) return appReply(id, false, "The user did not respond in time, so nothing was sent.");
-      appReply(id, true, text === null ? { send: false } : { send: true, text });
+      appReply(id, true, text === null ? { send: false } : { send: true, text, sessions: many ? ticks.filter(([, c]) => c.checked).map(([n]) => n) : undefined });
     }).catch(() => {});
   }
 
