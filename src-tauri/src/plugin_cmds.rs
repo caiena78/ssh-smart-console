@@ -41,7 +41,7 @@ pub async fn plugin_run(app: tauri::AppHandle, st: State<'_, App>, name: String,
             (Some("netbox"), Some(c)) => netbox::fetch_entry(c, e),
             (Some("vault"), _) => {
                 let path = e["path"].as_str().unwrap_or("");
-                Ok(secrets::shape(&secret_doc(&hc, &vault, &kv, path)?.0, path, e))
+                Ok(secrets::shape(&secret_doc(&hc, &vault, &kv, path)?.0, path, e, &secret_cmds::vault_secret_fields(&vault, path)))
             }
             (Some(other), _) => Err(format!("unknown source {other:?}. The ones that exist are \"netbox\" and \"vault\".")),
             _ => Err("no source".into()),

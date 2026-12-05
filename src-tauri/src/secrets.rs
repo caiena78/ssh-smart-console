@@ -33,19 +33,19 @@ fn matches_any(pats: &[String], path: &str) -> bool {
     pats.iter().any(|p| seg_match(p, path))
 }
 
-fn walk(v: &Value, path: &str, at: &str, plain: &[String], secret: &[String]) -> Option<Value> {
+fn walk(v: &Value, path: &str, at: &str, plain: &[String], secret: &[String], force: &[String]) -> Option<Value> {
     let child = |k: &str| if path.is_empty() { k.to_string() } else { format!("{path}.{k}") };
     match v {
         Value::Object(o) => {
-            let out: Map<String, Value> = o.iter().filter_map(|(k, x)| walk(x, &child(k), at, plain, secret).map(|r| (k.clone(), r))).collect();
+            let out: Map<String, Value> = o.iter().filter_map(|(k, x)| walk(x, &child(k), at, plain, secret, force).map(|r| (k.clone(), r))).collect();
             (!out.is_empty()).then(|| Value::Object(out))
         }
         Value::Array(a) => {
-            let items: Vec<Option<Value>> = a.iter().enumerate().map(|(i, x)| walk(x, &child(&i.to_string()), at, plain, secret)).collect();
+            let items: Vec<Option<Value>> = a.iter().enumerate().map(|(i, x)| walk(x, &child(&i.to_string()), at, plain, secret, force)).collect();
             // a dropped item stays as null, so the indexes in the placeholders still point at the right entries
             items.iter().any(|x| x.is_some()).then(|| Value::Array(items.into_iter().map(|x| x.unwrap_or(Value::Null)).collect()))
         }
-        leaf if matches_any(secret, path) => { let _ = leaf; Some(Value::String(reference(at, path))) } // secret wins if a field is listed twice
+        leaf if matches_any(secret, path) || (matches_any(force, path) && matches_any(plain, path)) => { let _ = leaf; Some(Value::String(reference(at, path))) } // secret wins if a field is listed twice
         leaf if matches_any(plain, path) => Some(leaf.clone()),
         _ => None,
     }
@@ -57,8 +57,9 @@ fn strings(v: &Value) -> Vec<String> {
 
 /// What a plugin gets for a "vault" data request: the secret at `path`, trimmed to the fields the manifest lists. "plain" fields
 /// come as real values (names, protocols); "secret" fields come as placeholders. Everything not listed is left out entirely.
-pub fn shape(doc: &Value, path: &str, entry: &Value) -> Value {
-    walk(doc, "", path, &strings(&entry["plain"]), &strings(&entry["secret"])).unwrap_or_else(|| json!({}))
+/// `vault_secret`: fields the local vault marks secret; they become placeholders even if the manifest lists them plain.
+pub fn shape(doc: &Value, path: &str, entry: &Value, vault_secret: &[String]) -> Value {
+    walk(doc, "", path, &strings(&entry["plain"]), &strings(&entry["secret"]), vault_secret).unwrap_or_else(|| json!({}))
 }
 
 pub struct Ref {
@@ -229,19 +230,28 @@ mod tests {
 
     #[test]
     fn a_plugin_gets_placeholders_for_secrets_values_for_plain_fields_and_nothing_else() {
-        let got = shape(&doc(), "team/service", &entry());
+        let got = shape(&doc(), "team/service", &entry(), &[]);
         assert_eq!(got["service"]["acl"]["name"], "ALLOWED");
         assert_eq!(got["service"]["users"][1]["username"], "u1");
         assert_eq!(got["service"]["users"][1]["auth_pass"], "{{secret:team/service#service.users.1.auth_pass}}");
         assert!(got["service"].get("views").is_none() && got["service"].get("extra").is_none(), "unlisted fields are not even shown");
         assert!(!got.to_string().contains("A0") && !got.to_string().contains("P1"), "no secret value anywhere");
-        assert_eq!(shape(&doc(), "p", &json!({})), json!({}), "no listed fields, nothing");
+        assert_eq!(shape(&doc(), "p", &json!({}), &[]), json!({}), "no listed fields, nothing");
         // a field listed both ways is a secret
-        let both = shape(&json!({"k": "v"}), "p", &json!({"plain": ["k"], "secret": ["k"]}));
+        let both = shape(&json!({"k": "v"}), "p", &json!({"plain": ["k"], "secret": ["k"]}), &[]);
         assert_eq!(both["k"], "{{secret:p#k}}");
         // an unlisted array item stays null so the indexes in the placeholders stay right
-        let arr = shape(&json!({"l": [{"a": 1}, {"b": 2, "a": 3}]}), "p", &json!({"plain": ["l.1.a"]}));
+        let arr = shape(&json!({"l": [{"a": 1}, {"b": 2, "a": 3}]}), "p", &json!({"plain": ["l.1.a"]}), &[]);
         assert_eq!(arr, json!({"l": [null, {"a": 3}]}));
+    }
+
+    #[test]
+    fn the_vault_secret_flag_beats_a_manifest_that_says_plain_but_adds_nothing_unrequested() {
+        let d = json!({"user": "u", "pass": "P", "other": "O"});
+        let got = shape(&d, "p", &json!({"plain": ["user", "pass"]}), &s(&["pass", "other"]));
+        assert_eq!(got["user"], "u");
+        assert_eq!(got["pass"], "{{secret:p#pass}}", "flagged in the vault: never plain");
+        assert!(got.get("other").is_none(), "not requested by the manifest: still left out");
     }
 
     #[test]

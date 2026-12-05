@@ -119,7 +119,7 @@ pub async fn web_dispatch(app: tauri::AppHandle, cmd: &str, a: Value, role: web:
         "hc_logout" => jv(hc_logout(st).await?),
         "secret_resolve" => { let (allowed, kv) = hc_from_config(&config_load(app.clone())?); secret_resolve(st, arg!(a, "text"), allowed, kv).await } // never the caller's own list: an operator could name any path
         "secret_list" => secret_list(st),
-        "secret_set" => jv(secret_set(st, arg!(a, "path"), arg!(a, "json"))?),
+        "secret_set" => jv(secret_set(st, arg!(a, "path"), arg!(a, "json"), arg!(a, "secret"))?),
         "secret_delete" => jv(secret_delete(st, arg!(a, "path"))?),
         "secret_sync" => jv(secret_sync(st, arg!(a, "kv"), arg!(a, "paths")).await?),
         "secret_layout" => secret_layout(st, arg!(a, "kv"), arg!(a, "paths")).await,

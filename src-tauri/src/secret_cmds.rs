@@ -9,6 +9,13 @@ pub fn secret_doc(hc: &Mutex<Option<hashicorp::HcSession>>, vault: &Mutex<Option
     if !secrets::valid_path(path) {
         return Err(format!("{path:?} is not a valid secret path."));
     }
+    // a variable typed into the local vault is the user's own value: HashiCorp does not shadow it
+    if let Some(v) = vault.lock().unwrap().as_ref() {
+        if let Some(x) = v.content.variables.iter().find(|x| x.path == path && x.synced == "manual") {
+            return Ok((serde_json::from_str(&x.data).map_err(|e| format!("The local copy of {path} is damaged: {e}"))?,
+                       secrets::Source { path: path.into(), from: "local".into(), synced: x.synced.clone() }));
+        }
+    }
     let session = hc.lock().unwrap().as_ref().filter(|s| s.valid()).cloned();
     // the chain: HashiCorp (built in), then the helper programs in <settings>/providers in name order, then the local vault copy below
     let mut chain = vec![provider::hashicorp(session, kv)];
@@ -27,6 +34,11 @@ pub fn secret_doc(hc: &Mutex<Option<hashicorp::HcSession>>, vault: &Mutex<Option
             None => Err(format!("{why} The local vault has no copy of {path}.")),
         },
     }
+}
+
+/// The field patterns the local vault marks secret for `path` (empty if locked or none).
+pub fn vault_secret_fields(vault: &Mutex<Option<vault::Unlocked>>, path: &str) -> Vec<String> {
+    vault.lock().unwrap().as_ref().and_then(|v| v.content.variables.iter().find(|x| x.path == path).map(|x| x.secret.clone())).unwrap_or_default()
 }
 
 /// Non-secret defaults for the settings window, from the environment.
@@ -92,13 +104,17 @@ pub async fn secret_resolve(st: State<'_, App>, text: String, allowed: Vec<Strin
 pub fn secret_list(st: State<App>) -> Result<Value, String> {
     with_vault(&st, |v| Ok(Value::Array(v.content.variables.iter().map(|x| {
         let keys: Vec<String> = serde_json::from_str::<Value>(&x.data).ok().and_then(|d| d.as_object().map(|o| o.keys().cloned().collect())).unwrap_or_default();
-        json!({"path": x.path, "keys": keys, "synced": x.synced})
+        json!({"path": x.path, "keys": keys, "synced": x.synced, "secret": x.secret})
     }).collect())))
 }
 
 /// Add or replace a local copy from JSON typed in by the user.
 #[tauri::command]
-pub fn secret_set(st: State<App>, path: String, json: String) -> Result<(), String> {
+pub fn secret_set(st: State<App>, path: String, json: String, secret: Option<Vec<String>>) -> Result<(), String> {
+    let secret: Vec<String> = secret.unwrap_or_default().into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    if secret.iter().any(|s| s.len() > 200 || !s.chars().all(|c| c.is_ascii_alphanumeric() || "_.-*".contains(c))) {
+        return Err("A secret field pattern may use letters, digits and _ . - *, for example *.users.*.auth_pass.".into());
+    }
     let path = path.trim().to_string();
     if !secrets::valid_path(&path) {
         return Err("The path may use letters, digits and _ . - with / between parts, for example team/service.".into());
@@ -107,7 +123,7 @@ pub fn secret_set(st: State<App>, path: String, json: String) -> Result<(), Stri
         return Err("The contents must be one JSON object, such as {\"users\": [...]}.".into());
     }
     with_vault(&st, |v| {
-        let item = vault::Variable { path: path.clone(), data: json.clone(), synced: "manual".into() };
+        let item = vault::Variable { path: path.clone(), data: json.clone(), synced: "manual".into(), secret: secret.clone() };
         match v.content.variables.iter_mut().find(|x| x.path == path) { Some(x) => *x = item, None => v.content.variables.push(item) }
         v.save()
     })
@@ -135,14 +151,19 @@ pub async fn secret_sync(st: State<'_, App>, kv: String, paths: Vec<String>) -> 
         paths.iter().map(|p| hashicorp::kv_read(&s, &kv, p).map(|d| (p.clone(), d))).collect::<Result<Vec<_>, String>>()
     }).await.map_err(|e| e.to_string())??;
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+    let mut copied = 0;
     with_vault(&st, |v| {
         for (p, d) in &docs {
-            let item = vault::Variable { path: p.clone(), data: d.to_string(), synced: now.clone() };
-            match v.content.variables.iter_mut().find(|x| &x.path == p) { Some(x) => *x = item, None => v.content.variables.push(item) }
+            let old = v.content.variables.iter_mut().find(|x| &x.path == p);
+            if old.as_ref().is_some_and(|x| x.synced == "manual") { continue; } // never overwrite what the user typed in
+            copied += 1;
+            match old { Some(x) => { x.data = d.to_string(); x.synced = now.clone(); } // keeps the vault's secret flags
+                        None => v.content.variables.push(vault::Variable { path: p.clone(), data: d.to_string(), synced: now.clone(), secret: vec![] }) }
         }
         v.save()
     })?;
-    Ok(format!("Copied {} secret{} into the local vault.", docs.len(), if docs.len() == 1 { "" } else { "s" }))
+    Ok(format!("Copied {copied} secret{} into the local vault; {} you typed in {} left alone.", if copied == 1 { "" } else { "s" },
+        docs.len() - copied, if docs.len() - copied == 1 { "was" } else { "were" }))
 }
 
 /// The layout (names and types, no values) of the secrets at `paths`, for an AI the user has just let look.

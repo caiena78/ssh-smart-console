@@ -65,6 +65,7 @@
   async function variablesWindow() {
     const box = h("div", {});
     const path = h("input", { type: "text", placeholder: "network/snmp" });
+    const secretPats = h("input", { type: "text", placeholder: "password, *.users.*.auth_pass" });
     const json = h("textarea", { class: "revbox", rows: "6", spellcheck: "false", wrap: "off", placeholder: '{"ios_snmp": {"users": [...]}}' });
     const render = async () => {
       box.textContent = "";
@@ -80,7 +81,7 @@
           render();
         };
         box.append(h("div", { style: "display:flex;gap:8px;align-items:center;margin:4px 0" }, h("b", {}, x.path),
-          h("span", { class: "hint", style: "flex:1" }, `${x.keys.join(", ")} · ${x.synced === "manual" ? "typed in" : "copied " + x.synced}`), del));
+          h("span", { class: "hint", style: "flex:1" }, `${x.keys.join(", ")}${x.secret?.length ? " · secret: " + x.secret.join(", ") : ""} · ${x.synced === "manual" ? "typed in" : "copied " + x.synced}`), del));
       }
       const sync = h("button", { class: "btn" }, "Copy the allowed paths from HashiCorp Vault");
       sync.onclick = async () => {
@@ -89,10 +90,10 @@
       };
       const save = h("button", { class: "btn primary" }, "Save this copy");
       save.onclick = async () => {
-        try { await invoke("secret_set", { path: path.value, json: json.value }); path.value = ""; json.value = ""; toast("Saved.", "ok"); } catch (e) { toast(String(e), "error"); }
+        try { await invoke("secret_set", { path: path.value, json: json.value, secret: secretPats.value.split(",") }); path.value = ""; json.value = ""; secretPats.value = ""; toast("Saved.", "ok"); } catch (e) { toast(String(e), "error"); }
         render();
       };
-      box.append(h("div", { style: "margin:10px 0" }, sync), h("p", {}, "Or type one in (a JSON object; it replaces a copy with the same path):"), field("Path", path), json, h("div", { style: "margin-top:6px" }, save));
+      box.append(h("div", { style: "margin:10px 0" }, sync), h("p", {}, "Or type one in (a JSON object; it replaces a copy with the same path):"), field("Path", path), json, field("Secret fields (comma separated; always shown to plugins as placeholders)", secretPats), h("div", { style: "margin-top:6px" }, save));
     };
     render();
     await modal({ title: "Offline copies of secrets", wide: true, body: box, actions: [{ label: "Close" }] });

@@ -73,7 +73,9 @@ pub struct Variable {
     pub path: String,
     pub data: String, // the JSON object, as text
     #[serde(default)]
-    pub synced: String, // when it was copied from HashiCorp Vault; "manual" if typed in
+    pub synced: String, // when it was copied from HashiCorp Vault; "manual" if typed in (a typed-in variable wins over HashiCorp)
+    #[serde(default)]
+    pub secret: Vec<String>, // field patterns ("*.users.*.pass") the vault marks secret; wins over a plugin manifest that says plain
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Zeroize, ZeroizeOnDrop)]
