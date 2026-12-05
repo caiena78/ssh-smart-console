@@ -140,6 +140,7 @@
       ["sliders", "Terminal defaults and color schemes...", "Terminal type, font, Backspace and colors for sessions", termDefaultsWindow],
       ["pencil", "Claude's instructions...", "The prompt file, and where it is", promptSettings],
       ["sliders", "Plugins...", "Build command sets with a plugin", pluginsWindow],
+      ["", "Sync shared plugins", "Download the shared plugins into your plugins folder. Plugins you wrote are not touched", syncPlugins],
       ["", "Neighbor discovery...", "Listen for the CDP/LLDP of the switch you are plugged into", discoveryWindow],
       ["", "TFTP server...", "Copy configs and code to and from devices. Off until you turn it on", tftpWindow],
       "-",

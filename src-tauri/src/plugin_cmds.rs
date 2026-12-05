@@ -87,3 +87,13 @@ pub fn plugin_remove(app: tauri::AppHandle, name: String) -> Result<String, Stri
     plugins::remove(&plugin_dir(&app)?, &name)
 }
 
+
+/// Where the shared plugins come from.
+const SHARED_REPO: &str = "https://github.com/caiena78/ssh-smart-console-plugins.git";
+
+/// Copies the shared plugins into the plugins folder (see plugins::sync_from: the user's own plugins are never touched).
+#[tauri::command]
+pub async fn plugin_sync(app: tauri::AppHandle) -> Result<Value, String> {
+    let (dir, cache) = (plugin_dir(&app)?, config_dir(&app)?.join("plugin-repo"));
+    tauri::async_runtime::spawn_blocking(move || plugins::sync_repo(SHARED_REPO, &cache, &dir)).await.map_err(|e| e.to_string())?
+}

@@ -408,6 +408,81 @@ pub fn remove(dir: &Path, name: &str) -> Result<String, String> {
     Ok(format!("Deleted the plugin {name}."))
 }
 
+// ---------- syncing the shared plugins from a git repo ----------
+
+/// Plugins that came from the repo, so a sync updates only those and never a plugin the user wrote.
+const SYNCED: &str = ".synced.json";
+
+/// Copy every valid plugin folder of `src` (a checkout of the shared repo) into `dir`. A folder is replaced only if an earlier sync put it
+/// there; a plugin with the same name that the user made is skipped. A plugin's config.json is never overwritten (it holds the user's settings).
+/// Returns {"added": [...], "updated": [...], "unchanged": [...], "skipped": [...]} (names).
+pub fn sync_from(src: &Path, dir: &Path) -> Result<Value, String> {
+    let marker = dir.join(SYNCED);
+    let mut ours: Vec<String> = std::fs::read_to_string(&marker).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let (mut added, mut updated, mut unchanged, mut skipped) = (vec![], vec![], vec![], vec![]);
+    let mut names: Vec<String> = std::fs::read_dir(src).map_err(|e| e.to_string())?.flatten()
+        .filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| valid_name(n)).collect();
+    names.sort();
+    for name in names {
+        let from = src.join(&name);
+        let ok = std::fs::read_to_string(from.join("plugin.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).is_some_and(|m| check(&m).is_ok());
+        if !ok {
+            skipped.push(format!("{name} (invalid in the repo)"));
+            continue;
+        }
+        let to = dir.join(&name);
+        if to.exists() && !ours.contains(&name) {
+            skipped.push(format!("{name} (you already have a plugin with this name)"));
+            continue;
+        }
+        let existed = to.exists();
+        std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
+        let mut changed = false;
+        for e in std::fs::read_dir(&from).map_err(|e| e.to_string())?.flatten() {
+            let f = e.file_name().to_string_lossy().to_string();
+            let meta = e.metadata().map_err(|e| e.to_string())?;
+            if !valid_file(&f) || !meta.is_file() || meta.len() > MAX_FILE as u64 || (f == "config.json" && to.join(&f).exists()) {
+                continue;
+            }
+            let text = std::fs::read(e.path()).map_err(|e| e.to_string())?;
+            if std::fs::read(to.join(&f)).ok().as_deref() != Some(&text) {
+                std::fs::write(to.join(&f), &text).map_err(|e| e.to_string())?;
+                changed = true;
+            }
+        }
+        if !ours.contains(&name) {
+            ours.push(name.clone());
+        }
+        match (existed, changed) { (false, _) => added.push(name), (true, true) => updated.push(name), _ => unchanged.push(name) }
+    }
+    ours.sort();
+    std::fs::write(&marker, serde_json::to_string(&ours).unwrap_or_default()).map_err(|e| e.to_string())?;
+    Ok(json!({"added": added, "updated": updated, "unchanged": unchanged, "skipped": skipped}))
+}
+
+/// Clone (first time) or fast-forward the shared repo into `cache`, then sync_from it. Needs git on the PATH; git asks for no password in the
+/// terminal (a private repo works when git's credential manager is signed in).
+pub fn sync_repo(url: &str, cache: &Path, dir: &Path) -> Result<Value, String> {
+    let git = |args: &[&str], cwd: &Path| -> Result<(), String> {
+        let mut cmd = Command::new("git");
+        cmd.args(args).current_dir(cwd).env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+        let out = cmd.output().map_err(|e| format!("Could not run git ({e}). Install Git and make sure it is on the PATH."))?;
+        if out.status.success() { Ok(()) } else { Err(format!("git {} failed: {}", args[0], String::from_utf8_lossy(&out.stderr).trim())) }
+    };
+    if cache.join(".git").is_dir() {
+        git(&["fetch", "--depth", "1", "origin", "main"], cache)?;
+        git(&["reset", "--hard", "FETCH_HEAD"], cache)?; // the cache is ours alone, so discarding is safe
+    } else {
+        let _ = std::fs::remove_dir_all(cache);
+        let parent = cache.parent().ok_or("bad cache path")?;
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        git(&["clone", "--depth", "1", "--branch", "main", url, &cache.to_string_lossy()], parent)?;
+    }
+    sync_from(cache, dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,6 +512,32 @@ mod tests {
             Err(e) if e.contains("Could not start Python") => eprintln!("skipped: {e}"),
             r => check(r),
         }
+    }
+
+    #[test]
+    fn sync_updates_only_plugins_it_brought_and_keeps_config_and_custom_plugins() {
+        let (src, dir) = (tmp("sync-src"), tmp("sync-dst"));
+        let mk = |root: &Path, name: &str, title: &str| {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("plugin.json"), format!(r#"{{"title":"{title}"}}"#)).unwrap();
+            std::fs::write(root.join(name).join("main.py"), title).unwrap();
+        };
+        mk(&src, "shared", "v1");
+        mk(&src, "clash", "repo");
+        mk(&dir, "clash", "mine");
+        mk(&dir, "custom", "mine");
+        std::fs::write(src.join("shared/config.json"), "{\"a\":1}").unwrap();
+        let r = sync_from(&src, &dir).unwrap();
+        assert_eq!((r["added"].clone(), r["skipped"].as_array().unwrap().len()), (json!(["shared"]), 1));
+        std::fs::write(dir.join("shared/config.json"), "{\"a\":2}").unwrap(); // the user's setting
+        mk(&src, "shared", "v2");
+        let r = sync_from(&src, &dir).unwrap();
+        assert_eq!(r["updated"], json!(["shared"]));
+        assert_eq!(std::fs::read_to_string(dir.join("shared/main.py")).unwrap(), "v2");
+        assert_eq!(std::fs::read_to_string(dir.join("shared/config.json")).unwrap(), "{\"a\":2}", "config.json kept");
+        assert_eq!(std::fs::read_to_string(dir.join("clash/main.py")).unwrap(), "mine", "same-name user plugin untouched");
+        assert_eq!(std::fs::read_to_string(dir.join("custom/main.py")).unwrap(), "mine");
+        assert_eq!(sync_from(&src, &dir).unwrap()["unchanged"], json!(["shared"]));
     }
 
     #[test]

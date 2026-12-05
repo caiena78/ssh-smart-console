@@ -193,6 +193,13 @@
     throw "The plugin kept asking for information.";
   }
 
+  async function syncPlugins() {
+    try {
+      const r = await invoke("plugin_sync"), n = (a, w) => a.length ? `${w}: ${a.join(", ")}. ` : "";
+      toast(n(r.added, "Added") + n(r.updated, "Updated") + n(r.skipped, "Skipped") + (r.added.length + r.updated.length ? "" : "Already up to date."), r.skipped.length ? "info" : "ok");
+    } catch (e) { toast(String(e), "error"); }
+  }
+
   async function pluginsWindow() {
     let list;
     try { list = (await invoke("plugin_list")); } catch (e) { return toast(String(e), "error"); }

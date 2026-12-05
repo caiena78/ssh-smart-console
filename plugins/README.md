@@ -1,6 +1,6 @@
 # Example plugins
 
-These folders are copied into the app's plugins folder (`%APPDATA%\dev.sshclaude.poc\plugins\`) the first time it does not exist.
+The shared plugins now live in https://github.com/caiena78/ssh-smart-console-plugins. In the app, **Settings > Sync shared plugins** copies them into the plugins folder (`%APPDATA%\dev.sshclaude.poc\plugins\`); it never touches a plugin you wrote or a plugin's `config.json`. The copies below are what the tests use.
 
 - `dns/` - finds the device and its site in NetBox and builds the DNS server command from the site's `dns` custom field.
 - `example/` - the smallest plugin: fills a command template from `config.json`, the session and your arguments. No outside data.
