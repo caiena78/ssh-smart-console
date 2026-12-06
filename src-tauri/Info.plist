@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- macOS 15+ blocks an app from reaching devices on the local network unless it explains why; Tauri merges this file into the bundle's Info.plist -->
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Smart SSH Console connects to devices and remote servers on your local network.</string>
+</dict>
+</plist>
