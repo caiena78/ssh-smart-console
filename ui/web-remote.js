@@ -132,7 +132,8 @@
 
   // ---- remote servers: another computer's sessions, in a window of their own (the desktop window only)
   const newId = () => Math.random().toString(36).slice(2, 10);
-  const shortFp = fp => (fp ? fp.slice(0, 23) + "..." : "no certificate confirmed");
+  const shortFp = fp => (fp === "ignore" ? "certificate NOT checked" : fp ? fp.slice(0, 23) + "..." : "no certificate confirmed");
+  const IGNORE_WARNING = "The server's certificate cannot be verified. Without the check, anyone between you and that computer could read your password and everything you type. Connect only on a network you trust.";
 
   async function editRemote(s0) {
     if (!(await unlockVault())) return; // the password is kept in the vault
@@ -163,6 +164,12 @@
           } catch (e) { err.textContent = String(e); }
           return false;
         } },
+        { label: "Ignore certificate...", onClick: async () => {
+          if (await modal({ title: "Ignore the certificate?", body: h("p", {}, IGNORE_WARNING), actions: [{ label: "Cancel" }, { label: "Ignore certificate", kind: "primary", value: true }] })) {
+            s.fingerprint = "ignore"; seen = ""; certBox.textContent = "Certificate will NOT be checked for this server."; trustRow.hidden = true;
+          }
+          return false;
+        } },
         { label: "Save", kind: "primary", onClick: async () => {
           err.textContent = "";
           const hostV = host.value.trim(), portV = +port.value || 8443, nameV = name.value.trim(), userV = user.value.trim();
@@ -170,7 +177,7 @@
           if (!s.credential && !pass.value) { err.textContent = "Enter the password."; return false; }
           let fp = s.fingerprint;
           if (seen) { if (!trust.checked) { err.textContent = "Tick the box to say the fingerprint is the same, or press Cancel."; return false; } fp = seen; }
-          else if (!fp || hostV !== s.host || portV !== +s.port) { err.textContent = "Press Check certificate and compare the fingerprint first."; return false; }
+          else if (!fp || (fp !== "ignore" && (hostV !== s.host || portV !== +s.port))) { err.textContent = "Press Check certificate and compare the fingerprint first."; return false; }
           try {
             const cred = await invoke("vault_save_credential", { cred: { id: s.credential || null, name: "Remote: " + nameV, username: userV, notes: "A remote server for Remote servers", password: pass.value || null, passphrase: null } });
             const entry = { id: s.id, name: nameV, host: hostV, port: portV, user: userV, credential: cred, fingerprint: fp };
@@ -220,8 +227,14 @@
         const s = r.open;
         if (!(await unlockVault())) continue;
         toast(`Connecting to ${s.name}...`, "info");
-        try { await invoke("remote_open", { name: s.name, host: s.host, port: +s.port || 8443, user: s.user, credential: s.credential, fingerprint: s.fingerprint }); return; }
-        catch (e) { toast(String(e), "error"); }
+        const open = fingerprint => invoke("remote_open", { name: s.name, host: s.host, port: +s.port || 8443, user: s.user, credential: s.credential, fingerprint });
+        try { await open(s.fingerprint); return; }
+        catch (e) {
+          if (!/certificate/.test(String(e))) { toast(String(e), "error"); continue; }
+          const go = await modal({ title: "Certificate problem", body: h("div", {}, h("p", { class: "error" }, String(e)), h("p", {}, IGNORE_WARNING)),
+            actions: [{ label: "Cancel" }, { label: "Connect anyway (this time)", kind: "primary", value: true }] });
+          if (go) { try { await open("ignore"); return; } catch (e2) { toast(String(e2), "error"); } }
+        }
       }
     }
   }

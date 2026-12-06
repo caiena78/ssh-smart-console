@@ -27,6 +27,14 @@ fn normal(fp: &str) -> String {
     fp.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_ascii_uppercase()
 }
 
+/// Stored in place of a fingerprint when the user chose to skip the certificate check for a server (like clicking through a browser warning).
+pub const IGNORE: &str = "ignore";
+
+/// The pin to hand to `tls`: None accepts any certificate.
+fn want(pin: &str) -> Option<String> {
+    if pin == IGNORE { None } else { Some(pin.to_string()) }
+}
+
 pub fn valid_fingerprint(fp: &str) -> bool {
     normal(fp).len() == 64
 }
@@ -156,10 +164,10 @@ impl Conn {
 /// Sign in to a server whose certificate has the fingerprint `pin`.
 pub fn connect(host: &str, port: u16, pin: &str, user: &str, password: &str) -> Result<Conn, String> {
     check_target(host, port)?;
-    if !valid_fingerprint(pin) {
+    if pin != IGNORE && !valid_fingerprint(pin) {
         return Err("This server's certificate has not been confirmed yet. Edit the server, press Check certificate and compare the fingerprint.".into());
     }
-    let (cfg, _) = tls(Some(pin.to_string()))?;
+    let (cfg, _) = tls(want(pin))?;
     let conn = Conn { host: host.into(), port, pin: pin.into(), user: user.into(), password: Zeroizing::new(password.to_string()), agent: agent(cfg),
                       cookie: Mutex::new(String::new()), role: Mutex::new(String::new()) };
     conn.login()?;
@@ -207,7 +215,7 @@ pub async fn follow(conn: Arc<Conn>, emit: impl Fn(&str, Value) + Send + Sync + 
 }
 
 async fn open_socket(conn: &Conn) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, String> {
-    let (cfg, _) = tls(Some(conn.pin.clone()))?;
+    let (cfg, _) = tls(want(&conn.pin))?;
     let mut req = format!("wss://{}:{}/ws", conn.host, conn.port).into_client_request().map_err(|e| e.to_string())?;
     let h = req.headers_mut();
     h.insert("Cookie", HeaderValue::from_str(&format!("sshc_sid={}", conn.cookie.lock().unwrap())).map_err(|e| e.to_string())?);
@@ -248,6 +256,7 @@ mod tests {
         assert_eq!(fingerprint(b"abc"), "BA:78:16:BF:8F:01:CF:EA:41:41:40:DE:5D:AE:22:23:B0:03:61:A3:96:17:7A:9C:B4:10:FF:61:F2:00:15:AD");
         assert_eq!(normal("ba:78 16bf"), "BA7816BF");
         assert!(valid_fingerprint(&fingerprint(b"abc")) && valid_fingerprint(&fingerprint(b"abc").replace(':', "").to_lowercase()));
+        assert!(want(IGNORE).is_none() && want("AB").is_some());
         assert!(!valid_fingerprint("") && !valid_fingerprint("AA:BB") && !valid_fingerprint(&"Z".repeat(64)));
         assert!(check_target("10.1.2.3", 8443).is_ok() && check_target("host.example.com", 1).is_ok());
         for bad in [("", 8443), ("a b", 8443), ("a/b", 8443), ("h", 0), ("h?x=1", 8443)] { assert!(check_target(bad.0, bad.1).is_err(), "{bad:?}"); }

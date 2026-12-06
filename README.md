@@ -1048,7 +1048,7 @@ The desktop app can show another computer's sessions in a window of its own, ins
 
 **Opening it.** *Open* signs in and opens a window with the normal UI showing that computer's open sessions, with exactly the menus and rights your role there gives you (viewer, operator or admin). Closing the window disconnects; the server's sessions keep running. If the connection drops, the window says so, reconnects by itself, and shows the sessions again. If the server's session ends, the app signs in again for you.
 
-**Pinned means pinned.** There is no "accept anyway". A server that presents any other certificate (it was replaced, or someone is in the middle) is refused before your password is sent, with a message telling you to check the fingerprint again; to accept a replaced certificate on purpose, edit the server and press *Check certificate* again.
+**Pinned means pinned.** A server that presents any other certificate (it was replaced, or someone is in the middle) is refused before your password is sent, with a message telling you to check the fingerprint again; to accept a replaced certificate on purpose, edit the server and press *Check certificate* again. **Ignoring the check.** The refusal dialog also offers *Connect anyway (this time)*, and the server's edit window has *Ignore certificate...* to skip the check for that server for good. Both show a warning first. With the check skipped, a man-in-the-middle would go unnoticed and would get your password, so use it only on a network you trust.
 
 **Good to know.** A remote window uses the **remote** computer's saved sessions, settings, vault, plugins and HashiCorp Vault sign-in; what runs, runs there. Its terminal panel (admins only) is a shell on that computer. Settings that are about the window itself (size, theme of the page) stay local. Turning the web interface on, off, or changing who may connect is only possible at that computer's own desktop app. A computer with no screen can be set up from the command line: see [Headless server mode](#headless-server-mode).
 
@@ -1298,7 +1298,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 
 ### Version
 
-The version is **0.4.6** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
+The version is **0.4.7** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
 
 ### Installers for each platform
 
