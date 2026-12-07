@@ -628,7 +628,7 @@ The vault is one encrypted file holding your logins and your NetBox connection. 
 
 ### Using it
 
-1. **Vault → Create vault.** Choose a master password of at least 12 characters (four or five random words work well).
+1. **Vault → Create vault.** Choose a master password of at least 10 characters (four or five random words work well).
 2. **Vault → Saved logins → Add login.** Give it a name and a username, and optionally a password and an SSH key passphrase.
 3. Edit a session and choose it under **Saved login**. Connecting then needs the vault unlocked.
 4. **Vault → NetBox settings** stores your NetBox address and API token (see [NetBox sync](#netbox-sync)).
@@ -1298,7 +1298,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 
 ### Version
 
-The version is **0.4.8** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
+The version is **0.4.9** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
 
 ### Installers for each platform
 

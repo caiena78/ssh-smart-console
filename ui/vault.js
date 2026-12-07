@@ -23,7 +23,7 @@
       title: "Create your vault",
       body: h("div", { class: "form" },
         h("p", {}, "The vault keeps your logins and NetBox access in one encrypted file on this computer. A master password unlocks it."),
-        field("Master password", pw, "At least 12 characters. Four or five random words work well.", true),
+        field("Master password", pw, "At least 10 characters. Four or five random words work well.", true),
         field("Repeat the password", pw2, "", true),
         h("p", {}, h("b", {}, "A forgotten master password cannot be recovered. "), "Keep it somewhere safe, and back up the vault from the Vault menu."), err),
       actions: [{ label: "Cancel" }, { label: "Create vault", kind: "primary", onClick: async () => {
@@ -63,7 +63,7 @@
     await modal({
       title: "Change master password",
       body: h("div", { class: "form" }, field("Current password", oldp, "", true),
-        field("New password", n1, "At least 12 characters.", true), field("Repeat the new password", n2, "", true), err),
+        field("New password", n1, "At least 10 characters.", true), field("Repeat the new password", n2, "", true), err),
       actions: [{ label: "Cancel" }, { label: "Change password", kind: "primary", onClick: async () => {
         if (n1.value !== n2.value) { err.textContent = "The two new passwords do not match."; return false; }
         try { await invoke("vault_change_password", { old: oldp.value, new: n1.value }); toast("Master password changed.", "ok"); }

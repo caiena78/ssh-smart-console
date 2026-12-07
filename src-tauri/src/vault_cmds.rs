@@ -96,13 +96,13 @@ pub fn vault_status(app: tauri::AppHandle, st: State<App>) -> Result<Value, Stri
     Ok(json!({"exists": config_dir(&app)?.join("vault.json").exists(), "unlocked": st.vault.lock().unwrap().is_some()}))
 }
 
-pub const SHORT_PASSWORD: &str = "Use at least 12 characters. Four or five random words work well.";
+pub const SHORT_PASSWORD: &str = "Use at least 10 characters. Four or five random words work well.";
 
 // Async so the (deliberately slow) key derivation does not freeze the window.
 #[tauri::command]
 pub async fn vault_create(app: tauri::AppHandle, st: State<'_, App>, password: String) -> Result<(), String> {
     let password = Zeroizing::new(password);
-    if password.chars().count() < 12 {
+    if password.chars().count() < 10 {
         return Err(SHORT_PASSWORD.into());
     }
     let v = vault::create(&config_dir(&app)?.join("vault.json"), &password, vault::DEFAULT_COST)?;
@@ -128,7 +128,7 @@ pub fn vault_lock(st: State<App>) {
 #[tauri::command]
 pub async fn vault_change_password(app: tauri::AppHandle, st: State<'_, App>, old: String, new: String) -> Result<(), String> {
     let (old, new) = (Zeroizing::new(old), Zeroizing::new(new));
-    if new.chars().count() < 12 {
+    if new.chars().count() < 10 {
         return Err(SHORT_PASSWORD.into());
     }
     vault::unlock(&config_dir(&app)?.join("vault.json"), &old).map_err(|_| "The current password is wrong.".to_string())?;
