@@ -168,12 +168,7 @@ fn user_token(st: &App, id: u32, owner: &scope::Viewer) -> Result<(String, Strin
     OsRng.fill_bytes(&mut raw);
     let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
     let path = mcp_config_path(id);
-    std::fs::write(&path, mcp_config_text(&token)).map_err(|e| format!("Could not write the AI config {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)); // the token is in it
-    }
+    web::write_private(&path, mcp_config_text(&token).as_bytes())?; // the token is in it: owner-only from the moment the file exists
     st.hub.add_token(token.clone(), owner.clone(), id);
     Ok((token, path.display().to_string()))
 }
@@ -378,12 +373,7 @@ fn main() {
 
     let mcp_listener = bind_mcp().map_err(|e| eprintln!("The AI server could not start: {e}")).ok(); // before the config below, which holds the port
     let mcp_cfg = std::env::temp_dir().join("ssh-claude-mcp.json");
-    std::fs::write(&mcp_cfg, mcp_config_text(&token)).expect("write mcp config");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&mcp_cfg, std::fs::Permissions::from_mode(0o600)); // the token is in it
-    }
+    web::write_private(&mcp_cfg, mcp_config_text(&token).as_bytes()).expect("write mcp config"); // the token is in it: owner-only from the moment the file exists
 
     let hub = Arc::new(mcp::Hub::new(token.clone()));
     let hub_for_ui = hub.clone();

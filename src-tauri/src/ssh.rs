@@ -442,17 +442,8 @@ impl Session {
         Ok(())
     }
 
-    /// Block until output has been quiet for `quiet`, or `max` elapsed. Crude "command finished" detector.
-    #[allow(dead_code)] // used by the examples and tests
-    pub async fn wait_quiet(&self, quiet: Duration, max: Duration) {
-        let start = Instant::now();
-        while start.elapsed() < max && self.screen.lock().unwrap().last_output.elapsed() < quiet {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-
     /// Poll until the screen contains `needle` (e.g. a prompt), or `max` elapsed. Returns whether it appeared.
-    #[allow(dead_code)]
+    #[allow(dead_code)] // used by the example and the tests
     pub async fn wait_for(&self, needle: &str, max: Duration) -> bool {
         let start = Instant::now();
         while start.elapsed() < max {

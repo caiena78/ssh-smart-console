@@ -121,9 +121,10 @@ impl AuthState {
     pub(super) fn failed(&mut self, ip: IpAddr, user: &str) {
         bump(self.by_ip.entry(ip).or_default(), 5, 30);
         bump(self.by_user.entry(user.to_string()).or_default(), 20, 60);
-        let old = Instant::now() - Duration::from_secs(3600);
-        self.by_ip.retain(|_, f| f.last.is_some_and(|l| l > old));
-        self.by_user.retain(|_, f| f.last.is_some_and(|l| l > old));
+        // elapsed(), not `Instant::now() - 1 hour`: that subtraction panics on a computer that started less than an hour ago, with this lock held
+        let recent = |f: &Fail| f.last.is_some_and(|l| l.elapsed() < Duration::from_secs(3600));
+        self.by_ip.retain(|_, f| recent(f));
+        self.by_user.retain(|_, f| recent(f));
     }
     /// Start a session, dropping the expired ones first: an abandoned session is otherwise only removed when its own cookie is used again.
     pub(super) fn start(&mut self, sid: String, user: String) {

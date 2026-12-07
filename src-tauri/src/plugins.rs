@@ -305,6 +305,7 @@ fn finish(name: &str, mut child: std::process::Child, request: &Value) -> Result
             Some(s) => break s,
             None if start.elapsed() > TIMEOUT => {
                 let _ = child.kill();
+                let _ = child.wait(); // reap it: otherwise it stays a zombie process on macOS and Linux
                 return Err(format!("Plugin {name} took longer than {} seconds and was stopped.", TIMEOUT.as_secs()));
             }
             None => std::thread::sleep(Duration::from_millis(20)),

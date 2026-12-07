@@ -243,7 +243,7 @@ pub(super) async fn ws_h(State(sh): State<Arc<Shared>>, headers: HeaderMap, ws: 
                 _ = tick.tick() => {
                     let alive = {
                         let a = sh.auth.lock().unwrap();
-                        a.sessions.get(&sid).is_some_and(|s| s.created.elapsed() <= LIFETIME)
+                        a.sessions.get(&sid).is_some_and(|s| s.created.elapsed() <= LIFETIME && s.last.elapsed() <= IDLE)
                     };
                     if !alive || sock.send(Message::Ping(Vec::new().into())).await.is_err() { break; } // signed out, expired, or gone
                 }

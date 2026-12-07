@@ -81,6 +81,8 @@ pub trait Backend: Send + Sync + 'static {
     fn event_allowed(&self, user: &str, role: Role, name: &str, payload: &Value) -> bool;
     /// A file of the UI, by path ("index.html", "vendor/xterm.js"), and its content type.
     fn asset(&self, path: &str) -> Option<(Vec<u8>, String)>;
+    /// A user was disabled, deleted or lost admin: end what they started that outlives their sign-in (their terminals and the Claude tokens of those).
+    fn user_gone(&self, _user: &str) {}
 }
 
 type Event = (String, Value);
@@ -106,6 +108,7 @@ struct Shared {
     backend: Arc<dyn Backend>,
     dir: PathBuf,
     connlog: crate::connlog::ConnLog, // see connlog.rs; its on/off follows cfg.log_connections
+    damaged: Option<String>, // web.json exists but could not be read: nothing is saved over it until someone fixes or deletes it
 }
 
 /// Password checks allowed at the same time. A sign-in flood waits for these instead of using all the memory.
@@ -127,6 +130,12 @@ fn now() -> String {
 
 impl Shared {
     fn save(&self) -> Result<(), String> {
+        // serialising and writing are one step: otherwise an older copy can be written after a newer one
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(why) = &self.damaged {
+            return Err(why.clone());
+        }
         let text = serde_json::to_vec_pretty(&*self.cfg.lock().unwrap()).map_err(|e| e.to_string())?;
         crate::vault::write_atomic(&self.dir.join("web.json"), &text)
     }
@@ -211,8 +220,12 @@ impl Web {
             }
             *cfg = next;
         }
-        if disabled == Some(true) || password.is_some() {
+        // a role change counts too: the live stream fixes the role when it opens, so it must end and sign in again
+        if disabled == Some(true) || password.is_some() || role.is_some() {
             self.sh.drop_sessions_of(name);
+        }
+        if disabled == Some(true) || role.is_some_and(|r| r < Role::Admin) {
+            self.sh.backend.user_gone(name);
         }
         self.sh.save()
     }
@@ -232,6 +245,7 @@ impl Web {
             *cfg = next;
         }
         self.sh.drop_sessions_of(name);
+        self.sh.backend.user_gone(name);
         self.sh.save()
     }
 
@@ -299,7 +313,7 @@ fn ensure_cert(dir: &Path, bind: &str) -> Result<(), String> {
 }
 
 /// Write a file only its owner can read (0600 on macOS and Linux; Windows files are already private to the user's profile).
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -308,16 +322,31 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(path).and_then(|mut f| f.write_all(bytes)).map_err(|e| format!("Could not write {}: {e}", path.display()))
+    opts.open(path).and_then(|mut f| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?; // a file that already existed keeps its old mode otherwise
+        }
+        f.write_all(bytes)
+    }).map_err(|e| format!("Could not write {}: {e}", path.display()))
 }
 
 impl Web {
     /// Load web.json from `dir` (nothing is started).
     pub fn new(dir: PathBuf, backend: Arc<dyn Backend>) -> Web {
-        let cfg = std::fs::read_to_string(dir.join("web.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        let cfg: Config = cfg;
+        // no file: a fresh start. A file that cannot be read is NOT a fresh start: it would drop every user and then be overwritten by the next save
+        let path = dir.join("web.json");
+        let (cfg, damaged): (Config, Option<String>) = match std::fs::read_to_string(&path) {
+            Ok(t) => match serde_json::from_str(&t) {
+                Ok(c) => (c, None),
+                Err(e) => (Config::default(), Some(format!("{} is damaged ({e}). Fix or delete it, then try again; nothing is saved over it until then.", path.display()))),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), None),
+            Err(e) => (Config::default(), Some(format!("Cannot read {}: {e}", path.display()))),
+        };
         let connlog = crate::connlog::ConnLog::with_path(dir.join("web-connections.log"), cfg.log_connections);
-        Web { sh: Arc::new(Shared { shutdown: tokio::sync::watch::channel(0).0, cfg: Mutex::new(cfg), auth: Mutex::new(AuthState::default()), hashing: tokio::sync::Semaphore::new(HASHES_AT_ONCE), backend, dir, connlog }), running: Mutex::new(None) }
+        Web { sh: Arc::new(Shared { shutdown: tokio::sync::watch::channel(0).0, cfg: Mutex::new(cfg), auth: Mutex::new(AuthState::default()), hashing: tokio::sync::Semaphore::new(HASHES_AT_ONCE), backend, dir, connlog, damaged }), running: Mutex::new(None) }
     }
 
     pub fn enabled(&self) -> bool {
@@ -396,6 +425,9 @@ impl Web {
 
     /// Start at launch if it was left on.
     pub async fn start_if_enabled(&self) -> Result<(), String> {
+        if let Some(why) = &self.sh.damaged {
+            return Err(why.clone());
+        }
         let (on, ip, port) = { let c = self.sh.cfg.lock().unwrap(); (c.enabled, c.bind.clone(), c.port) };
         if !on {
             return Ok(());

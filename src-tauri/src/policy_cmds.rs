@@ -31,6 +31,8 @@ pub fn policy_get(st: State<App>) -> Value {
 /// Save a new policy (the whole list, in order). Refused if a pattern is wrong, or if the policy was changed elsewhere since it was read.
 #[tauri::command]
 pub fn policy_set(app: tauri::AppHandle, st: State<App>, policy: Value) -> Result<Value, String> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(()); // the revision check and the save are one step
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut p: policy::Policy = serde_json::from_value(policy).map_err(|e| format!("That is not a policy: {e}"))?;
     let current = st.policy.lock().unwrap().rev;
     if p.rev != current {

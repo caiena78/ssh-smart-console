@@ -159,6 +159,9 @@ fn open(key: &[u8; 32], aad: &[u8], blob: &Blob) -> Result<Zeroizing<Vec<u8>>, S
 /// Write via a temp file and rename, so a crash mid-write cannot leave a half-written file. Keeps one `.bak`.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
+    // one writer at a time: the temp file has a fixed name, so two saves at once would mix their bytes into one file
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = path.with_extension("tmp");
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -366,6 +369,17 @@ mod tests {
         assert_ne!(first, std::fs::read_to_string(&path).unwrap(), "identical ciphertext means a reused nonce");
         assert!(create(&path, "other", FAST).is_err(), "an existing vault must never be overwritten");
         assert!(unlock(&path, PW).is_ok());
+    }
+
+    #[test]
+    fn saves_at_the_same_moment_never_mix() {
+        let path = temp("race");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let texts: Vec<String> = (0..8).map(|i| format!("{i}").repeat(200_000)).collect();
+        let hs: Vec<_> = texts.iter().cloned().map(|t| { let p = path.clone(); std::thread::spawn(move || for _ in 0..10 { write_atomic(&p, t.as_bytes()).unwrap(); }) }).collect();
+        hs.into_iter().for_each(|h| h.join().unwrap());
+        let got = std::fs::read_to_string(&path).unwrap();
+        assert!(texts.contains(&got), "the file is exactly one of the saves, not a mix");
     }
 
     #[test]

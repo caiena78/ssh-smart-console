@@ -36,7 +36,7 @@ jobs:
 
       - run: npm ci
       - run: npm run vendor
-      - run: cargo test --bins --manifest-path src-tauri/Cargo.toml # --bins: the two programs in src-tauri/examples no longer compile (they lack the scope and tftp modules)
+      - run: cargo test --bins --manifest-path src-tauri/Cargo.toml # --bins: the program in src-tauri/examples needs a real sshd, so it is not built here
       - shell: bash
         run: for t in scripts/test-*.mjs; do node "$t"; done
 

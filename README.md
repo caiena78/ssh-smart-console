@@ -1031,7 +1031,7 @@ By default (**shared**) everyone sees the same open sessions and terminals, as d
 
 ### Security notes
 
-- Sign-in: five wrong passwords lock an address out for 30 seconds, doubling up to 15 minutes; many addresses guessing one user name lock that name out too. A wrong user name takes as long as a wrong password. Sessions are cookies that JavaScript cannot read, are only sent over HTTPS and only to this site, end after 2 idle hours or 12 hours, and end at once when the user is disabled, deleted or given a new password. A role change applies on the very next click.
+- Sign-in: five wrong passwords lock an address out for 30 seconds, doubling up to 15 minutes; many addresses guessing one user name lock that name out too. A wrong user name takes as long as a wrong password. Sessions are cookies that JavaScript cannot read, are only sent over HTTPS and only to this site, end after 2 idle hours or 12 hours, and end at once when the user is disabled, deleted, given a new password or given a different role (they sign in again to get the new one). A user who is disabled, deleted or loses admin also has the terminals they started ended.
 - Every state-changing request needs a header a page on another site cannot add, and the live connection checks where it was opened from.
 - **Nothing is masked in the web interface.** An operator or admin who runs the SNMP plugin sees the passwords it fills in, exactly as you do; a viewer cannot run plugins. An operator can also have the app fill in any `{{secret:...}}` placeholder under the allowed Vault paths. Give operator only to people you would trust with those.
 - The log (`web-audit.log`, next to `web.json`) records sign-ins, refusals and which commands were used and by whom, not what was typed into sessions.
@@ -1298,7 +1298,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 
 ### Version
 
-The version is **0.4.13** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
+The version is **0.4.14** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
 
 ### Installers for each platform
 
@@ -1339,7 +1339,7 @@ node scripts/test-netbox-sync.mjs    # the NetBox sync logic
 node scripts/test-session-tools.mjs  # applying one login to many sessions
 ```
 
-There are **166 Rust tests** (the vault's cryptography, shell handling, the policy engine, pager and prompt detection, output capture, serial consoles, the NetBox client, plugins and secrets, the web interface and its roles, remote servers, the command line), plus the Node tests: **26** of the NetBox sync logic, **17** of the bulk login tools and folders, and **24** of the AI app-control rules (`node scripts/test-*.mjs`). The console tests run the real session code against a **simulated router**, and `cargo run --example policy_live -- <host> <port> <user> <keyfile>` checks the policy against a **real session** (allow, confirm and edit, block, a block that cannot be typed around, the presets). The NetBox client tests run against a small **fake NetBox server**.
+There are **201 Rust tests** (the vault's cryptography, shell handling, the policy engine, pager and prompt detection, output capture, serial consoles, the NetBox client, plugins and secrets, the web interface and its roles, remote servers, the command line), plus the Node tests: **26** of the NetBox sync logic, **17** of the bulk login tools and folders, and **24** of the AI app-control rules (`node scripts/test-*.mjs`). The console tests run the real session code against a **simulated router**. The NetBox client tests run against a small **fake NetBox server**.
 
 ### How it fits together
 
@@ -1377,7 +1377,6 @@ There are **166 Rust tests** (the vault's cryptography, shell handling, the poli
 | `src-tauri/src/shell.rs` | Default shell per OS and how to run a command in each kind of shell |
 | `src-tauri/src/bin/sshctl.rs` | The command-line tool |
 | `src-tauri/examples/ssh_cli.rs` | End-to-end check of SSH, pager and paging fallback against a test server |
-| `src-tauri/examples/hub_test.rs` | Starts two sessions and serves them on port 8771 for testing `sshctl` addressing |
 | `ui/index.html` | The whole interface: markup, styles and script in one file |
 | `ui/netbox-sync.js` | The NetBox sync rules: filters, templates, overrides, and the comparison with saved sessions. Plain functions, tested in Node. |
 | `scripts/test-netbox-sync.mjs` | Tests for `ui/netbox-sync.js` |

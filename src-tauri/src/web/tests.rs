@@ -304,8 +304,12 @@ fn the_server_signs_users_in_checks_roles_and_closes_everything_else() {
     assert_eq!(call(&admin, "web_users_set", json!({"name": "op", "disabled": true})).0, 200);
     assert_eq!(call(&op, "config_load", json!({})).0, 401);
     assert_eq!(login("op", "operator password 1").0, 401);
-    // a changed role applies on the very next call
+    // a changed role ends that user's sessions (so a live stream cannot keep the old role); signing in again gives the new one
     assert_eq!(call(&admin, "web_users_set", json!({"name": "view", "role": "operator"})).0, 200);
+    assert_eq!(call(&view, "ssh_write", json!({"id": 1, "data": "x"})).0, 401);
+    let (code, _, set, _) = login("view", "viewer password 1");
+    assert_eq!(code, 200);
+    let view = sid(&set);
     assert_eq!(call(&view, "ssh_write", json!({"id": 1, "data": "x"})).0, 200);
     // a new password ends that user's sessions
     assert_eq!(call(&admin, "web_users_set", json!({"name": "view", "password": "a different password"})).0, 200);
@@ -346,4 +350,46 @@ fn the_connection_log_is_off_by_default_and_the_choice_is_saved() {
     assert!(loggable("/") && loggable("/login") && loggable("/api/login") && loggable("/ws"));
     assert!(!loggable("/api/invoke") && !loggable("/core.js") && !loggable("/vendor/xterm.js"), "commands and files are not logged");
     let _ = std::fs::remove_dir_all(d);
+}
+
+struct Watch(Arc<Mutex<Vec<String>>>);
+impl Backend for Watch {
+    fn event_allowed(&self, _: &str, _: Role, _: &str, _: &Value) -> bool { true }
+    fn invoke(&self, _: &str, _: Value, _: Role, _: &str) -> Fut { Box::pin(async { Ok(json!(null)) }) }
+    fn asset(&self, _: &str) -> Option<(Vec<u8>, String)> { None }
+    fn user_gone(&self, user: &str) { self.0.lock().unwrap().push(user.to_string()); }
+}
+
+#[test]
+fn a_role_change_signs_the_user_out_and_losing_admin_ends_their_terminals() {
+    let d = tmp("rolechange");
+    let gone = Arc::new(Mutex::new(vec![]));
+    let w = Web::new(d.clone(), Arc::new(Watch(gone.clone())));
+    for (n, r) in [("root", Role::Admin), ("bob", Role::Admin), ("op", Role::Operator), ("del", Role::Operator)] { w.users_add(n, "a long password 1", r).unwrap(); }
+    let sign_in = |n: &str| w.sh.auth.lock().unwrap().start(format!("sid-{n}"), n.to_string());
+    let signed_in = |n: &str| w.sh.auth.lock().unwrap().sessions.contains_key(&format!("sid-{n}"));
+    for n in ["bob", "op", "del"] { sign_in(n); }
+    w.users_set("op", Some(Role::Admin), None, None).unwrap(); // promoted: signs in again, keeps the terminals it has (none)
+    assert!(!signed_in("op") && gone.lock().unwrap().is_empty());
+    w.users_set("bob", Some(Role::Operator), None, None).unwrap(); // demoted: the live stream must not keep admin events
+    assert!(!signed_in("bob"));
+    assert_eq!(*gone.lock().unwrap(), vec!["bob".to_string()], "and the terminals bob started are ended");
+    w.users_delete("del").unwrap();
+    assert!(!signed_in("del"));
+    assert_eq!(gone.lock().unwrap().last().map(String::as_str), Some("del"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_damaged_web_json_is_refused_and_left_alone_instead_of_dropping_every_user() {
+    let d = tmp("damaged");
+    std::fs::write(d.join("web.json"), "{ not json").unwrap();
+    let w = Web::new(d.clone(), Arc::new(Stub));
+    assert!(w.users_add("root", "a long admin password", Role::Admin).unwrap_err().contains("damaged"));
+    assert!(tauri::async_runtime::block_on(w.start_if_enabled()).unwrap_err().contains("damaged"), "the server does not start as if there were no users");
+    assert_eq!(std::fs::read_to_string(d.join("web.json")).unwrap(), "{ not json", "the file is untouched");
+    std::fs::remove_file(d.join("web.json")).unwrap(); // fixed by deleting it: a fresh start
+    let w = Web::new(d.clone(), Arc::new(Stub));
+    w.users_add("root", "a long admin password", Role::Admin).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
 }

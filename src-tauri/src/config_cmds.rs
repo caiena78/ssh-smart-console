@@ -13,6 +13,8 @@ pub fn config_load(app: tauri::AppHandle) -> Result<Value, String> {
 
 #[tauri::command]
 pub fn config_save(app: tauri::AppHandle, config: Value) -> Result<u64, String> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(()); // the revision check and the write are one step, or two windows could both pass the check
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let dir = config_dir(&app)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join("config.json");

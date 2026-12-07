@@ -161,6 +161,17 @@ impl web::Backend for WebBackend {
         self.0.state::<App>().hub.scope.event_visible(&scope::Viewer::web(user, role == web::Role::Admin), name, payload)
     }
 
+    fn user_gone(&self, user: &str) {
+        let st = self.0.state::<App>();
+        let ids: Vec<u32> = st.ptys.lock().unwrap().keys().copied().filter(|id| st.hub.scope.owner(scope::Kind::Pty, *id) == user).collect();
+        for id in ids {
+            if let Some(mut p) = st.ptys.lock().unwrap().remove(&id) {
+                let _ = p.child.kill();
+            }
+            drop_user_token(&st.hub, id);
+        }
+    }
+
     fn asset(&self, path: &str) -> Option<(Vec<u8>, String)> {
         let r = self.0.asset_resolver();
         r.get(path.to_string()).or_else(|| r.get(format!("/{path}"))).map(|a| (a.bytes.to_vec(), a.mime_type))
