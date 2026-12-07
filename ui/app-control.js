@@ -11,7 +11,8 @@
 (function (root) {
   const SSH_FIELDS = ["name", "folder", "host", "port", "user", "key", "poff", "pon"];
   const SERIAL_FIELDS = ["name", "folder", "port", "baud", "data", "parity", "stop", "flow", "poff", "pon"];
-  const SETTING_KEYS = ["shell", "idleLock"]; // the only settings an AI may change
+  const HL_COLORS = ["red", "green", "yellow", "blue", "magenta", "cyan", "white", "bold"]; // keep in step with COLORS in macros.js
+  const SETTING_KEYS = ["shell", "idleLock", "highlights"]; // the only settings an AI may change
   const MAX_PLUGIN_FILE = 200000, MAX_PLUGIN_FILES = 20, PLUGIN_FILE = /^[A-Za-z0-9_.-]+\.(py|json|md|txt|csv)$/;
   const MAX_TEXT = 500, MAX_LIST = 200, MAX_PROMPT = 100000, MAX_PROPOSAL = 20000;
   const fail = msg => { throw new Error(msg); };
@@ -320,6 +321,21 @@
           const v = Number(args.idleLock);
           if (!Number.isInteger(v) || v < 1 || v > 240) fail("idleLock is minutes, a whole number from 1 to 240.");
           next.idleLock = v; lines.push(`Vault auto-lock: ${now.idleLock} → ${v} minutes`);
+        }
+        if ("highlights" in args) {
+          const v = args.highlights;
+          if (v === null) { next.highlights = null; lines.push("Keyword colors: back to the defaults"); }
+          else {
+            if (!Array.isArray(v) || v.length > 50) fail("highlights is a list of up to 50 {color, re} rules, or null for the defaults.");
+            for (const r of v) {
+              if (!r || !HL_COLORS.includes(r.color)) fail(`Each highlights rule needs a color: ${HL_COLORS.join(", ")}.`);
+              if (typeof r.re !== "string" || !r.re || r.re.length > 500) fail("Each highlights rule needs re: a regular expression of 1 to 500 characters.");
+              let empty; try { empty = new RegExp(r.re, "i").test(""); } catch { fail(`${JSON.stringify(r.re)} is not a valid regular expression.`); }
+              if (empty || /\\[1-9k]/.test(r.re)) fail(`${JSON.stringify(r.re)} can match nothing or uses a backreference, which keyword colors do not support.`);
+            }
+            next.highlights = v.map(r => ({ color: r.color, re: r.re }));
+            lines.push(`Keyword colors: ${(now.highlights || []).length} → ${v.length} rules`, ...v.map(r => `  ${r.color}: ${r.re}`));
+          }
         }
         return { kind: "change", title: "Change app settings", lines, commit: async e => { e.setSettings(next); return "Settings updated."; } };
       }

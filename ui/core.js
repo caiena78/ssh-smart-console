@@ -141,6 +141,7 @@
     term.loadAddon(search);
     term.open(el);
     if (!fixed) new ResizeObserver(() => { if (el.offsetParent) fit.fit(); }).observe(el); // refit on any layout change
+    el.addEventListener("mouseup", () => { if (term.hasSelection()) quiet(navigator.clipboard.writeText(term.getSelection())); }); // copy on select, once the drag ends
     term.attachCustomKeyEventHandler(e => {
       if (e.type !== "keydown" || !e.ctrlKey) return true;
       if (e.shiftKey && e.code === "KeyF") { e.preventDefault(); findBar(el, term, search); return false; } // Ctrl+Shift+F: not Ctrl+F, which readline and IOS use

@@ -197,6 +197,12 @@ await test("settings: only two can change, and the shell must be an installed on
   for (const bad of [0, 241, 1.5, "soon"]) await rejects(AC.plan("settings_set", { idleLock: bad }, env), /idleLock is minutes/);
   for (const bad of ["netbox", "readOnly", "aiMode", "token", "masterPassword"]) await rejects(AC.plan("settings_set", { [bad]: 1 }, env), /cannot be changed/, bad);
   await rejects(AC.plan("settings_set", {}, env), /Give a setting/);
+  const hl = await AC.plan("settings_set", { highlights: [{ color: "red", re: "down" }] }, env);
+  await hl.commit(env);
+  assert.deepEqual(env.settings_.highlights, [{ color: "red", re: "down" }]);
+  assert.equal((await AC.plan("settings_set", { highlights: null }, env)).kind, "change");
+  for (const bad of ["red", [{ color: "pink", re: "x" }], [{ color: "red", re: "(" }], [{ color: "red", re: "a*" }], [{ color: "red", re: "(a)\\1" }], [{ color: "red" }]])
+    await rejects(AC.plan("settings_set", { highlights: bad }, env), /highlights|regular expression|backreference|Each/);
 });
 
 await test("Claude can read its instructions and change them after approval, with a diff shown", async () => {

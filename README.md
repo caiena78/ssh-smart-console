@@ -491,7 +491,7 @@ Besides your sessions, the AI can look at and change the app, **with your approv
 | `add`, `edit {name, set}`, `delete {name}` | change | Add (SSH, or `type:"serial"`), edit or delete a saved session. |
 | `apply_login {credential, scope}` | change | Point many sessions at a saved login **by its name**. `scope` is `all`, `netbox`, `folder:<path>` or `text:<match>`. Undo works from the Apply dialog. |
 | `netbox_sync {remove?}` | change | Applies the NetBox sync. Refused if sessions would share a name. Undo works from the NetBox window. |
-| `settings_set {shell?, idleLock?}` | change | Only these two. The shell must be one of the installed shells. |
+| `settings_set {shell?, idleLock?, highlights?}` | change | Only these three. The shell must be one of the installed shells. `highlights` is the keyword colors, a list of `{color, re}` rules (`null` restores the defaults); `settings_get` shows the current rules and the prompt lists the new ones. |
 | `propose_commands {commands, session?}` | box | For when you ask an AI **for** commands rather than to run them. The commands open in a box (*Commands from the AI*) where you can edit them, **Copy** them, or **Paste into <session>** yourself. Nothing is sent unless you paste, there is no Approve step because the box is the decision, and the AI is told only what you did. |
 | `prompt_get`, `prompt_set {text}` | looks / change | Read Claude's own instructions file, or replace its whole text. The prompt shows what lines are added and removed; a `.bak` copy is kept; it applies the next time Claude starts. |
 | `plugin_list`, `plugin_read {plugin}`, `plugin_run {plugin, session?, args?}` | looks | List plugins, read a plugin's files, run a plugin for a session. `plugin_run` returns the commands **to the AI**; it then proposes them to you with `propose_commands`. See [Plugins](#plugins). |
@@ -1298,7 +1298,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 
 ### Version
 
-The version is **0.4.10** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
+The version is **0.4.11** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
 
 ### Installers for each platform
 

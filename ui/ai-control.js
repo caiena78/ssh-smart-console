@@ -22,8 +22,8 @@
       return tab ? `Opened ${tab.name}.` : "It did not open. The user may have cancelled a prompt, or the connection failed; the app shows why.";
     },
     closeTab: closeSsh,
-    settings: () => ({ shell: settings.shell || "", idleLock: settings.idleLock ?? 15 }),
-    setSettings: n => { Object.assign(settings, n); saveConfig(); if ("idleLock" in n) quiet(invoke("vault_set_idle", { minutes: settings.idleLock })); updateStatus(); },
+    settings: () => ({ shell: settings.shell || "", idleLock: settings.idleLock ?? 15, highlights: highlightRules() }),
+    setSettings: n => { Object.assign(settings, n); if (n.highlights === null) delete settings.highlights; saveConfig(); if ("idleLock" in n) quiet(invoke("vault_set_idle", { minutes: settings.idleLock })); updateStatus(); },
     shells: () => shellInfo.list,
     propose: proposeCommands, plugins: () => invoke("plugin_list"), runPlugin,
     readPlugin: name => invoke("plugin_read", { name }),
