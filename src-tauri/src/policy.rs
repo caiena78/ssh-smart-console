@@ -101,8 +101,9 @@ const MAX_TEXT: usize = 500;
 
 /// Control characters (except tab) would hide what is really sent: the review box cannot show them.
 const CONTROL: &str = r"[\x00-\x08\x0B-\x1F\x7F-\x9F]";
-/// The old read-only gate: show, display or ping, with nothing that chains, redirects or substitutes, and no control characters.
-const READ_ONLY: &str = r"^(show|display|ping)\b[^;&`$<>\x00-\x1F\x7F-\x9F]*$";
+/// The old read-only gate: show, display or ping, with nothing that chains, redirects or substitutes, and no control characters. A pipe is
+/// allowed only into a word that filters output (an allow-list: on a Unix shell `| sh` or `| rm` would run), so `| include a|b` asks.
+const READ_ONLY: &str = r"^(show|display|ping)\b[^;&`$<>|\x00-\x1F\x7F-\x9F]*(\|\s*(include|inc|exclude|exc|begin|beg|section|sec|count|grep|egrep)\b[^;&`$<>|\x00-\x1F\x7F-\x9F]*)*$";
 
 /// A pipe into a command that writes the output to a file or a URL: Cisco `| redirect tftp://host/x`, `| append flash:x`, `| tee x`,
 /// Junos `| save x`. These start with `show`, so the read-only rule below would otherwise let them run unasked and copy a config to
@@ -417,6 +418,12 @@ mod tests {
         for c in ["show run | include vlan", "show run | begin interface", "show run | section ospf", "show run | exclude !", "show ip route | count", "show version"] {
             assert_eq!(act(&review, c), Action::Allow, "{c}");
         }
+        // a pipe into anything but a filter word is not a reading pipe: on a Unix shell it runs a command, on some devices it writes a file
+        for c in ["ping -c1 127.0.0.1 | rm -rf x", "ping -c1 h | sh", "ping h | xargs rm x", "show run | file disk:/c.txt", "show run | include a | sh", "show run | bash"] {
+            assert_eq!(act(&review, c), Action::Confirm, "{c}");
+            assert_eq!(act(&readonly, c), Action::Block, "{c}");
+        }
+        assert_eq!(act(&review, "show run | include vlan | exclude 10"), Action::Allow, "filters can be chained");
         assert_eq!(review.evaluate("show run | redirect x", Source::Ai).rule.map(|r| r.id).as_deref(), Some("pipe-writes"), "the user is told which rule asked");
     }
 

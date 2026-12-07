@@ -56,6 +56,12 @@ pub fn hc_from_config(cfg: &Value) -> (Vec<String>, String) {
     (allowed, kv)
 }
 
+/// Logging a session to a file is an admin's choice (log_start is admin-only). An operator's connect may still ask for a log, but only in the
+/// default log folder under a name made from the session's name: never a path of their own, which could overwrite any file the app can write.
+pub fn operator_log(role: web::Role, log: Option<log::Opts>) -> Option<log::Opts> {
+    log.map(|o| if role >= web::Role::Admin { o } else { log::Opts { file: String::new(), dir: String::new(), ..o } })
+}
+
 pub async fn web_dispatch(app: tauri::AppHandle, cmd: &str, a: Value, role: web::Role) -> Result<Value, String> {
     if matches!(cmd, "ssh_connect" | "serial_connect" | "tcp_connect") && role < web::Role::Admin {
         saved_session_allows(&app, cmd, &a)?;
@@ -65,11 +71,11 @@ pub async fn web_dispatch(app: tauri::AppHandle, cmd: &str, a: Value, role: web:
         "ssh_list" => jv(ssh_list(st)),
         "ssh_snapshot" => ssh_snapshot(st, arg!(a, "id")),
         "ssh_connect" => jv(ssh_connect(app.clone(), st, arg!(a, "name"), arg!(a, "host"), arg!(a, "port"), arg!(a, "user"), arg!(a, "key"), arg!(a, "password"),
-            arg!(a, "credential"), arg!(a, "poff"), arg!(a, "pon"), arg!(a, "rows"), arg!(a, "cols"), arg!(a, "log"), arg!(a, "opts")).await?),
+            arg!(a, "credential"), arg!(a, "poff"), arg!(a, "pon"), arg!(a, "rows"), arg!(a, "cols"), operator_log(role, arg!(a, "log")), arg!(a, "opts")).await?),
         "serial_connect" => jv(serial_connect(app.clone(), st, arg!(a, "name"), arg!(a, "port"), arg!(a, "baud"), arg!(a, "dataBits"), arg!(a, "parity"), arg!(a, "stopBits"),
-            arg!(a, "flow"), arg!(a, "poff"), arg!(a, "pon"), arg!(a, "rows"), arg!(a, "cols"), arg!(a, "log")).await?),
+            arg!(a, "flow"), arg!(a, "poff"), arg!(a, "pon"), arg!(a, "rows"), arg!(a, "cols"), operator_log(role, arg!(a, "log"))).await?),
         "tcp_connect" => jv(tcp_connect(app.clone(), st, arg!(a, "name"), arg!(a, "host"), arg!(a, "port"), arg!(a, "telnet"), arg!(a, "poff"), arg!(a, "pon"),
-            arg!(a, "rows"), arg!(a, "cols"), arg!(a, "log"), arg!(a, "term")).await?),
+            arg!(a, "rows"), arg!(a, "cols"), operator_log(role, arg!(a, "log")), arg!(a, "term")).await?),
         "serial_ports" => jv(serial_ports()),
         "serial_break" => jv(serial_break(st, arg!(a, "id")).await?),
         "ssh_write" => jv(ssh_write(st, arg!(a, "id"), arg!(a, "data")).await?),
@@ -298,5 +304,20 @@ mod web_tests {
         for c in ["web_status", "web_configure"] {
             assert_eq!(web::required_role(c), None, "{c}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_operator_cannot_name_the_log_file_but_an_admin_can() {
+        let o = || Some(log::Opts { file: "C:/x/vault.json".into(), dir: "C:/x".into(), format: "raw".into(), append: false, stamp: true, rotate_mb: 5 });
+        let op = operator_log(web::Role::Operator, o()).unwrap();
+        assert_eq!((op.file.as_str(), op.dir.as_str(), op.append, op.stamp), ("", "", false, true), "no path of their own; the other choices stay");
+        assert_eq!(operator_log(web::Role::Viewer, o()).unwrap().file, "");
+        assert_eq!(operator_log(web::Role::Admin, o()).unwrap().file, "C:/x/vault.json");
+        assert!(operator_log(web::Role::Operator, None).is_none());
     }
 }

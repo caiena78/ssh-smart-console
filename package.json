@@ -2,7 +2,7 @@
   "name": "smart-ssh-console",
   "private": true,
   "license": "MIT",
-  "version": "0.4.11",
+  "version": "0.4.12",
   "scripts": {
     "vendor": "node scripts/vendor.mjs",
     "dev": "npm run vendor && cargo build --manifest-path src-tauri/Cargo.toml --bins && cargo run --manifest-path src-tauri/Cargo.toml",

@@ -441,7 +441,7 @@ Case and runs of spaces are ignored. A **TAB** is not a space (a device treats i
 | 1 | block | regex `[\x00-\x08\x0B-\x1F\x7F-\x9F]` | all | Control characters could hide what is really sent; the box cannot show them. |
 | 2 | block | pattern `*{{secret:*` | AI | The app fills in secrets only when you paste: the AI sends commands with placeholders through `propose_commands`. |
 | 3 | confirm (*Read-only*: block) | regex `\|\s*(a\|ap\w*\|red\w*\|te\w*\|sav\w*)\b` | all | A pipe that writes the output to a file or URL: `show run \| redirect tftp://host/x`, `\| append flash:x`, `\| tee x`, Junos `\| save x`. These start with `show`, so without this rule they would run unasked and could copy a config to another host. Abbreviations (`\| redir`, `\| app`) are matched too. Reading pipes (`\| include`, `\| begin`, `\| section`, `\| exclude`, `\| count`) are unaffected. |
-| 4 | allow | regex `^(show\|display\|ping)\b[^;&`$<>\x00-\x1F\x7F-\x9F]*$` | all | The old read-only check: `show`, `display` and `ping` with nothing that chains, redirects or substitutes. A reading pipe is fine (`show run \| include vlan`). |
+| 4 | allow | regex `^(show\|display\|ping)\b[^;&`$<>\x00-\x1F\x7F-\x9F]*$` | all | The old read-only check: `show`, `display` and `ping` with nothing that chains, redirects or substitutes. A pipe is allowed only into a filter word (`include`, `exclude`, `begin`, `section`, `count`, `grep`, and their short forms), so `show run \| include vlan` runs but `ping x \| sh` or `\| include a\|b` asks. |
 | | **default** | | | **Review**: confirm. *Read-only*: block. *Read/write*: allow. |
 
 In the window, **Load this starting point** replaces the editor's rules with *Review*, *Read-only* or *Read/write* (nothing is saved until **Save**). Rule 1 is in all three: control characters are always refused. Rule 3 is also in all three, and *Read-only* refuses a writing pipe instead of asking. The old read-only check is reproduced exactly, except that writing pipes are now asked about: a test checks the starting rules against the old read-only check on a list of tricky lines. A policy you saved before this rule existed does not have it; press **Load this starting point** again, or add the rule yourself.
@@ -1298,7 +1298,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 
 ### Version
 
-The version is **0.4.11** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
+The version is **0.4.12** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
 
 ### Installers for each platform
 
