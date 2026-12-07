@@ -57,6 +57,8 @@ pub fn build_command(shell: &str, command: &str) -> CommandBuilder {
             cmd.args(login);
             if !command.is_empty() {
                 let again = format!("exec {} {}", quote(shell, shell), login.join(" "));
+                // -i as well: with -c a login shell skips ~/.zshrc, where claude's folder is usually added to PATH.
+                if cfg!(target_os = "macos") { cmd.arg("-i"); }
                 cmd.args(["-c", &format!("{command}; {again}")]);
             }
         }
