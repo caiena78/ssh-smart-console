@@ -118,6 +118,7 @@ pub async fn web_dispatch(app: tauri::AppHandle, cmd: &str, a: Value, role: web:
         "plugin_read" => plugin_read(app.clone(), arg!(a, "name")),
         "plugin_write" => jv(plugin_write(app.clone(), arg!(a, "name"), arg!(a, "files"))?),
         "plugin_remove" => jv(plugin_remove(app.clone(), arg!(a, "name"))?),
+        "plugin_sync" => plugin_sync(app.clone()).await, // downloads plugin code that later runs as Python: admin only, like plugin_write
         "hc_defaults" => Ok(hc_defaults()),
         "hc_status" => Ok(hc_status(st)),
         "hc_login" => hc_login(st, arg!(a, "addr"), arg!(a, "namespace"), arg!(a, "mount"), arg!(a, "role"), arg!(a, "browser")).await,

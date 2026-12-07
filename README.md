@@ -997,7 +997,7 @@ Users are kept in `web.json` in the settings folder, with **passwords only as ar
 | Open a session | | **only sessions an admin saved** | any |
 | Run plugins and fill in their forms | | yes | yes |
 | Add, edit or delete saved sessions; settings; logging | | | yes |
-| Vault, saved logins, NetBox, HashiCorp Vault, plugin code | | | yes |
+| Vault, saved logins, NetBox, HashiCorp Vault, plugin code (including syncing the shared plugins) | | | yes |
 | Change the policy; AI approval prompts | | | yes |
 | See the policy and try commands against it | yes | yes | yes |
 | The terminal panel (a shell on this computer, Claude's terminal) | | | yes, opened by hand |
@@ -1298,7 +1298,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 
 ### Version
 
-The version is **0.4.12** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
+The version is **0.4.13** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
 
 ### Installers for each platform
 
