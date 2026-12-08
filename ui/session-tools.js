@@ -146,7 +146,7 @@
   /** A login's username changed: update the copy shown on the sessions that use it. Returns how many. */
   function renameUser(sessions, credId, username) {
     let n = 0;
-    for (const s of sessions) if (s.credential === credId && s.user !== username) { s.user = username; n++; }
+    for (const s of sessions) if (s.credential === credId) { const u = username + (/:[^:]+$/.test(s.user || "") ? s.user.slice(s.user.lastIndexOf(":")) : ""); if (s.user !== u) { s.user = u; n++; } } // keeps a console server's ":port03"
     return n;
   }
 

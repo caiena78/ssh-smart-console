@@ -111,24 +111,32 @@
     saveConfig(); renderList();
   }
   /** A console server by hand: a folder named after it (the root of the tree) with one session per port, each logging in as user:portNN. */
-  async function newConsoleServer(parent) {
+  const portOf = s => /^[^:]*:port(\d+)$/.exec(s.user || "")?.[1];
+  const consoleEntries = path => sessions.filter(s => ST.cleanPath(s.folder || "") === ST.cleanPath(folderOfPath(path)) && portOf(s));
+  async function newConsoleServer(parent, edit) { // edit: the folder path of a console server to change
+    const old = edit ? consoleEntries(edit) : [];
     let creds = [];
     if (vaultState.unlocked) { try { creds = await invoke("vault_list"); } catch {} }
-    const name = h("input", { type: "text", placeholder: "lvr-oob-mgmt-01" }), host = h("input", { type: "text", placeholder: "10.0.0.5" });
-    const port = h("input", { type: "text", value: "22" }), user = h("input", { type: "text", placeholder: "username (when there is no saved login)" });
+    const first = old[0] || {};
+    const name = h("input", { type: "text", placeholder: "lvr-oob-mgmt-01", value: edit ? edit.split("/").pop() : "" }), host = h("input", { type: "text", placeholder: "10.0.0.5", value: first.host || "" });
+    const port = h("input", { type: "text", value: first.port || "22" }), user = h("input", { type: "text", placeholder: "username (when there is no saved login)", value: first.credential ? "" : (first.user || "").split(":")[0] });
     const credSel = h("select", {}, h("option", { value: "" }, "None"), ...creds.map(c => h("option", { value: c.id }, `${c.name} (${c.username})`)));
     const ports = h("textarea", { rows: 8, placeholder: "1 lv-mdf-core-9500(1)\n2 lv-mdf-core-9500(2)\n3 lvr-wan-rtr-01" });
-    const ok = await modal({ title: parent ? `New console server in ${parent}` : "New console server",
+    credSel.value = creds.some(c => c.id === first.credential) ? first.credential : "";
+    ports.value = old.map(s => `${+portOf(s)} ${s.name}`).join("\n");
+    const ok = await modal({ title: edit ? `Edit the console server ${edit}` : parent ? `New console server in ${parent}` : "New console server",
       body: h("div", { class: "form" }, field("Console server name", name, "The folder that holds its ports.", true), field("Address", host), field("SSH port", port),
         field("Saved login", credSel, vaultState.unlocked ? "" : "Unlock the vault to pick one."), field("Or username", user),
         field("Ports", ports, "One per line: the port number, then the name of what is connected. Each becomes a session that logs in as user:portNN.", true)),
-      actions: [{ label: "Cancel" }, { label: "Create", kind: "primary", value: true, onClick: () => {
+      actions: [{ label: "Cancel" }, { label: edit ? "Save" : "Create", kind: "primary", value: true, onClick: () => {
         if (!name.value.trim() || !host.value.trim() || !/^\d+$/.test(port.value.trim())) { toast("Enter a name, an address and the SSH port.", "error"); return false; }
         if (!credSel.value && !user.value.trim()) { toast("Pick a saved login or enter a username.", "error"); return false; }
       } }] });
     if (!ok) return;
     const base = (creds.find(c => c.id === credSel.value)?.username || user.value).trim();
-    const folder = ST.cleanPath((parent ? parent + "/" : "") + name.value);
+    const folder = ST.cleanPath((edit ? edit.split("/").slice(0, -1).join("/") + "/" : parent ? parent + "/" : "") + name.value);
+    sessions = sessions.filter(s => !old.includes(s)); // an edit replaces the ports it listed
+    if (edit && !sessions.some(s => ST.cleanPath(s.folder || "") === ST.cleanPath(edit))) folders = folders.filter(f => f !== ST.cleanPath(edit));
     let n = 0;
     for (const line of ports.value.split("\n")) {
       const m = line.trim().match(/^(?:port\s*)?(\d+)\s*[:=\s-]\s*(.+)$/i);
@@ -182,6 +190,7 @@
     openMenu(null, [
       ["plus", "New folder inside...", "", () => newFolder(path)],
       ["plus", "New console server inside...", "", () => newConsoleServer(folderOfPath(path))],
+      ...(!bucket && consoleEntries(path).length && !consoleEntries(path).some(s => s.netbox) ? [["pencil", "Edit console server...", "", () => newConsoleServer("", path)]] : []),
       ...(bucket ? [] : [["pencil", "Rename or move...", "", () => renameFolderDialog(path)], ["trash", "Delete...", "", () => deleteFolderDialog(path)]]),
       "-",
       ["", "Paste into this folder", "", () => pasteInto(folderOfPath(path)), "", !sessClip],

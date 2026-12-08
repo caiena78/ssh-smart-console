@@ -17,7 +17,11 @@ pub fn resolve_login(st: &App, credential: &str, user: String, key: &str, passwo
         let auth = if key.is_empty() { ssh::Auth::Password(password) } else { ssh::Auth::Key { path: key.into(), passphrase: None } };
         return Ok((user, auth));
     }
-    with_vault(st, |v| login_from(&v.content, credential, key))
+    with_vault(st, |v| {
+        let (name, auth) = login_from(&v.content, credential, key)?;
+        // A console server port is chosen by the login "user:port03": the saved login supplies the user, the session keeps ":port03".
+        Ok((match user.split_once(':') { Some((_, port)) => format!("{name}:{port}"), None => name }, auth))
+    })
 }
 
 /// What a vault login means for one connection. Sessions hold only the login's id, so this runs on every connect and
