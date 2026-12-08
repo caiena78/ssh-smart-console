@@ -110,8 +110,8 @@
     for (const p of ST.folderPaths([{ folder: path }])) folderOpen.set(p, true); // open the new folder and the ones above it
     saveConfig(); renderList();
   }
-  /** A console server by hand: a folder named after it (the root of the tree) with one session per port, each logging in as user:portNN. */
-  const portOf = s => /^[^:]*:port(\d+)$/.exec(s.user || "")?.[1];
+  /** A console server by hand: a folder named after it (the root of the tree) with one session per port, each logging in as user+portNN. */
+  const portOf = s => /[:+]port(\d+)$/i.exec(s.user || "")?.[1];
   const consoleEntries = path => sessions.filter(s => ST.cleanPath(s.folder || "") === ST.cleanPath(folderOfPath(path)) && portOf(s));
   async function newConsoleServer(parent, edit) { // edit: the folder path of a console server to change
     const old = edit ? consoleEntries(edit) : [];
@@ -119,7 +119,7 @@
     if (vaultState.unlocked) { try { creds = await invoke("vault_list"); } catch {} }
     const first = old[0] || {};
     const name = h("input", { type: "text", placeholder: "lvr-oob-mgmt-01", value: edit ? edit.split("/").pop() : "" }), host = h("input", { type: "text", placeholder: "10.0.0.5", value: first.host || "" });
-    const port = h("input", { type: "text", value: first.port || "22" }), user = h("input", { type: "text", placeholder: "username (when there is no saved login)", value: first.credential ? "" : (first.user || "").split(":")[0] });
+    const port = h("input", { type: "text", value: first.port || "22" }), user = h("input", { type: "text", placeholder: "username (when there is no saved login)", value: first.credential ? "" : (first.user || "").replace(/[:+]port\d+$/i, "") });
     const credSel = h("select", {}, h("option", { value: "" }, "None"), ...creds.map(c => h("option", { value: c.id }, `${c.name} (${c.username})`)));
     const ports = h("textarea", { rows: 8, placeholder: "1 lv-mdf-core-9500(1)\n2 lv-mdf-core-9500(2)\n3 lvr-wan-rtr-01" });
     credSel.value = creds.some(c => c.id === first.credential) ? first.credential : "";
@@ -127,7 +127,7 @@
     const ok = await modal({ title: edit ? `Edit the console server ${edit}` : parent ? `New console server in ${parent}` : "New console server",
       body: h("div", { class: "form" }, field("Console server name", name, "The folder that holds its ports.", true), field("Address", host), field("SSH port", port),
         field("Saved login", credSel, vaultState.unlocked ? "" : "Unlock the vault to pick one."), field("Or username", user),
-        field("Ports", ports, "One per line: the port number, then the name of what is connected. Each becomes a session that logs in as user:portNN.", true)),
+        field("Ports", ports, "One per line: the port number, then the name of what is connected. Each becomes a session that logs in as user+portNN.", true)),
       actions: [{ label: "Cancel" }, { label: edit ? "Save" : "Create", kind: "primary", value: true, onClick: () => {
         if (!name.value.trim() || !host.value.trim() || !/^\d+$/.test(port.value.trim())) { toast("Enter a name, an address and the SSH port.", "error"); return false; }
         if (!credSel.value && !user.value.trim()) { toast("Pick a saved login or enter a username.", "error"); return false; }
@@ -141,7 +141,7 @@
     for (const line of ports.value.split("\n")) {
       const m = line.trim().match(/^(?:port\s*)?(\d+)\s*[:=\s-]\s*(.+)$/i);
       if (!m) continue;
-      sessions.push({ folder, name: m[2].trim(), host: host.value.trim(), port: port.value.trim(), user: `${base}:port${m[1].padStart(2, "0")}`, key: "", credential: credSel.value, poff: "", pon: "" });
+      sessions.push({ folder, name: m[2].trim(), host: host.value.trim(), port: port.value.trim(), user: `${base}+port${m[1].padStart(2, "0")}`, key: "", credential: credSel.value, poff: "", pon: "" });
       n++;
     }
     if (!allFolders().includes(folder)) folders = [...folders, folder];
@@ -330,7 +330,7 @@
     credSel.disabled = !vaultState.unlocked;
     const syncCred = () => {
       const c = creds.find(x => x.id === credSel.value);
-      if (c) f.user.value = c.username;
+      if (c) f.user.value = ST.loginUser(c.username, f.user.value); // keeps a console server's +portNN
       f.user.readOnly = !!c;
     };
     credSel.onchange = syncCred;

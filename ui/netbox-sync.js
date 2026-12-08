@@ -149,9 +149,9 @@
     if (r.kind === "console") { // the tree: the console server is the root, in the folder of its own role
       if (!(cfg.overrides || []).some(o => o && o.target === "folder" && matchesAll(r, o.when))) s.folder = renderPath(cfg.consoleFolder || CONSOLE_FOLDER, v);
     }
-    if (r.kind === "console") { // reached through the console server: "user:port03" selects the port; the name stays apart from the device's own SSH session
+    if (r.kind === "console") { // reached through the console server: "user+port03" selects the port; the name stays apart from the device's own SSH session
       s.name += " (console)";
-      if (s.user) s.user += ":port" + String(r.console_port).padStart(2, "0");
+      if (s.user) s.user += "+port" + String(r.console_port).padStart(2, "0");
     }
     const [off, on] = pager === "none" ? ["", ""] : ctx.pagerFor(pager === "auto" ? detectPager(r, cfg.defaultPager) : pager);
     s.poff = off;

@@ -41,13 +41,16 @@
     return out;
   }
 
+  /** A saved login's username for a session: a console server port suffix (":port03" or "+port03") stays on the session. */
+  const loginUser = (username, current) => username + (/[:+]port\d+$/i.exec(current || "")?.[0] || "");
+
   /** Make the planned change in place. `username` is the login's current username, shown on the session. */
   function applyLogin(sessions, plan, o, username) {
     for (const i of plan.change) {
       const s = sessions[i];
       if (o.credId === "") { s.credential = ""; continue; } // the username stays, so the session just asks for a password
       s.credential = o.credId;
-      s.user = username;
+      s.user = loginUser(username, s.user);
       if (o.clearKey) s.key = "";
     }
     return plan.change.length;
@@ -146,7 +149,7 @@
   /** A login's username changed: update the copy shown on the sessions that use it. Returns how many. */
   function renameUser(sessions, credId, username) {
     let n = 0;
-    for (const s of sessions) if (s.credential === credId) { const u = username + (/:[^:]+$/.test(s.user || "") ? s.user.slice(s.user.lastIndexOf(":")) : ""); if (s.user !== u) { s.user = u; n++; } } // keeps a console server's ":port03"
+    for (const s of sessions) if (s.credential === credId) { const u = loginUser(username, s.user); if (s.user !== u) { s.user = u; n++; } }
     return n;
   }
 
@@ -157,7 +160,7 @@
     return n;
   }
 
-  const api = { inScope, planLogin, applyLogin, folderPaths, usage, renameUser, detach, cleanPath, inside, moveSessions, renameFolder, deleteFolder, countIn };
+  const api = { loginUser, inScope, planLogin, applyLogin, folderPaths, usage, renameUser, detach, cleanPath, inside, moveSessions, renameFolder, deleteFolder, countIn };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.SessionTools = api;
 })(typeof window !== "undefined" ? window : globalThis);

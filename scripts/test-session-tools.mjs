@@ -9,6 +9,12 @@ let passed = 0;
 const test = (name, fn) => { fn(); passed++; console.log("ok -", name); };
 const apply = (sessions, o, username = "netadmin") => T.applyLogin(sessions, T.planLogin(sessions, o), o, username);
 
+test("applying a login to a console server port keeps the port: chad.aiena+port01", () => {
+  const s = [{ host: "10.158.8.58", user: "old+port01" }, { host: "10.158.8.58", user: "x:port12" }, { host: "h", user: "a+b" }];
+  T.applyLogin(s, T.planLogin(s, { credId: "c1" }), { credId: "c1" }, "chad.aiena");
+  assert.deepEqual(s.map(x => x.user), ["chad.aiena+port01", "chad.aiena:port12", "chad.aiena"]);
+});
+
 test("applying a login points every session at it and shows its username", () => {
   const s = [ssh("a"), ssh("b"), ssh("c")];
   assert.equal(apply(s, { credId: "c1", scope: { kind: "all" } }), 3);

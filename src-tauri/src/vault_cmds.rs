@@ -10,6 +10,16 @@ pub fn with_vault<T>(st: &App, f: impl FnOnce(&mut vault::Unlocked) -> Result<T,
     f(v)
 }
 
+/// The console server port at the end of a typed username: ":port03" or "+port03" (case ignored), else "".
+fn port_suffix(user: &str) -> &str {
+    let Some(i) = user.rfind([':', '+']) else { return "" };
+    let rest = &user[i + 1..];
+    match rest.get(..4) {
+        Some(p) if p.eq_ignore_ascii_case("port") && rest.len() > 4 && rest[4..].bytes().all(|b| b.is_ascii_digit()) => &user[i..],
+        _ => "",
+    }
+}
+
 /// Username and auth for a connection. A vault login, when chosen, overrides the typed username and password;
 /// the secret never leaves this process.
 pub fn resolve_login(st: &App, credential: &str, user: String, key: &str, password: String) -> Result<(String, ssh::Auth), String> {
@@ -19,8 +29,8 @@ pub fn resolve_login(st: &App, credential: &str, user: String, key: &str, passwo
     }
     with_vault(st, |v| {
         let (name, auth) = login_from(&v.content, credential, key)?;
-        // A console server port is chosen by the login "user:port03": the saved login supplies the user, the session keeps ":port03".
-        Ok((match user.split_once(':') { Some((_, port)) => format!("{name}:{port}"), None => name }, auth))
+        // A console server port is chosen by the login "user+port03": the saved login supplies the user, the session keeps "+port03".
+        Ok((format!("{name}{}", port_suffix(&user)), auth))
     })
 }
 
@@ -39,6 +49,15 @@ pub fn login_from(content: &vault::Content, credential: &str, key: &str) -> Resu
 #[cfg(test)]
 mod login_tests {
     use super::*;
+
+    #[test]
+    fn a_console_port_suffix_is_kept_and_nothing_else() {
+        assert_eq!(port_suffix("chad:port01"), ":port01");
+        assert_eq!(port_suffix("chad+PORT12"), "+PORT12");
+        for none in ["chad", "chad:port", "chad:portx1", "a+b", "port01", "chad.aiena", "é"] {
+            assert_eq!(port_suffix(none), "", "{none}");
+        }
+    }
 
     fn cred(id: &str, user: &str, pw: &str, pass: &str) -> vault::Credential {
         vault::Credential { id: id.into(), name: "n".into(), username: user.into(), password: pw.into(), passphrase: pass.into(), notes: String::new() }
