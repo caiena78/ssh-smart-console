@@ -152,7 +152,7 @@
       }
       return true;
     });
-    return { term, fit };
+    return { term, fit, search };
   }
   // Output can arrive before the tab/terminal is registered (its id is only known once the start call returns): buffer it.
   function route(map, pending, id, chunk) { const x = map.get(id); if (x) x.term.write(chunk); else (pending[id] ??= []).push(chunk); }

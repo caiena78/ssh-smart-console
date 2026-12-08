@@ -99,24 +99,63 @@
   }
 
   const MENUS = {
-    File: () => [
-      ["plus", "New session...", "", () => editSession(-1), "Ctrl+Shift+N"],
-      ["bolt", "Quick connect...", "Connect without saving a session", quickConnect, "Ctrl+Shift+K"],
-      ["plug", "New serial console...", "", () => editSession(-1, "serial")],
-      ["terminal", "New terminal", "", () => newShell(), "Ctrl+Shift+`"],
-      "-",
-      ["", "Reopen closed terminal", closedTerms.length ? closedTerms[closedTerms.length - 1].title : "", reopenTerm, "Ctrl+Shift+T", !closedTerms.length],
-      ["", "Reopen closed session", closedSessions.length ? closedSessions[closedSessions.length - 1].cfg.name : "", reopenSession, "", !closedSessions.length],
-      "-",
-      ["server", "Sync with NetBox...", "", () => netboxWindow("sync")],
-      ["", "Import sessions...", "", () => importSessions()],
-      ["", "Import SecureCRT sessions...", "", () => importSessions("import_securecrt")],
-      ["", "Export sessions...", "", exportSessions],
-      ["server", WEB ? "Web users..." : "Web interface...", WEB ? "Add people and set what they may do" : "Let people use this app from a browser", WEB ? webUsersDialog : webSettings],
-      ["server", "Remote servers...", "Use another computer's sessions from here", remoteServers],
-      "-",
-      ["", "Quit", "", () => invoke("quit")],
-    ],
+    File: () => {
+      const s = ssh.get(activeSsh), none = !s, closed = [...ssh.values()].filter(x => x.closed && !x.attached), live = [...ssh.values()].filter(x => !x.closed && !x.attached);
+      const remote = s && !isSerial(s.cfg) && !isNet(s.cfg);
+      return [
+        ["link", "Connect...", "", () => { const l = chosen(); if (l.length) l.forEach(openSession); else { if (!layout.sidebar) toggleSidebar(); $("filter").focus(); toast("Pick a session in the list, then choose Connect.", "info"); } }],
+        ["bolt", "Quick Connect...", "", quickConnect, "Ctrl+Shift+K"],
+        ["terminal", "Connect Local Shell", "", () => newShell(), "Ctrl+Shift+`"],
+        "-",
+        ["refresh", "Reconnect", "", () => reconnectTab(s), "", none || !s.closed || s.attached],
+        ["", "Reconnect All...", "", () => closed.forEach(reconnectTab), "", !closed.length],
+        ["plug", "Disconnect", "", () => disconnectTab(s), "", none || s.closed || s.attached],
+        ["", "Disconnect All", "", () => live.forEach(disconnectTab), "", !live.length],
+        "-",
+        ["plus", "Clone Session", "", () => openSession({ ...s.cfg }), "", none],
+        ["", "Connect SFTP Session", "", () => sftpWindow(s), "", none || !remote || s.closed],
+        "-",
+        ["", s?.logging ? "Stop Logging" : "Log Session", s?.logging ? s.logPath : "", () => (s.logging ? stopLog(s) : startLogDialog(s)), "", none || s.closed],
+        "-",
+        ["plus", "New session...", "", () => editSession(-1), "Ctrl+Shift+N"],
+        ["plug", "New serial console...", "", () => editSession(-1, "serial")],
+        ["", "Reopen closed terminal", closedTerms.length ? closedTerms[closedTerms.length - 1].title : "", reopenTerm, "Ctrl+Shift+T", !closedTerms.length],
+        ["", "Reopen closed session", closedSessions.length ? closedSessions[closedSessions.length - 1].cfg.name : "", reopenSession, "", !closedSessions.length],
+        "-",
+        ["server", "Sync with NetBox...", "", () => netboxWindow("sync")],
+        ["", "Import sessions...", "", () => importSessions()],
+        ["", "Import SecureCRT sessions...", "", () => importSessions("import_securecrt")],
+        ["", "Export sessions...", "", exportSessions],
+        ["server", WEB ? "Web users..." : "Web interface...", WEB ? "Add people and set what they may do" : "Let people use this app from a browser", WEB ? webUsersDialog : webSettings],
+        ["server", "Remote servers...", "Use another computer's sessions from here", remoteServers],
+        "-",
+        ["", "Exit", "", () => invoke("quit")],
+      ];
+    },
+    Edit: () => {
+      const s = ssh.get(activeSsh), none = !s, sel = !!s?.term.hasSelection(), noWrite = none || s.closed || s.attached;
+      const paste = fn => async () => { try { s.term.paste(fn(await navigator.clipboard.readText())); s.term.focus(); } catch (e) { toast(String(e), "error"); } };
+      const wipe = (...codes) => () => { s.term.write(codes.map(c => String.fromCharCode(27) + "[" + c).join("")); s.term.focus(); }; // ESC [ 3 J drops the scrollback, ESC [ 2 J clears the screen, ESC [ H homes the cursor
+      return [
+        ["copy", "Copy", "", () => quiet(navigator.clipboard.writeText(s.term.getSelection())), "Ctrl+Shift+C", !sel],
+        ["paste", "Paste", "", paste(t => t), "Ctrl+Shift+V", noWrite],
+        ["", "Copy and Paste", "", async () => { await navigator.clipboard.writeText(s.term.getSelection()); paste(t => t)(); }, "", !sel || noWrite],
+        ["", "Paste as Quotation", "Each line starts with >", paste(t => t.replace(/^/gm, "> ")), "", noWrite],
+        ["", "Select All", "", () => s.term.selectAll(), "", none],
+        ["search", "Find...", "", () => findBar(s.el, s.term, s.search), "Ctrl+Shift+F", none],
+        "-",
+        ["terminal", "Go to Command Window", "The terminal panel", () => { if (!layout.panel) togglePanel(); terms.get(activeTerm)?.term.focus(); }],
+        ["", "Go to Session Window", "", () => s.term.focus(), "", none],
+        ["", "Go to Command Manager", "", libraryWindow],
+        "-",
+        ["", "Clear Scrollback", "", wipe("3J"), "", none],
+        ["", "Clear Screen", "", wipe("2J", "H"), "", none],
+        ["", "Clear Screen and Scrollback", "", wipe("3J", "2J", "H"), "", none],
+        "-",
+        ["", "Send Break", "Serial console", () => invoke("serial_break", { id: s.id }).then(() => toast("Break sent.", "ok")).catch(e => toast(String(e), "error")), "", noWrite || !isSerial(s.cfg)],
+        ["", "Reset", "Clear the terminal's state", () => s.term.reset(), "", none],
+      ];
+    },
     Vault: () => [
       !vaultState.exists ? ["lock", "Create vault...", "", createVault]
         : vaultState.unlocked ? ["lock", "Lock vault", "", lockVault] : ["unlock", "Unlock vault...", "", unlockVault],
@@ -157,10 +196,10 @@
     Help: () => [["help", "How the AI uses your sessions", "", help], ["help", "About...", "Version and the GitHub page", about]],
   };
   // In a browser a role limits the menus; the server refuses what a role may not do either way.
-  const WEB_NEVER = ["Quit", "TFTP server...", "Neighbor discovery...", "Import sessions...", "Import SecureCRT sessions...", "Export sessions...", "Back up vault...", "Remote servers..."]; // these open dialogs on the host computer
-  const WEB_ADMIN = ["Terminal defaults and color schemes...", "Command library...", "Keyword colors...", "New session...", "New serial console...", "New terminal", "Reopen closed terminal", "Sync with NetBox...", "Web users...", "Hide terminal panel", "Show terminal panel",
+  const WEB_NEVER = ["Exit", "Connect SFTP Session", "TFTP server...", "Neighbor discovery...", "Import sessions...", "Import SecureCRT sessions...", "Export sessions...", "Back up vault...", "Remote servers..."]; // these open dialogs on the host computer
+  const WEB_ADMIN = ["Terminal defaults and color schemes...", "Command library...", "Keyword colors...", "New session...", "New serial console...", "New terminal", "Connect Local Shell", "Log Session", "Stop Logging", "Go to Command Window", "Go to Command Manager", "Reopen closed terminal", "Sync with NetBox...", "Web users...", "Hide terminal panel", "Show terminal panel",
     "Terminal shell...", "Claude's instructions...", "Turn off AI app control", "Turn on AI app control"];
-  const WEB_OPERATOR = ["Plugins...", "Reopen closed session", "Send to sessions..."];
+  const WEB_OPERATOR = ["Connect...", "Quick Connect...", "Reconnect", "Reconnect All...", "Disconnect", "Disconnect All", "Clone Session", "Paste", "Copy and Paste", "Paste as Quotation", "Send Break", "Plugins...", "Reopen closed session", "Send to sessions..."];
   function menuItems(name) {
     let items = MENUS[name]();
     if (!WEB) return items.filter(i => i === "-" || i[1] !== "Web users...");

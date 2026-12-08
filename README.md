@@ -173,15 +173,25 @@ SecureCRT items that are not here, because the app has no such thing yet: Lock, 
 
 | Menu | Item | What it does |
 |---|---|---|
-| **File** | New session | Open the session dialog |
-| | New serial console | Open the session dialog set to a serial console |
+| **File** | Connect | Connect the sessions selected in the list |
+| | Quick Connect | Connect now without picking a saved session (Ctrl+Shift+K) |
+| | Connect Local Shell | A new terminal in your default shell |
+| | Reconnect, Reconnect All | Reconnect the active tab, or every disconnected tab |
+| | Disconnect, Disconnect All | |
+| | Clone Session | Another connection to the same device |
+| | Connect SFTP Session | Browse, upload and download on the active SSH tab |
+| | Log Session | Save the active tab to a file (the item reads Stop Logging while it runs) |
+| | New session, New serial console | Open the session dialog |
+| | Reopen closed terminal, Reopen closed session | Relaunch the last one you closed |
 | | Sync with NetBox | Open the NetBox window on its Sync tab |
-| | New terminal | A new terminal in your default shell |
-| | Reopen closed terminal | Relaunch the last terminal you closed (up to 10 are remembered this run) |
-| | Reopen closed session | Reconnect the last tab you closed |
-| | Import sessions | Add sessions from a JSON file |
-| | Export sessions | Write your sessions to a JSON file, without passwords |
-| | Quit | Close the app |
+| | Import sessions, Export sessions | A JSON file, without passwords |
+| | Exit | Close the app |
+| **Edit** | Copy, Paste, Copy and Paste | On the active SSH tab |
+| | Paste as Quotation | Paste with > at the start of each line |
+| | Select All, Find | Ctrl+Shift+F finds in the tab |
+| | Go to Command Window, Session Window, Command Manager | Jump to the terminal panel, the active tab, or the command library |
+| | Clear Scrollback, Clear Screen, Clear Screen and Scrollback | Only what you see here; the device is not told |
+| | Send Break, Reset | Break works on a serial console; Reset clears the terminal's state |
 | **Vault** | Create / Unlock / Lock vault | |
 | | Saved logins | Add, edit, copy, and delete logins; see how many sessions use each |
 | | Apply a login to sessions | Point many sessions at one saved login at once |
@@ -1003,7 +1013,7 @@ Users are kept in `web.json` in the settings folder, with **passwords only as ar
 | The terminal panel (a shell on this computer, Claude's terminal) | | | yes, opened by hand |
 | Web users | | | yes |
 
-Never available in the browser, whatever the role: **Quit**, **Import/Export sessions**, **Back up vault**, choosing or opening Claude's instructions file (they open dialogs or editors on this computer), and the web interface's own settings. A command added to the app later is closed to the web until it is given a role.
+Never available in the browser, whatever the role: **Exit**, **Import/Export sessions**, **Back up vault**, choosing or opening Claude's instructions file (they open dialogs or editors on this computer), and the web interface's own settings. A command added to the app later is closed to the web until it is given a role.
 
 ### What is shared
 
@@ -1300,7 +1310,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 
 ### Version
 
-The version is **0.4.16** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
+The version is **0.4.17** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
 
 ### Installers for each platform
 
