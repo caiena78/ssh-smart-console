@@ -306,4 +306,14 @@ test("a session you made yourself is never touched, whatever the options", () =>
   }
 });
 
+test("a console record connects through the console server, as user:portNN, in a folder named after the console server", () => {
+  const b = N.buildSession(rec({ kind: "console", id: 10, ip: "10.0.0.5", console_port: 3 }), cfg({ credential: "c1" }), ctx);
+  assert.equal(b.session.host, "10.0.0.5");
+  assert.equal(b.session.user, `${ctx.creds.get("c1").username}:port03`);
+  assert.equal(b.session.name, "EC-2H4-9300S-4 (console)");
+  const t = N.buildSession(rec({ kind: "console", console_port: 3, console_server: "oob-01", console_server_role: "Console Server" }), cfg(), ctx);
+  assert.equal(t.session.folder, "NetBox/East Campus/Console Server/oob-01", "the console server is the root of the tree");
+  assert.equal(N.buildSession(rec({ kind: "console", console_port: 3 }), cfg(), ctx).session.user, "", "no login, so no port suffix");
+});
+
 console.log(`\n${passed} tests passed`);

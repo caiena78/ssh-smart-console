@@ -45,6 +45,7 @@
       region: r.region, region_slug: r.region_slug, tenant: r.tenant, tenant_slug: r.tenant_slug,
       location: r.location, rack: r.rack, ip: r.ip, serial: r.serial, description: r.description, kind: r.kind,
       tags: (r.tags || []).join(", "),
+      console_server: r.console_server, console_server_role: r.console_server_role, console_server_role_slug: r.console_server_role_slug,
     };
     for (const [k, val] of Object.entries(r.cf || {})) v["cf_" + k] = val;
     for (const k of Object.keys(v)) v[k] = v[k] == null ? "" : String(v[k]);
@@ -145,6 +146,13 @@
     if (!s.host) return { skip: "no primary IP address" };
     const login = s.credential && ctx.creds && ctx.creds.get(s.credential);
     if (login) s.user = login.username;
+    if (r.kind === "console") { // the tree: the console server is the root, in the folder of its own role
+      if (!(cfg.overrides || []).some(o => o && o.target === "folder" && matchesAll(r, o.when))) s.folder = renderPath(cfg.consoleFolder || CONSOLE_FOLDER, v);
+    }
+    if (r.kind === "console") { // reached through the console server: "user:port03" selects the port; the name stays apart from the device's own SSH session
+      s.name += " (console)";
+      if (s.user) s.user += ":port" + String(r.console_port).padStart(2, "0");
+    }
     const [off, on] = pager === "none" ? ["", ""] : ctx.pagerFor(pager === "auto" ? detectPager(r, cfg.defaultPager) : pager);
     s.poff = off;
     s.pon = on;
@@ -211,9 +219,10 @@
     return [...sessions.filter(s => !drop.has(s)), ...p.add];
   }
 
+  const CONSOLE_FOLDER = "NetBox/{site}/{console_server_role}/{console_server}";
   const defaults = () => ({
     query: "status=active", includeVMs: false, vmQuery: "status=active", filters: [],
-    folder: "NetBox/{site}/{role}", name: "{device_name}", nameAsHost: false, port: "22", credential: "", user: "", key: "",
+    folder: "NetBox/{site}/{role}", consoleFolder: CONSOLE_FOLDER, name: "{device_name}", nameAsHost: false, port: "22", credential: "", user: "", key: "",
     pager: "auto", defaultPager: "None", overrides: [],
     syncTree: true, syncMoved: false, copyMoved: true, // see options()
   });

@@ -290,6 +290,33 @@ pub fn fetch_entry(conn: &Conn, e: &Value) -> Result<Value, String> {
     })
 }
 
+/// One "console" record per cabled console-server port: the device on the other end of the cable (its site and role), but
+/// reached through the console server's address, with the port number in `console_port`. Both devices must be in `records`.
+fn console_records(ports: &[Value], records: &[Value]) -> Vec<Value> {
+    let by_id: HashMap<i64, &Value> = records.iter().filter(|r| r["kind"] == "device").filter_map(|r| Some((r["id"].as_i64()?, r))).collect();
+    ports
+        .iter()
+        .filter_map(|p| {
+            let peer = by_id.get(&p["link_peers"][0]["device"]["id"].as_i64()?)?;
+            let server = by_id.get(&p["device"]["id"].as_i64()?)?;
+            let n: u32 = s(&p["name"]).trim_start_matches(|c: char| !c.is_ascii_digit()).parse().ok()?; // "Port 12" -> 12
+            let ip = s(&server["ip"]);
+            if ip.is_empty() {
+                return None;
+            }
+            let mut r = (*peer).clone();
+            r["kind"] = json!("console");
+            r["id"] = p["id"].clone();
+            r["ip"] = json!(ip);
+            r["console_port"] = json!(n);
+            r["console_server"] = server["name"].clone();
+            r["console_server_role"] = server["role"].clone();
+            r["console_server_role_slug"] = server["role_slug"].clone();
+            Some(r)
+        })
+        .collect()
+}
+
 /// Devices (and optionally virtual machines) as flat records. `query` and `vm_query` are extra NetBox API filters.
 pub fn fetch(conn: &Conn, query: &str, include_vms: bool, vm_query: &str) -> Result<Value, String> {
     let (agent, query, vm_query) = (agent()?, clean_query(query)?, clean_query(vm_query)?);
@@ -304,6 +331,9 @@ pub fn fetch(conn: &Conn, query: &str, include_vms: bool, vm_query: &str) -> Res
         vms = rows.len();
         records.extend(rows.iter().map(|d| record("virtual_machine", d, &sites)));
     }
+    let ports = get_all(&agent, conn, &format!("/api/dcim/console-server-ports/?limit={PAGE}&cabled=true"))?;
+    let consoles = console_records(&ports, &records);
+    records.extend(consoles);
     Ok(json!({"records": records, "devices": devices.len(), "vms": vms, "sites": sites.len()}))
 }
 
@@ -425,6 +455,7 @@ mod tests {
         let site_rows = json!({"results": [{"id": 7, "name": "East Campus", "region": {"name": "West", "slug": "west"}}], "next": null});
         let (url, seen) = fake_netbox(vec![
             ("/api/dcim/sites/", 200, site_rows.to_string()),
+            ("/api/dcim/console-server-ports/", 200, json!({"results": [], "next": null}).to_string()),
             ("/api/dcim/devices/?limit=1000&offset=1", 200, page2.to_string()),
             ("/api/dcim/devices/", 200, page1.to_string()),
         ]);
@@ -434,9 +465,22 @@ mod tests {
         assert_eq!(names, ["EC-2H4-9300S-4", "EC-core-1"]);
         assert_eq!(out["records"][1]["region"], "West", "site details reach devices on a later page too");
         let log = seen.lock().unwrap().clone();
-        assert_eq!(log.len(), 3, "sites, then two pages of devices, nothing sent to the other host: {log:?}");
+        assert_eq!(log.len(), 4, "sites, two pages of devices, console ports, nothing sent to the other host: {log:?}");
         assert!(log.iter().all(|l| l.to_lowercase().contains("authorization: token tok123")), "{log:?}");
         assert!(log[1].starts_with("/api/dcim/devices/?limit=1000&status=active"), "the user's filter is sent: {log:?}");
+    }
+
+    #[test]
+    fn a_cabled_console_port_becomes_a_record_of_the_device_on_the_other_end() {
+        let rec = |id: i64, name: &str, ip: &str, role: &str| json!({"kind": "device", "id": id, "name": name, "ip": ip, "role": role, "role_slug": role.to_lowercase()});
+        let records = [rec(1, "oob-01", "10.0.0.5", "Console Server"), rec(2, "core-1", "10.0.1.1", "Core"), rec(3, "nomgmt", "", "Console Server")];
+        let port = |id: i64, srv: i64, name: &str, peer: i64| json!({"id": id, "name": name, "device": {"id": srv}, "link_peers": [{"device": {"id": peer}}]});
+        let ports = [port(10, 1, "Port 3", 2), port(11, 1, "Port X", 2), port(12, 3, "Port 1", 2), port(13, 1, "Port 4", 99)];
+        let out = console_records(&ports, &records);
+        assert_eq!(out.len(), 1, "no number, no console-server address, or an unknown device: skipped");
+        assert_eq!((out[0]["kind"].as_str(), out[0]["name"].as_str(), out[0]["role"].as_str()), (Some("console"), Some("core-1"), Some("Core")));
+        assert_eq!((out[0]["console_server"].as_str(), out[0]["console_server_role"].as_str()), (Some("oob-01"), Some("Console Server")));
+        assert_eq!((out[0]["id"].as_i64(), out[0]["ip"].as_str(), out[0]["console_port"].as_i64()), (Some(10), Some("10.0.0.5"), Some(3)));
     }
 
     #[test]
@@ -536,7 +580,8 @@ mod tests {
         let empty = json!({"results": [], "next": null}).to_string();
         let vm = json!({"results": [{"id": 1, "name": "vm1", "primary_ip4": {"address": "10.5.5.5/24"}}], "next": null}).to_string();
         let (url, seen) = fake_netbox(vec![
-            ("/api/dcim/sites/", 200, empty.clone()), ("/api/dcim/devices/", 200, empty),
+            ("/api/dcim/sites/", 200, empty.clone()), ("/api/dcim/devices/", 200, empty.clone()),
+            ("/api/dcim/console-server-ports/", 200, empty),
             ("/api/virtualization/virtual-machines/", 200, vm),
         ]);
         let out = fetch(&Conn { url, token: "t".into() }, "status=active", true, "cluster=a").unwrap();
