@@ -25,7 +25,7 @@
   const isSerial = c => c.type === "serial";
   const framing = c => `${c.baud || 9600} ${c.data || 8}${{ odd: "O", even: "E" }[c.parity] || "N"}${c.stop || 1}`;
   const isNet = c => c.type === "telnet" || c.type === "tcp";
-  const where = c => (isNet(c) ? `${c.host}:${c.port} ${c.type}` : isSerial(c) ? `${c.port} ${framing(c)}` : `${c.user}@${c.host}:${c.port || 22}`);
+  const where = c => (isNet(c) ? `${c.host}:${c.port} ${c.type}` : isSerial(c) ? `${c.port} ${framing(c)}` : `${SessionTools.loginFor(c)}@${c.host}:${c.port || 22}`);
 
   // ---------- tiny DOM helpers ----------
   const h = (tag, props = {}, ...kids) => {

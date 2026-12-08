@@ -149,9 +149,9 @@
     if (r.kind === "console") { // the tree: the console server is the root, in the folder of its own role
       if (!(cfg.overrides || []).some(o => o && o.target === "folder" && matchesAll(r, o.when))) s.folder = renderPath(cfg.consoleFolder || CONSOLE_FOLDER, v);
     }
-    if (r.kind === "console") { // reached through the console server: "user+port03" selects the port; the name stays apart from the device's own SSH session
+    if (r.kind === "console") { // reached through the console server, logging in as user+port03; the name stays apart from the device's own SSH session
       s.name += " (console)";
-      if (s.user) s.user += "+port" + String(r.console_port).padStart(2, "0");
+      s.consolePort = String(r.console_port).padStart(2, "0");
     }
     const [off, on] = pager === "none" ? ["", ""] : ctx.pagerFor(pager === "auto" ? detectPager(r, cfg.defaultPager) : pager);
     s.poff = off;
@@ -161,7 +161,7 @@
   }
 
   // The fields a sync owns. Anything else on a session (such as a note) is left alone.
-  const MANAGED = ["folder", "name", "host", "port", "user", "key", "credential", "poff", "pon"];
+  const MANAGED = ["folder", "name", "host", "port", "user", "key", "credential", "poff", "pon", "consolePort"];
   const MOVED_FIELDS = MANAGED.filter(f => f !== "folder"); // a session the user moved keeps the folder they chose
   const keyOf = x => `${x.kind}:${x.id}`;
 
@@ -189,6 +189,8 @@
       seen.add(k);
       if (!b.session.credential && !b.session.user) out.noLogin++;
       const ex = existing.get(k), mv = pinned.get(k);
+      const had = (ex || mv)?.s; // a login applied by hand stays when the sync sets none
+      if (had && !b.session.credential && !b.session.user) Object.assign(b.session, { user: had.user || "", credential: had.credential || "", key: had.key || "" });
       if (tree) {
         if (!ex) { if (!mv || !moved || copy) out.add.push(b.session); } // new, or moved out of the tree and so missing from it
         else if (MANAGED.some(f => (ex.s[f] ?? "") !== (b.session[f] ?? ""))) out.update.push({ index: ex.i, before: ex.s, after: b.session });

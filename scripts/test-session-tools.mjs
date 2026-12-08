@@ -15,6 +15,12 @@ test("applying a login to a console server port keeps the port: chad.aiena+port0
   assert.deepEqual(s.map(x => x.user), ["chad.aiena+port01", "chad.aiena:port12", "chad.aiena"]);
 });
 
+test("a session connects as user+portNN when it has a console server port", () => {
+  assert.equal(T.loginFor({ user: "chad.aiena", consolePort: "1" }), "chad.aiena+port01");
+  assert.equal(T.loginFor({ user: "chad.aiena:port07", consolePort: "01" }), "chad.aiena+port01", "an old suffix is replaced, not doubled");
+  assert.equal(T.loginFor({ user: "chad.aiena" }), "chad.aiena");
+});
+
 test("applying a login points every session at it and shows its username", () => {
   const s = [ssh("a"), ssh("b"), ssh("c")];
   assert.equal(apply(s, { credId: "c1", scope: { kind: "all" } }), 3);

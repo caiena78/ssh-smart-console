@@ -111,7 +111,7 @@
     saveConfig(); renderList();
   }
   /** A console server by hand: a folder named after it (the root of the tree) with one session per port, each logging in as user+portNN. */
-  const portOf = s => /[:+]port(\d+)$/i.exec(s.user || "")?.[1];
+  const portOf = s => s.consolePort || /[:+]port(\d+)$/i.exec(s.user || "")?.[1]; // older sessions kept the port in the username
   const consoleEntries = path => sessions.filter(s => ST.cleanPath(s.folder || "") === ST.cleanPath(folderOfPath(path)) && portOf(s));
   async function newConsoleServer(parent, edit) { // edit: the folder path of a console server to change
     const old = edit ? consoleEntries(edit) : [];
@@ -141,7 +141,7 @@
     for (const line of ports.value.split("\n")) {
       const m = line.trim().match(/^(?:port\s*)?(\d+)\s*[:=\s-]\s*(.+)$/i);
       if (!m) continue;
-      sessions.push({ folder, name: m[2].trim(), host: host.value.trim(), port: port.value.trim(), user: `${base}+port${m[1].padStart(2, "0")}`, key: "", credential: credSel.value, poff: "", pon: "" });
+      sessions.push({ folder, name: m[2].trim(), host: host.value.trim(), port: port.value.trim(), user: base, consolePort: m[1].padStart(2, "0"), key: "", credential: credSel.value, poff: "", pon: "" });
       n++;
     }
     if (!allFolders().includes(folder)) folders = [...folders, folder];
@@ -185,9 +185,10 @@
     for (const p of ST.folderPaths([{ folder: target }])) folderOpen.set(p, true);
     saveConfig(); renderList();
   }
-  function folderMenu(path, ev) {
+  function folderMenu(path, ev, self) { // self: the console server session shown as this folder
     const bucket = path === "Sessions"; // the top level: it cannot be renamed, moved or deleted
     openMenu(null, [
+      ...(self ? [["plug", "Connect to the console server", "", () => openSession(self)], ["pencil", "Edit the console server session...", "", () => editSession(sessions.indexOf(self))], "-"] : []),
       ["plus", "New folder inside...", "", () => newFolder(path)],
       ["plus", "New console server inside...", "", () => newConsoleServer(folderOfPath(path))],
       ...(!bucket && consoleEntries(path).length && !consoleEntries(path).some(s => s.netbox) ? [["pencil", "Edit console server...", "", () => newConsoleServer("", path)]] : []),
@@ -267,6 +268,16 @@
       }
       node.items.push([s, i]);
     });
+    // A console server's folder (its ports) and its own session share a name: show them as one row, the folder, which connects to it.
+    const adopt = node => {
+      for (const [name, kid] of node.kids) {
+        const isPort = s => portOf(s) || s.netbox?.kind === "console";
+        const at = kid.items.some(([s]) => isPort(s)) ? node.items.findIndex(([s]) => !isPort(s) && (s.name || "").toLowerCase() === name.toLowerCase()) : -1;
+        if (at >= 0) kid.self = node.items.splice(at, 1)[0];
+        adopt(kid);
+      }
+    };
+    adopt(root);
     $("list").textContent = "";
     if (!root.kids.size && !root.items.length) {
       $("list").append(h("div", { class: "nolist" }, sessions.length ? "No sessions match." : "No saved sessions yet."));
@@ -281,10 +292,15 @@
     const build = (name, node, path, depth) => {
       // Open by default: the first two levels, and any folder that is just a doorway to a single sub-folder.
       const open = q ? true : folderOpen.has(path) ? folderOpen.get(path) : depth < 2 || (node.kids.size === 1 && !node.items.length);
+      const self = node.self?.[0]; // the console server itself, when this folder holds its ports
       const d = h("details", { class: depth ? "sub" : "", open: open ? "" : null },
-        h("summary", {}, ic("right"), h("span", {}, name), h("span", { class: "count" }, String(total(node)))));
+        h("summary", self ? { title: where(self) } : {}, ic("right"), self ? led(openKeys.has(where(self)) ? "ok" : "") : null, h("span", {}, name),
+          self && self.netbox ? h("span", { class: "tag" }, "NetBox") : null,
+          self && can("operator") ? btn("plug", "Connect to the console server", () => openSession(self)) : null,
+          h("span", { class: "count" }, String(total(node)))));
       d.firstChild.firstChild.classList.add("chev");
       const sum = d.firstChild;
+      if (self && can("operator")) sum.ondblclick = () => openSession(self);
       sum.classList.toggle("sel", !picked.size && selFolder === folderOfPath(path));
       sum.addEventListener("click", () => {
         selFolder = folderOfPath(path); picked.clear(); paintSel();
@@ -292,7 +308,7 @@
         sum.classList.add("sel");
       });
       if (can("admin")) {
-        sum.oncontextmenu = e => { e.preventDefault(); e.stopPropagation(); folderMenu(path, e); };
+        sum.oncontextmenu = e => { e.preventDefault(); e.stopPropagation(); folderMenu(path, e, self); };
         dropTarget(sum, folderOfPath(path));
         if (path !== "Sessions") { // the top level cannot be moved
           sum.draggable = true;
@@ -364,8 +380,14 @@
     const flowSel = pick([["none", "None"], ["hardware", "Hardware (RTS/CTS)"], ["software", "Software (XON/XOFF)"]], ser.flow || "none");
 
     // the rows that only SSH has: telnet and raw TCP sign in at the device's own prompt
+    // A console server port: the login becomes user+port01, so the console server connects you to what is on port 1.
+    const cport = h("input", { type: "text", value: portOf(cur) || "", placeholder: "e.g. 1 (empty: not a console server port)" });
+    const cportHint = h("span", { class: "hint" });
+    const showLogin = () => { cportHint.textContent = cport.value.trim() ? `Connects as ${ST.loginFor({ user: f.user.value.trim() || "user", consolePort: cport.value.trim() })}` : ""; };
+    cport.oninput = f.user.oninput = showLogin; credSel.addEventListener("change", showLogin); showLogin();
     const loginRows = [field("Saved login", credSel, credNote, true),
       field("Username", f.user, "", true),
+      field("Console server port", cport, "", true), cportHint,
       field("Private key file", f.key, "Leave empty to use a password. You are asked for it each time you connect.", true)];
     const grpSsh = h("div", { class: "grp" },
       field("Host or IP address", f.host), field("Port", f.port),
@@ -449,6 +471,9 @@
         if (!s.host || !s.user) { toast("Enter a host and a username.", "error"); return false; }
         s.name = s.name || s.host;
         s.credential = vaultState.unlocked ? credSel.value : (cur.credential || ""); // locked: keep whatever it had
+        const cp = cport.value.trim();
+        if (cp && !/^\d{1,3}$/.test(cp)) { toast("The console server port is a number, such as 1.", "error"); return false; }
+        if (cp) { s.consolePort = cp.padStart(2, "0"); s.user = s.user.replace(/[:+]port\d+$/i, ""); }
         if (agentOn.checked) s.agent = true;
         if (jumpSel.value) s.jump = jumpSel.value;
         if (fwd.value.trim()) s.forwards = fwd.value.trim();

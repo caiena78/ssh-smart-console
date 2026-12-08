@@ -245,7 +245,7 @@
             parity: cfg.parity || "none", stopBits: +cfg.stop || 1, flow: cfg.flow || "none",
           })
         : await invoke("ssh_connect", {
-            ...common, name: cfg.name || cfg.host, host: cfg.host, port: +cfg.port || 22, user: cfg.user, key: cfg.key || "", password: pw,
+            ...common, name: cfg.name || cfg.host, host: cfg.host, port: +cfg.port || 22, user: SessionTools.loginFor(cfg), key: cfg.key || "", password: pw,
             credential: cfg.credential || "", // a vault login: the app looks up the secret itself
             opts: { agent: !!cfg.agent, jump: cfg.jump || "", jumpPassword: jumpPw, term: termOpt(cfg, "term", ""), forwards: cfg.forwards || "", proxy: cfg.proxy || "" },
           });
@@ -294,7 +294,7 @@
     const pw = h("input", { type: "password", autocomplete: "off" });
     let value = null;
     await modal({
-      title: `Password for ${cfg.user}@${cfg.host}`,
+      title: `Password for ${SessionTools.loginFor(cfg)}@${cfg.host}`,
       body: h("div", { class: "form" }, field("Password", pw, "Passwords are never saved.", true)),
       actions: [{ label: "Cancel" }, { label: "Connect", kind: "primary", onClick: () => { value = pw.value; } }],
     });

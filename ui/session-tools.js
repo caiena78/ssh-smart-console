@@ -42,7 +42,11 @@
   }
 
   /** A saved login's username for a session: a console server port suffix (":port03" or "+port03") stays on the session. */
-  const loginUser = (username, current) => username + (/[:+]port\d+$/i.exec(current || "")?.[0] || "");
+  const PORT_SUFFIX = /[:+]port\d+$/i;
+  const loginUser = (username, current) => username + (PORT_SUFFIX.exec(current || "")?.[0] || "");
+
+  /** The login a session connects as. A console server port (session.consolePort) is added to it: chad.aiena + port 1 = chad.aiena+port01. */
+  const loginFor = s => s.consolePort ? `${String(s.user || "").replace(PORT_SUFFIX, "")}+port${String(s.consolePort).padStart(2, "0")}` : (s.user || "");
 
   /** Make the planned change in place. `username` is the login's current username, shown on the session. */
   function applyLogin(sessions, plan, o, username) {
@@ -160,7 +164,7 @@
     return n;
   }
 
-  const api = { loginUser, inScope, planLogin, applyLogin, folderPaths, usage, renameUser, detach, cleanPath, inside, moveSessions, renameFolder, deleteFolder, countIn };
+  const api = { loginUser, loginFor, inScope, planLogin, applyLogin, folderPaths, usage, renameUser, detach, cleanPath, inside, moveSessions, renameFolder, deleteFolder, countIn };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.SessionTools = api;
 })(typeof window !== "undefined" ? window : globalThis);

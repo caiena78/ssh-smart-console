@@ -1,6 +1,7 @@
 // Tests for ui/netbox-sync.js. Run: node scripts/test-netbox-sync.mjs
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+const ST = createRequire(import.meta.url)("../ui/session-tools.js");
 const N = createRequire(import.meta.url)("../ui/netbox-sync.js");
 
 const rec = (over = {}) => ({
@@ -309,11 +310,22 @@ test("a session you made yourself is never touched, whatever the options", () =>
 test("a console record connects through the console server, as user+portNN, in a folder named after the console server", () => {
   const b = N.buildSession(rec({ kind: "console", id: 10, ip: "10.0.0.5", console_port: 3 }), cfg({ credential: "c1" }), ctx);
   assert.equal(b.session.host, "10.0.0.5");
-  assert.equal(b.session.user, `${ctx.creds.get("c1").username}+port03`);
+  assert.equal(b.session.user, ctx.creds.get("c1").username);
+  assert.equal(b.session.consolePort, "03");
+  assert.equal(ST.loginFor(b.session), `${ctx.creds.get("c1").username}+port03`);
   assert.equal(b.session.name, "EC-2H4-9300S-4 (console)");
   const t = N.buildSession(rec({ kind: "console", console_port: 3, console_server: "oob-01", console_server_role: "Console Server" }), cfg(), ctx);
   assert.equal(t.session.folder, "NetBox/East Campus/Console Server/oob-01", "the console server is the root of the tree");
-  assert.equal(N.buildSession(rec({ kind: "console", console_port: 3 }), cfg(), ctx).session.user, "", "no login, so no port suffix");
+  assert.equal(N.buildSession(rec({ kind: "console", console_port: 3 }), cfg(), ctx).session.consolePort, "03", "the port is kept even with no login");
+});
+
+test("a login applied by hand survives a sync that sets none, and the console port is added to it", () => {
+  const r = rec({ kind: "console", id: 10, ip: "10.158.8.58", console_port: 1 });
+  const first = N.buildSession(r, cfg(), ctx).session;
+  const applied = { ...first, user: "chad.aiena", credential: "c9", consolePort: undefined }; // as left by an older version
+  const p = N.plan([r], cfg(), [applied], ctx);
+  assert.equal(p.update.length, 1);
+  assert.deepEqual([p.update[0].after.user, p.update[0].after.credential, ST.loginFor(p.update[0].after)], ["chad.aiena", "c9", "chad.aiena+port01"]);
 });
 
 console.log(`\n${passed} tests passed`);
