@@ -4,7 +4,21 @@
   let vaultState = { exists: false, unlocked: false };
   async function refreshVault() {
     try { vaultState = await invoke("vault_status"); } catch {}
+    if (!WEB) try { vaultState.bio = await invoke("vault_bio_status"); } catch {} // Windows Hello / Touch ID: { kind, available, enrolled }
     updateStatus();
+  }
+  async function enableBio() {
+    if (!(await unlockVault())) return;
+    const kind = vaultState.bio.kind;
+    toast(`${kind} will ask twice: once to set it up, once to check it works.`, "info");
+    try { await invoke("vault_bio_enable"); toast(`The vault now unlocks with ${kind}. The master password still works.`, "ok"); }
+    catch (e) { toast(String(e), "error"); }
+    await refreshVault();
+  }
+  async function disableBio() {
+    if (!(await unlockVault())) return;
+    try { await invoke("vault_bio_disable"); toast(`${vaultState.bio.kind} unlock turned off.`, "ok"); } catch (e) { toast(String(e), "error"); }
+    await refreshVault();
   }
   listen("vault-locked", () => { vaultState.unlocked = false; updateStatus(); toast("The vault locked itself after sitting idle.", "info"); });
   // Tell the backend you are still here (throttled), so an open vault you are using does not auto-lock.
@@ -46,10 +60,15 @@
     await modal({
       title: "Unlock vault",
       body: h("div", { class: "form" }, field("Master password", pw, "", true), err),
-      actions: [{ label: "Cancel" }, { label: "Unlock", kind: "primary", onClick: async () => {
-        try { await invoke("vault_unlock", { password: pw.value }); ok = true; }
-        catch (e) { err.textContent = String(e); pw.select(); return false; }
-      } }],
+      actions: [{ label: "Cancel" },
+        ...(!WEB && vaultState.bio?.enrolled ? [{ label: `Use ${vaultState.bio.kind}`, onClick: async () => {
+          try { await invoke("vault_unlock_bio"); ok = true; }
+          catch (e) { err.textContent = String(e); return false; }
+        } }] : []),
+        { label: "Unlock", kind: "primary", onClick: async () => {
+          try { await invoke("vault_unlock", { password: pw.value }); ok = true; }
+          catch (e) { err.textContent = String(e); pw.select(); return false; }
+        } }],
     });
     await refreshVault();
     return ok;

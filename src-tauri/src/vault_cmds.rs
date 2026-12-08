@@ -120,6 +120,44 @@ pub async fn vault_unlock(app: tauri::AppHandle, st: State<'_, App>, password: S
     Ok(())
 }
 
+// ---- Windows Hello / Touch ID. Desktop only: a browser cannot reach these.
+
+#[tauri::command]
+pub fn vault_bio_status(app: tauri::AppHandle) -> Result<Value, String> {
+    Ok(json!({"kind": biometric::KIND, "available": biometric::available(), "enrolled": vault::has_bio(&config_dir(&app)?.join("vault.json"))}))
+}
+
+/// Turn it on. The vault must be open (you just typed the password). The person is asked twice: once to create the key, once to prove
+/// that the same key comes back, so a setup that cannot work never replaces anything.
+#[tauri::command]
+pub async fn vault_bio_enable(st: State<'_, App>) -> Result<(), String> {
+    let key = tokio::task::spawn_blocking(biometric::enroll).await.map_err(|e| e.to_string())??;
+    with_vault(&st, |v| v.set_bio(Some(&key)))?;
+    let again = tokio::task::spawn_blocking(biometric::fetch).await.map_err(|e| e.to_string())?;
+    if again.as_ref().map(|k| vault::same(&k[..], &key[..])).unwrap_or(false) {
+        return Ok(());
+    }
+    let _ = with_vault(&st, |v| v.set_bio(None));
+    biometric::forget();
+    Err(match again { Err(e) => e, Ok(_) => "This computer gave a different key the second time, so it cannot be used to unlock the vault.".into() })
+}
+
+#[tauri::command]
+pub fn vault_bio_disable(st: State<App>) -> Result<(), String> {
+    with_vault(&st, |v| v.set_bio(None))?;
+    biometric::forget();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn vault_unlock_bio(app: tauri::AppHandle, st: State<'_, App>) -> Result<(), String> {
+    let key = tokio::task::spawn_blocking(biometric::fetch).await.map_err(|e| e.to_string())??;
+    let v = vault::unlock_with_key(&config_dir(&app)?.join("vault.json"), &key)?;
+    *st.vault.lock().unwrap() = Some(v);
+    touch(&st);
+    Ok(())
+}
+
 #[tauri::command]
 pub fn vault_lock(st: State<App>) {
     *st.vault.lock().unwrap() = None; // dropping wipes the secrets

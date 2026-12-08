@@ -46,6 +46,9 @@ struct FileFormat {
     kdf: Kdf,
     wrap: Blob,
     data: Blob,
+    // the data key again, sealed under a key only Windows Hello / Touch ID will give back (see biometric.rs); absent until turned on
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bio: Option<Blob>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Zeroize, ZeroizeOnDrop)]
@@ -93,6 +96,7 @@ pub struct Unlocked {
     path: PathBuf,
     kdf: Kdf,
     wrap: Blob,
+    bio: Option<Blob>,
     data_key: Zeroizing<[u8; 32]>,
     pub content: Content,
 }
@@ -191,7 +195,7 @@ pub fn create(path: &Path, password: &str, cost: Cost) -> Result<Unlocked, Strin
     let mut data_key = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(&mut data_key[..]);
     let wrap = seal(&master, &aad(&kdf, "wrap"), &data_key[..])?;
-    let vault = Unlocked { path: path.to_path_buf(), kdf, wrap, data_key, content: Content::default() };
+    let vault = Unlocked { path: path.to_path_buf(), kdf, wrap, bio: None, data_key, content: Content::default() };
     vault.save()?;
     Ok(vault)
 }
@@ -211,7 +215,35 @@ pub fn unlock(path: &Path, password: &str) -> Result<Unlocked, String> {
     data_key.copy_from_slice(&wrapped);
     let plain = open(&data_key, &aad(&f.kdf, "data"), &f.data)?;
     let content: Content = serde_json::from_slice(&plain).map_err(|_| BAD.to_string())?;
-    Ok(Unlocked { path: path.to_path_buf(), kdf: f.kdf, wrap: f.wrap, data_key, content })
+    Ok(Unlocked { path: path.to_path_buf(), kdf: f.kdf, wrap: f.wrap, bio: f.bio, data_key, content })
+}
+
+fn bio_aad() -> Vec<u8> { // not tied to the password's salt, so changing the password leaves the biometric unlock working
+    format!("ssh-claude-vault|{VERSION}|bio").into_bytes()
+}
+
+/// Is the biometric unlock turned on in this vault file?
+pub fn has_bio(path: &Path) -> bool {
+    std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<FileFormat>(&b).ok()).is_some_and(|f| f.bio.is_some())
+}
+
+/// Open the vault with the key the operating system released after a fingerprint, face or PIN, instead of the password.
+pub fn unlock_with_key(path: &Path, key: &[u8; 32]) -> Result<Unlocked, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read the vault: {e}"))?;
+    let f: FileFormat = serde_json::from_slice(&bytes).map_err(|_| "The vault file is damaged.".to_string())?;
+    if f.v != VERSION {
+        return Err("This vault was made by a different version of the app.".into());
+    }
+    let bio = f.bio.clone().ok_or("Biometric unlock is not turned on for this vault.")?;
+    let wrapped = open(key, &bio_aad(), &bio).map_err(|_| "The biometric key no longer fits this vault. Unlock with the master password and turn it on again.".to_string())?;
+    if wrapped.len() != 32 {
+        return Err(BAD.into());
+    }
+    let mut data_key = Zeroizing::new([0u8; 32]);
+    data_key.copy_from_slice(&wrapped);
+    let plain = open(&data_key, &aad(&f.kdf, "data"), &f.data)?;
+    let content: Content = serde_json::from_slice(&plain).map_err(|_| BAD.to_string())?;
+    Ok(Unlocked { path: path.to_path_buf(), kdf: f.kdf, wrap: f.wrap, bio: f.bio, data_key, content })
 }
 
 impl Unlocked {
@@ -219,8 +251,14 @@ impl Unlocked {
     pub fn save(&self) -> Result<(), String> {
         let plain = Zeroizing::new(serde_json::to_vec(&self.content).map_err(|e| e.to_string())?);
         let data = seal(&self.data_key, &aad(&self.kdf, "data"), &plain)?;
-        let file = FileFormat { v: VERSION, kdf: self.kdf.clone(), wrap: self.wrap.clone(), data };
+        let file = FileFormat { v: VERSION, kdf: self.kdf.clone(), wrap: self.wrap.clone(), data, bio: self.bio.clone() };
         write_atomic(&self.path, &serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?)
+    }
+
+    /// Turn the biometric unlock on (with the key the OS will hand back) or off (None).
+    pub fn set_bio(&mut self, key: Option<&[u8; 32]>) -> Result<(), String> {
+        self.bio = key.map(|k| seal(k, &bio_aad(), &self.data_key[..])).transpose()?;
+        self.save()
     }
 
     /// New password and new salt; the data key (and so the content's encryption) is unchanged.
@@ -389,5 +427,24 @@ mod tests {
         write_atomic(&path, b"{\"second\":true}").unwrap();
         assert!(path.with_extension("bak").exists());
         assert!(std::fs::read(path.with_extension("bak")).unwrap().len() > 20);
+    }
+
+    #[test]
+    fn the_biometric_key_opens_the_vault_and_survives_a_password_change() {
+        let path = temp("bio");
+        let mut v = create(&path, PW, FAST).unwrap();
+        v.content.credentials.push(cred("a"));
+        v.save().unwrap();
+        assert!(!has_bio(&path));
+        let key = [7u8; 32];
+        v.set_bio(Some(&key)).unwrap();
+        assert!(has_bio(&path));
+        assert_eq!(unlock_with_key(&path, &key).unwrap().content.credentials[0].id, "a");
+        assert!(unlock_with_key(&path, &[8u8; 32]).is_err(), "another key must not open it");
+        v.change_password("a different password entirely").unwrap();
+        assert_eq!(unlock_with_key(&path, &key).unwrap().content.credentials[0].id, "a", "a new password leaves the biometric key working");
+        assert!(unlock(&path, "a different password entirely").is_ok());
+        v.set_bio(None).unwrap();
+        assert!(!has_bio(&path) && unlock_with_key(&path, &key).is_err());
     }
 }

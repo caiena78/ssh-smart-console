@@ -1,6 +1,6 @@
 [package]
 name = "smart-ssh-console"
-version = "0.4.17"
+version = "0.4.18"
 repository = "https://github.com/caiena78/ssh-smart-console"
 edition = "2021"
 license = "MIT"
@@ -58,3 +58,9 @@ strip = true
 opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
+
+# Unlocking the vault with Windows Hello (a key the TPM holds, released after your face, finger or PIN) or Touch ID (a Keychain item that needs it)
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Security_Credentials", "Storage_Streams", "Foundation"] }
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "3", features = ["OSX_10_15"] }

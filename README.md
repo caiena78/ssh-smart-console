@@ -198,6 +198,7 @@ SecureCRT items that are not here, because the app has no such thing yet: Lock, 
 | | NetBox settings | The NetBox window: connection, filters, how sessions appear, overrides, and sync |
 | | Change master password | |
 | | Auto-lock time | 5, 15, 30, 60 or 120 minutes of idle time, or Never |
+| | Unlock with Windows Hello / Touch ID | Turn on (or off) unlocking with your fingerprint, face or PIN. The master password keeps working |
 | | Back up vault | Copy the encrypted vault file somewhere |
 | **View** | Hide/Show terminal panel | |
 | | Hide/Show sessions panel | Ctrl+Shift+B |
@@ -688,6 +689,7 @@ Two housekeeping rules keep things consistent: editing a login's **username** up
 ### Things to know
 
 - **A forgotten master password cannot be recovered.** Use **Vault → Back up vault** to keep an (encrypted) copy elsewhere.
+- **Windows Hello and Touch ID** (desktop only). **Vault → Unlock with Windows Hello** (Touch ID on a Mac) seals the vault's key a second time under a key the operating system hands back only after your fingerprint, face or PIN: on Windows the TPM's Hello key signs a fixed challenge and the signature becomes the key, so nothing secret is stored; on a Mac a random key sits in the Keychain behind Touch ID, which needs the signed release. You are asked twice when you turn it on, once to set it up and once to prove it works. Anyone who can pass the prompt on that computer can open the vault, so it is a convenience, not extra protection. The unlock window then has a **Use Windows Hello** button. Changing the master password leaves it working; **Turn off** removes it. If it stops working (new fingerprint set, Windows reset), unlock with the password and turn it on again.
 - Malware running as you while the vault is unlocked could read it. The vault protects against a stolen disk or another user, not against that.
 - The vault does not lock when the computer sleeps, only when idle.
 
@@ -1310,7 +1312,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 
 ### Version
 
-The version is **0.4.17** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
+The version is **0.4.18** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
 
 ### Installers for each platform
 

@@ -4794,7 +4794,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "smart-ssh-console"
-version = "0.4.17"
+version = "0.4.18"
 dependencies = [
  "argon2 0.5.3",
  "axum",
@@ -4812,6 +4812,7 @@ dependencies = [
  "russh",
  "russh-sftp",
  "rustls",
+ "security-framework",
  "serde",
  "serde_json",
  "serialport",
@@ -4823,6 +4824,7 @@ dependencies = [
  "tokio-tungstenite 0.26.2",
  "ureq",
  "vt100",
+ "windows",
  "zeroize",
 ]
 

@@ -39,7 +39,7 @@ pub fn required_role(cmd: &str) -> Option<Role> {
         | "prompt_write" | "pty_start" | "pty_write" | "pty_resize" | "pty_kill" | "pty_list" | "pty_snapshot" | "shells"
         | "web_users_list" | "web_users_add" | "web_users_set" | "web_users_delete" | "web_audit" => Admin,
         // these open a file dialog or an editor on the computer the app runs on, or end the app
-        "quit" | "startup_session" | "session_shortcut" | "export_sessions" | "import_sessions" | "import_securecrt" | "window_open" | "sftp_list" | "sftp_download" | "sftp_upload" | "sftp_mkdir" | "sftp_rename" | "sftp_remove" | "vault_backup" | "prompt_choose" | "prompt_open" => return None,
+        "quit" | "vault_bio_status" | "vault_bio_enable" | "vault_bio_disable" | "vault_unlock_bio" | "startup_session" | "session_shortcut" | "export_sessions" | "import_sessions" | "import_securecrt" | "window_open" | "sftp_list" | "sftp_download" | "sftp_upload" | "sftp_mkdir" | "sftp_rename" | "sftp_remove" | "vault_backup" | "prompt_choose" | "prompt_open" => return None,
         _ => return None,
     })
 }

@@ -168,6 +168,8 @@
       "-",
       ["", "Change master password...", "", changePassword, "", !vaultState.exists],
       ["", "Auto-lock time...", "", autoLockSettings],
+      ...(!WEB && vaultState.exists && vaultState.bio?.available
+        ? [vaultState.bio.enrolled ? ["", `Turn off ${vaultState.bio.kind} unlock`, "", disableBio] : ["", `Unlock with ${vaultState.bio.kind}...`, "Use your fingerprint, face or PIN instead of typing the password", enableBio]] : []),
       ["", "Back up vault...", "", backupVault, "", !vaultState.exists],
     ],
     View: () => [

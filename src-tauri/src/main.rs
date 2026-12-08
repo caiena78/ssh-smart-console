@@ -33,6 +33,7 @@ mod shell;
 mod ssh;
 mod tcp;
 mod tftp;
+mod biometric;
 mod vault;
 mod vault_cmds;
 mod web;
@@ -481,7 +482,7 @@ fn main() {
             prompt_cmds::prompt_info, prompt_cmds::prompt_choose, prompt_cmds::prompt_use_default, prompt_cmds::prompt_reset, prompt_cmds::prompt_open, prompt_cmds::prompt_read, prompt_cmds::prompt_write,
             pty_cmds::pty_start, pty_cmds::pty_write, pty_cmds::pty_resize, pty_cmds::pty_kill, pty_cmds::pty_list, pty_cmds::pty_snapshot, pty_cmds::shells,
             config_cmds::config_load, config_cmds::config_save, config_cmds::export_sessions, config_cmds::import_sessions, config_cmds::quit, config_cmds::startup_session, config_cmds::session_shortcut,
-            vault_cmds::vault_status, vault_cmds::vault_create, vault_cmds::vault_unlock, vault_cmds::vault_lock, vault_cmds::vault_change_password, vault_cmds::vault_list,
+            vault_cmds::vault_status, vault_cmds::vault_create, vault_cmds::vault_unlock, vault_cmds::vault_lock, vault_cmds::vault_bio_status, vault_cmds::vault_bio_enable, vault_cmds::vault_bio_disable, vault_cmds::vault_unlock_bio, vault_cmds::vault_change_password, vault_cmds::vault_list,
             vault_cmds::vault_save_credential, vault_cmds::vault_delete_credential, vault_cmds::vault_reveal, vault_cmds::vault_netbox_get, vault_cmds::vault_netbox_set,
             vault_cmds::vault_backup, vault_cmds::vault_set_idle, vault_cmds::vault_touch, netbox_test, netbox_fetch, plugin_cmds::plugin_list, plugin_cmds::plugin_run, plugin_cmds::plugin_read, plugin_cmds::plugin_write, plugin_cmds::plugin_remove, plugin_cmds::plugin_sync,
             secret_cmds::hc_defaults, secret_cmds::hc_login, secret_cmds::hc_use_cli, secret_cmds::hc_status, secret_cmds::hc_logout, secret_cmds::secret_resolve, secret_cmds::secret_list, secret_cmds::secret_set, secret_cmds::secret_delete, secret_cmds::secret_sync, secret_cmds::secret_layout,
