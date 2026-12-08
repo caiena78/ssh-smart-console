@@ -217,7 +217,8 @@
       }
     }
     sessions.forEach((s, i) => {
-      if (!`${s.folder} ${s.name} ${s.host} ${s.port}`.toLowerCase().includes(q)) return;
+      const by = findBy();
+      if (!`${by.name ? s.name : ""} ${by.host ? `${s.host} ${s.port}` : ""} ${by.folder ? s.folder : ""}`.toLowerCase().includes(q)) return;
       let node = root;
       for (const part of String(s.folder || "Sessions").split("/").map(x => x.trim()).filter(Boolean)) {
         if (!node.kids.has(part)) node.kids.set(part, { kids: new Map(), items: [] });
@@ -432,7 +433,59 @@
     });
     if (saved && andConnect) openSession(saved);
   }
-  $("newTab").onclick = () => editSession(-1);
+  // Quick connect: one line, nothing saved. [ssh://|telnet://][user@]host[:port]; the password is asked for as usual.
+  async function quickConnect() {
+    if (!can("operator")) return;
+    const q = h("input", { type: "text", placeholder: "admin@10.1.1.5   or   telnet://10.1.1.5:2001", autocomplete: "off", spellcheck: false });
+    let cfg = null;
+    await modal({
+      title: "Quick connect", body: h("div", { class: "form" }, field("Address", q, "user@host or user@host:port for SSH. Start with telnet:// for telnet. Nothing is saved.", true)),
+      actions: [{ label: "Cancel" }, { label: "Connect", kind: "primary", onClick: () => {
+        const m = /^(?:(ssh|telnet):\/\/)?(?:([^@\s]+)@)?([^@\s:]+)(?::(\d+))?$/.exec(q.value.trim());
+        if (!m) { toast("Use the form user@host or user@host:port.", "error"); return false; }
+        const [, scheme, user, host, port] = m;
+        if (scheme === "telnet") cfg = { type: "telnet", name: host, host, port: port || "23" };
+        else if (!user) { toast("Enter a username: user@host.", "error"); return false; }
+        else cfg = { name: host, host, port: port || "22", user };
+      } }],
+    });
+    if (cfg) openSession(cfg);
+  }
+  $("newTab").onclick = quickConnect;
+
+  // ---- the toolbar above the list: quick connect, connect, new, cut, copy, paste, delete, properties, find, new folder, refresh, desktop shortcut
+  const findBy = () => ({ name: true, host: true, folder: true, ...settings.findBy }); // which parts of a session the filter box looks at
+  const chosen = () => [...picked].filter(x => sessions.includes(x)); // the selected sessions
+  function toolbar() {
+    const op = can("operator"), ad = can("admin"), one = () => (chosen().length === 1 ? chosen()[0] : null);
+    const need = (list, what) => { if (!list.length) toast(`Select ${what} first.`, "info"); return list.length > 0; };
+    const items = [
+      op && ["link", "Quick connect (Ctrl+Shift+K)", quickConnect],
+      op && ["tab", "Connect the selected sessions in tabs", () => { const l = chosen(); if (need(l, "a session")) l.forEach(openSession); }],
+      ad && ["plus", "New session", () => editSession(-1)], "|",
+      ad && ["cut", "Cut", () => { const l = chosen(); if (need(l, "a session")) sessClip = { mode: "cut", items: l }; }],
+      ad && ["copy", "Copy", () => { const l = chosen(); if (need(l, "a session")) sessClip = { mode: "copy", items: l }; }],
+      ad && ["paste", "Paste into the selected folder", () => { if (sessClip) pasteInto(selFolder); else toast("Cut or copy a session first.", "info"); }], "|",
+      ad && ["x", "Delete the selected sessions, or the selected folder", () => { const l = chosen(); if (l.length) deleteSessions(l); else if (selFolder) deleteFolderDialog(selFolder); else toast("Select a session or a folder first.", "info"); }],
+      ad && ["sliders", "Properties of the selected session", () => { const s = one(); if (s) editSession(sessions.indexOf(s)); else toast("Select one session first.", "info"); }], "|",
+      ["search", "Find: choose what the search box looks at", e => {
+        const by = findBy(), flip = k => () => { settings.findBy = { ...by, [k]: !by[k] }; if (!Object.values(settings.findBy).some(Boolean)) settings.findBy = { name: true, host: true, folder: true }; saveConfig(); renderList(); };
+        const row = (k, label) => ["", (by[k] ? "✓  " : "    ") + label, "", flip(k)];
+        $("filter").focus();
+        openMenu(e.currentTarget, [row("name", "Session name"), row("host", "Hostname / description"), row("folder", "Folder name")]);
+      }],
+      ad && ["folderplus", "New folder", () => newFolder(selFolder)], "|",
+      ["refresh", "Refresh", async () => { await loadConfig(); renderList(); reconcile(); }],
+      !WEB && op && ["shortcut", "Create a desktop shortcut for the selected session", async () => {
+        const s = one();
+        if (!s) { toast("Select one session first.", "info"); return; }
+        try { toast("Shortcut made: " + await invoke("session_shortcut", { name: s.name || s.host || s.port }), "ok"); } catch (e) { toast(String(e), "error"); }
+      }],
+    ].filter(Boolean);
+    $("sbar").append(...items.map(it => it === "|" ? h("span", { class: "sepv" }) : btn(it[0], it[1], it[2])));
+    $("sbar").querySelectorAll(".sepv").forEach(s => { if (!s.nextElementSibling || s.nextElementSibling.classList.contains("sepv")) s.remove(); }); // a role with fewer buttons leaves no dangling divider
+  }
+  toolbar();
   $("addSession").onclick = () => openMenu($("addSession"), [["plus", "Add SSH session", "", () => editSession(-1)], ["folder", "Add folder", "", () => newFolder(selFolder)]]);
 
   // live pager for the active tab

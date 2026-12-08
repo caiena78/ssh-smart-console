@@ -15,6 +15,14 @@
   }
   const setAllFolders = open => { for (const p of new Set([...allFolders(), "Sessions"])) folderOpen.set(p, open); renderList(); };
 
+  async function deleteSessions(targets) {
+    const label = targets[0].name || targets[0].host || targets[0].port, nb = targets.some(x => x.netbox && !x.netbox.moved);
+    const ok = await modal({ title: targets.length > 1 ? `Delete ${targets.length} sessions?` : "Delete this session?",
+      body: h("div", {}, h("p", {}, targets.length > 1 ? `${targets.length} sessions will be removed from your saved sessions.` : `"${label}" will be removed from your saved sessions.`),
+        nb ? h("p", { class: "warn" }, "It came from NetBox, so the next NetBox sync adds it again unless it no longer matches your filters.") : null),
+      actions: [{ label: "Keep it" }, { label: "Delete", kind: "danger", value: true }] });
+    if (ok) { sessions = sessions.filter(x => !targets.includes(x)); picked.clear(); saveConfig(); renderList(); }
+  }
   function sessionMenu(s, ev) {
     const idx = () => sessions.indexOf(s), folder = s.folder || "", label = s.name || s.host || s.port, targets = targetsOf(s);
     openMenu(null, [
@@ -29,14 +37,7 @@
       "-",
       ["search", "Find...", "", () => { $("filter").focus(); $("filter").select(); }],
       "-",
-      ["trash", targets.length > 1 ? `Delete ${targets.length} sessions` : "Delete", "", async () => {
-        const nb = targets.some(x => x.netbox && !x.netbox.moved);
-        const ok = await modal({ title: targets.length > 1 ? `Delete ${targets.length} sessions?` : "Delete this session?",
-          body: h("div", {}, h("p", {}, targets.length > 1 ? `${targets.length} sessions will be removed from your saved sessions.` : `"${label}" will be removed from your saved sessions.`),
-            nb ? h("p", { class: "warn" }, "It came from NetBox, so the next NetBox sync adds it again unless it no longer matches your filters.") : null),
-          actions: [{ label: "Keep it" }, { label: "Delete", kind: "danger", value: true }] });
-        if (ok) { sessions = sessions.filter(x => !targets.includes(x)); picked.clear(); saveConfig(); renderList(); }
-      }],
+      ["trash", targets.length > 1 ? `Delete ${targets.length} sessions` : "Delete", "", () => deleteSessions(targets)],
       ...(s.netbox && s.netbox.moved ? [["", "Return to the NetBox tree", "The next sync puts it back", () => returnToTree(s)]] : []),
       ["pencil", "Rename", "", async () => {
         const name = h("input", { type: "text", value: s.name || "" });

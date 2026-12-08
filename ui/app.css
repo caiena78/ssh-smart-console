@@ -59,6 +59,8 @@
     .search .ic { position: absolute; left: 8px; top: 7px; color: var(--muted); }
     .search input { width: 100%; padding: 6px 8px 6px 30px; background: var(--bg0); border: 1px solid var(--line); border-radius: var(--r); }
     .search input:focus { border-color: var(--accent); outline: none; }
+    #sbar { display: flex; align-items: center; gap: 1px; flex-wrap: wrap; padding: 0 8px 6px; }
+    #sbar .sepv { width: 1px; height: 16px; background: var(--line); margin: 0 4px; }
     #list { flex: 1; overflow: auto; padding: 0 6px 8px; }
     details > summary { list-style: none; display: flex; align-items: center; gap: 6px; padding: 5px 6px; cursor: pointer; color: var(--muted); border-radius: var(--r); user-select: none; }
     details > summary::-webkit-details-marker { display: none; }

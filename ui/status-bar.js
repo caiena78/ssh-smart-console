@@ -47,7 +47,7 @@
                     h("li", {}, h("code", {}, "sshctl screen --session NAME"))),
         h("p", {}, h("b", {}, "AI access. "), "Read-only lets the AI run single show, display and ping commands. Switch to Read/write only when you want it to change something."),
         h("p", {}, h("b", {}, "Shortcuts")),
-        h("ul", {}, h("li", {}, h("kbd", {}, "Ctrl+Shift+N"), "  new session"), h("li", {}, h("kbd", {}, "Ctrl+`"), "  show or hide the terminal panel"),
+        h("ul", {}, h("li", {}, h("kbd", {}, "Ctrl+Shift+N"), "  new session"), h("li", {}, h("kbd", {}, "Ctrl+Shift+K"), "  quick connect"), h("li", {}, h("kbd", {}, "Ctrl+`"), "  show or hide the terminal panel"),
                     h("li", {}, h("kbd", {}, "Ctrl+Shift+`"), "  new terminal"), h("li", {}, h("kbd", {}, "Ctrl+Shift+T"), "  reopen the terminal you closed"), h("li", {}, h("kbd", {}, "Ctrl+PageUp / PageDown"), "  previous or next session"),
                     h("li", {}, h("kbd", {}, "Ctrl+C"), "  copy when text is selected"))),
       actions: [{ label: "Close", kind: "primary" }],

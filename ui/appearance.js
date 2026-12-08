@@ -101,6 +101,7 @@
   const MENUS = {
     File: () => [
       ["plus", "New session...", "", () => editSession(-1), "Ctrl+Shift+N"],
+      ["bolt", "Quick connect...", "Connect without saving a session", quickConnect, "Ctrl+Shift+K"],
       ["plug", "New serial console...", "", () => editSession(-1, "serial")],
       ["terminal", "New terminal", "", () => newShell(), "Ctrl+Shift+`"],
       "-",

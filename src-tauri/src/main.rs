@@ -480,7 +480,7 @@ fn main() {
             session_cmds::serial_ports, serial_connect, session_cmds::serial_break, app_reply, set_app_control, tftp_status, tftp_set, tftp_set_log, app_info, open_repo, discovery_interfaces, discovery_status, discovery_start, discovery_stop,
             prompt_cmds::prompt_info, prompt_cmds::prompt_choose, prompt_cmds::prompt_use_default, prompt_cmds::prompt_reset, prompt_cmds::prompt_open, prompt_cmds::prompt_read, prompt_cmds::prompt_write,
             pty_cmds::pty_start, pty_cmds::pty_write, pty_cmds::pty_resize, pty_cmds::pty_kill, pty_cmds::pty_list, pty_cmds::pty_snapshot, pty_cmds::shells,
-            config_cmds::config_load, config_cmds::config_save, config_cmds::export_sessions, config_cmds::import_sessions, config_cmds::quit,
+            config_cmds::config_load, config_cmds::config_save, config_cmds::export_sessions, config_cmds::import_sessions, config_cmds::quit, config_cmds::startup_session, config_cmds::session_shortcut,
             vault_cmds::vault_status, vault_cmds::vault_create, vault_cmds::vault_unlock, vault_cmds::vault_lock, vault_cmds::vault_change_password, vault_cmds::vault_list,
             vault_cmds::vault_save_credential, vault_cmds::vault_delete_credential, vault_cmds::vault_reveal, vault_cmds::vault_netbox_get, vault_cmds::vault_netbox_set,
             vault_cmds::vault_backup, vault_cmds::vault_set_idle, vault_cmds::vault_touch, netbox_test, netbox_fetch, plugin_cmds::plugin_list, plugin_cmds::plugin_run, plugin_cmds::plugin_read, plugin_cmds::plugin_write, plugin_cmds::plugin_remove, plugin_cmds::plugin_sync,

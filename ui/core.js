@@ -117,7 +117,7 @@
     black: "#1a2027", red: "#ef5b5b", green: "#35d07f", yellow: "#f0b429", blue: "#5b9cf5", magenta: "#c58af9", cyan: "#4cc9f0", white: "#d9e0e7",
     brightBlack: "#5c6773", brightRed: "#ff7b7b", brightGreen: "#5ee89f", brightYellow: "#ffd166", brightBlue: "#82b4ff", brightMagenta: "#dba8ff", brightCyan: "#7fdcf7", brightWhite: "#ffffff",
   };
-  const isShortcut = e => e.ctrlKey && !e.altKey && (e.code === "Backquote" || e.code === "PageUp" || e.code === "PageDown" || (e.shiftKey && (e.code === "KeyN" || e.code === "KeyT" || e.code === "KeyB")));
+  const isShortcut = e => e.ctrlKey && !e.altKey && (e.code === "Backquote" || e.code === "PageUp" || e.code === "PageDown" || (e.shiftKey && (e.code === "KeyN" || e.code === "KeyK" || e.code === "KeyT" || e.code === "KeyB")));
 
   // VS Code style: Ctrl+C copies when text is selected (else it is sent); Ctrl+Shift+C always copies.
   // Search the terminal's scrollback. Enter = next match, Shift+Enter = previous, Esc closes.

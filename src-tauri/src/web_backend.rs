@@ -257,7 +257,7 @@ mod web_tests {
         let src = include_str!("web_backend.rs");
         let dispatch = &src[src.find("async fn web_dispatch").unwrap()..src.find("struct WebBackend").unwrap()];
         // closed on purpose: they open a dialog or an editor on this computer, end the app, or change the web interface itself
-        let closed = ["quit", "export_sessions", "import_sessions", "import_securecrt", "window_open", "sftp_list", "sftp_download", "sftp_upload", "sftp_mkdir", "sftp_rename", "sftp_remove", "vault_backup", "prompt_choose", "prompt_open", "web_status", "web_configure", "web_set_visibility", "web_set_log", "tftp_set_log", "remote_probe", "remote_open", "remote_invoke", "tftp_status", "tftp_set", "open_repo", "discovery_interfaces", "discovery_status", "discovery_start", "discovery_stop"];
+        let closed = ["quit", "startup_session", "session_shortcut", "export_sessions", "import_sessions", "import_securecrt", "window_open", "sftp_list", "sftp_download", "sftp_upload", "sftp_mkdir", "sftp_rename", "sftp_remove", "vault_backup", "prompt_choose", "prompt_open", "web_status", "web_configure", "web_set_visibility", "web_set_log", "tftp_set_log", "remote_probe", "remote_open", "remote_invoke", "tftp_status", "tftp_set", "open_repo", "discovery_interfaces", "discovery_status", "discovery_start", "discovery_stop"];
         let cmds = registered();
         assert!(cmds.len() > 60, "found only {} commands", cmds.len());
         for c in &cmds {

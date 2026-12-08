@@ -6,6 +6,7 @@
     e.preventDefault();
     if (e.code === "Backquote") e.shiftKey ? newShell() : togglePanel();
     else if (e.code === "KeyN") editSession(-1);
+    else if (e.code === "KeyK") quickConnect();
     else if (e.code === "KeyT") reopenTerm();
     else if (e.code === "KeyB") toggleSidebar();
     else cycleSsh(e.code === "PageDown" ? 1 : -1);
@@ -26,6 +27,10 @@
     updateStatus();
     await reconcile(); // join the sessions that are already open
     if (!DETACHED) await reconcileTerms(); // and the terminals
+    if (!WEB && !DETACHED) { // started from a desktop shortcut made by the session toolbar
+      const want = await invoke("startup_session").catch(() => null), s = want && sessions.find(x => (x.name || x.host || x.port) === want);
+      if (s) openSession(s);
+    }
     // The desktop opens a terminal on launch. A browser opens nothing for you: open the terminal (admins) yourself when you want it.
     if (!WEB && !DETACHED) requestAnimationFrame(async () => {
       const s = settings.startup || "default";

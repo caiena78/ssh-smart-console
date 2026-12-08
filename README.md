@@ -84,7 +84,7 @@ The first run compiles everything, which takes several minutes. Later runs take 
 
 ### First connection
 
-1. Press **Ctrl+Shift+N** (or the **+** next to the tabs) to add a session. Fill in the host, username, and either a private key file or nothing, in which case you'll be asked for a password each time you connect.
+1. Press **Ctrl+Shift+N** to add a session. To just connect once without saving anything, press **Ctrl+Shift+K** (or the **+** next to the tabs) and type `user@host`. Fill in the host, username, and either a private key file or nothing, in which case you'll be asked for a password each time you connect.
 2. Click **Save and connect**. A tab opens with your device's prompt.
 3. From then on, double-click the session in the sidebar to connect.
 
@@ -1116,6 +1116,7 @@ Install the web-view packages your distribution needs for Tauri apps (for Debian
 | Keys | Action |
 |---|---|
 | **Ctrl+Shift+N** | New session |
+| **Ctrl+Shift+K** | Quick connect (type `user@host`, nothing is saved) |
 | **Ctrl+Shift+B** | Hide or show the sessions panel |
 | **Ctrl+\`** | Hide or show the terminal panel |
 | **Ctrl+Shift+\`** | New terminal |
@@ -1299,7 +1300,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 
 ### Version
 
-The version is **0.4.14** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
+The version is **0.4.15** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
 
 ### Installers for each platform
 

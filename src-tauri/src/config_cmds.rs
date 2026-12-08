@@ -67,6 +67,33 @@ pub async fn import_securecrt(app: tauri::AppHandle) -> Result<Value, String> {
     Ok(json!({"sessions": sessions, "notSessions": skipped}))
 }
 
+/// The session name a desktop shortcut asked for (`--session "name"`), if any.
+#[tauri::command]
+pub fn startup_session() -> Option<String> {
+    let a: Vec<String> = std::env::args().collect();
+    a.iter().position(|x| x == "--session").and_then(|i| a.get(i + 1)).cloned()
+}
+
+/// Put a shortcut on the desktop that opens this app and connects the named saved session. Windows only.
+#[tauri::command]
+pub fn session_shortcut(name: String) -> Result<String, String> {
+    #[cfg(not(windows))]
+    { let _ = name; Err("Desktop shortcuts are only made on Windows.".into()) }
+    #[cfg(windows)]
+    {
+        let name = name.replace('"', "");
+        let file: String = name.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) || c.is_control() { '_' } else { c }).collect();
+        if name.trim().is_empty() || file.trim().is_empty() { return Err("The session has no name.".into()); }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        // the values travel in environment variables, so no name can change the script
+        let script = "$d=[Environment]::GetFolderPath('Desktop'); $p=Join-Path $d ($env:SC_FILE+'.lnk'); $s=(New-Object -ComObject WScript.Shell).CreateShortcut($p); $s.TargetPath=$env:SC_EXE; $s.Arguments='--session \"'+$env:SC_NAME+'\"'; $s.IconLocation=$env:SC_EXE+',0'; $s.Save(); $p";
+        let out = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("SC_FILE", file.trim()).env("SC_EXE", &exe).env("SC_NAME", &name).output().map_err(|e| e.to_string())?;
+        if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).trim().to_string()); }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+}
+
 #[tauri::command]
 pub fn quit(app: tauri::AppHandle) {
     app.exit(0);
