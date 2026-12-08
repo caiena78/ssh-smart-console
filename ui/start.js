@@ -29,7 +29,7 @@
     if (!DETACHED) await reconcileTerms(); // and the terminals
     if (!WEB && !DETACHED) { // started from a desktop shortcut made by the session toolbar
       const want = await invoke("startup_session").catch(() => null), s = want && sessions.find(x => (x.name || x.host || x.port) === want);
-      if (s) openSession(s);
+      if (s) openSession(s); else if (settings.quickOnStart) quickConnect();
     }
     // The desktop opens a terminal on launch. A browser opens nothing for you: open the terminal (admins) yourself when you want it.
     if (!WEB && !DETACHED) requestAnimationFrame(async () => {

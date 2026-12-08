@@ -433,23 +433,50 @@
     });
     if (saved && andConnect) openSession(saved);
   }
-  // Quick connect: one line, nothing saved. [ssh://|telnet://][user@]host[:port]; the password is asked for as usual.
+  // Quick connect, laid out like SecureCRT's: protocol, host, port, username or saved login, how to authenticate, and whether to keep the session.
   async function quickConnect() {
     if (!can("operator")) return;
-    const q = h("input", { type: "text", placeholder: "admin@10.1.1.5   or   telnet://10.1.1.5:2001", autocomplete: "off", spellcheck: false });
-    let cfg = null;
+    let creds = [];
+    if (vaultState.unlocked) { try { creds = await invoke("vault_list"); } catch {} }
+    const proto = h("select", {}, h("option", { value: "ssh" }, "SSH"), h("option", { value: "telnet" }, "Telnet"), h("option", { value: "tcp" }, "Raw TCP"));
+    const host = h("input", { type: "text", autocomplete: "off", spellcheck: false }), port = h("input", { type: "text", value: "22" });
+    const user = h("input", { type: "text", autocomplete: "off" }), key = h("input", { type: "text", placeholder: "Leave empty to use a password" });
+    const credSel = h("select", {}, ...creds.map(c => h("option", { value: c.id }, `${c.name} (${c.username})`)));
+    const radio = (v, on) => { const r = h("input", { type: "radio", name: "qcwho", value: v }); r.checked = on; return r; };
+    const rUser = radio("user", true), rCred = radio("cred", false);
+    rCred.disabled = credSel.disabled = !creds.length;
+    const agent = h("input", { type: "checkbox" }), startup = h("input", { type: "checkbox" }), keep = h("input", { type: "checkbox" });
+    startup.checked = !!settings.quickOnStart; keep.checked = settings.quickSave !== false;
+    const row = (r, label, input) => h("label", { class: "field wide" }, h("span", { class: "lbl" }, h("span", { style: "display:flex;gap:6px;align-items:center" }, r, label)), input);
+    const sshOnly = [row(rUser, "Username:", user), row(rCred, "Saved login:", credSel),
+      field("Private key file", key, "", true), h("label", { class: "check wide" }, agent, h("span", {}, "Log in with the keys in my SSH agent"))];
+    const showWho = () => { const ssh = proto.value === "ssh"; for (const e of sshOnly) e.hidden = !ssh; };
+    proto.onchange = () => { port.value = { ssh: "22", telnet: "23", tcp: "" }[proto.value]; showWho(); };
+    showWho();
+    let cfg = null, save = false;
     await modal({
-      title: "Quick connect", body: h("div", { class: "form" }, field("Address", q, "user@host or user@host:port for SSH. Start with telnet:// for telnet. Nothing is saved.", true)),
+      title: "Quick connect",
+      body: h("div", { class: "form" }, field("Protocol", proto), field("Port", port), field("Hostname", host, "", true), ...sshOnly,
+        h("div", { class: "sep" }),
+        h("label", { class: "check wide" }, startup, h("span", {}, "Show quick connect on startup")),
+        h("label", { class: "check wide" }, keep, h("span", {}, "Save session (in the selected folder)"))),
       actions: [{ label: "Cancel" }, { label: "Connect", kind: "primary", onClick: () => {
-        const m = /^(?:(ssh|telnet):\/\/)?(?:([^@\s]+)@)?([^@\s:]+)(?::(\d+))?$/.exec(q.value.trim());
-        if (!m) { toast("Use the form user@host or user@host:port.", "error"); return false; }
-        const [, scheme, user, host, port] = m;
-        if (scheme === "telnet") cfg = { type: "telnet", name: host, host, port: port || "23" };
-        else if (!user) { toast("Enter a username: user@host.", "error"); return false; }
-        else cfg = { name: host, host, port: port || "22", user };
+        const hostV = host.value.trim(), t = proto.value;
+        if (!hostV || /\s/.test(hostV)) { toast("Enter a hostname.", "error"); return false; }
+        if (!/^\d+$/.test(port.value.trim())) { toast("Enter the port number.", "error"); return false; }
+        cfg = { name: hostV, host: hostV, port: port.value.trim(), folder: selFolder };
+        if (t !== "ssh") cfg.type = t;
+        else if (rCred.checked && !rCred.disabled) { cfg.credential = credSel.value; cfg.user = creds.find(c => c.id === credSel.value)?.username || ""; }
+        else if (!user.value.trim()) { toast("Enter a username.", "error"); return false; }
+        else cfg.user = user.value.trim();
+        if (t === "ssh") { if (key.value.trim()) cfg.key = key.value.trim(); if (agent.checked) cfg.agent = true; }
+        save = keep.checked;
+        settings.quickOnStart = startup.checked; settings.quickSave = keep.checked; saveConfig();
       } }],
     });
-    if (cfg) openSession(cfg);
+    if (!cfg) return;
+    if (save && can("admin") && !sessions.some(x => x.host === cfg.host && x.port === cfg.port && (x.user || "") === (cfg.user || "") && (x.folder || "") === (cfg.folder || ""))) { sessions.push(cfg); saveConfig(); renderList(); }
+    openSession(cfg);
   }
   $("newTab").onclick = quickConnect;
 
