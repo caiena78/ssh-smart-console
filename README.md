@@ -1031,6 +1031,7 @@ By default (**shared**) everyone sees the same open sessions and terminals, as d
 
 ### Security notes
 
+- **Do not put it on the open internet.** Listen on `127.0.0.1` unless others need it, list the addresses that may connect, and keep a firewall in front of the port. To report a security problem privately, see [SECURITY.md](SECURITY.md).
 - Sign-in: five wrong passwords lock an address out for 30 seconds, doubling up to 15 minutes; many addresses guessing one user name lock that name out too. A wrong user name takes as long as a wrong password. Sessions are cookies that JavaScript cannot read, are only sent over HTTPS and only to this site, end after 2 idle hours or 12 hours, and end at once when the user is disabled, deleted, given a new password or given a different role (they sign in again to get the new one). A user who is disabled, deleted or loses admin also has the terminals they started ended.
 - Every state-changing request needs a header a page on another site cannot add, and the live connection checks where it was opened from.
 - **Nothing is masked in the web interface.** An operator or admin who runs the SNMP plugin sees the passwords it fills in, exactly as you do; a viewer cannot run plugins. An operator can also have the app fill in any `{{secret:...}}` placeholder under the allowed Vault paths. Give operator only to people you would trust with those.
