@@ -9,7 +9,11 @@ use std::path::Path;
 pub struct Guard(#[allow(dead_code)] File);
 
 fn open(dir: &Path) -> Result<File, String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700); // the settings folder holds the vault, logs and AI tokens: owner only (an existing folder is left as it is)
+    b.create(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
     OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("app.lock")).map_err(|e| format!("Could not open the lock file: {e}"))
 }
 
@@ -27,8 +31,9 @@ pub fn hold(dir: &Path) -> Result<Guard, String> {
     }
 }
 
-/// Is a copy of the app running with this settings folder?
-pub fn held_by_other(dir: &Path) -> bool {
+/// Is a copy of the app running with this settings folder? (Only the test uses it now: the command-line setup holds the lock instead.)
+#[cfg(test)]
+fn held_by_other(dir: &Path) -> bool {
     let Ok(f) = open(dir) else { return false };
     match f.try_lock() {
         Ok(()) => { let _ = f.unlock(); false }

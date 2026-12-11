@@ -175,8 +175,9 @@ fn user_token(st: &App, id: u32, owner: &scope::Viewer) -> Result<(String, Strin
     Ok((token, path.display().to_string()))
 }
 
+/// In the settings folder (private to the user), with this copy's AI port in the name so two copies never share or delete each other's file.
 fn mcp_config_path(pty: u32) -> PathBuf {
-    std::env::temp_dir().join(format!("ssh-claude-mcp-{pty}.json"))
+    cli::config_dir().join(format!("mcp-{}-{pty}.json", MCP_PORT.load(std::sync::atomic::Ordering::SeqCst)))
 }
 
 /// The terminal is gone: its token stops working and its config file is deleted.
@@ -189,11 +190,9 @@ fn touch(st: &App) {
     *st.last_touch.lock().unwrap() = Instant::now();
 }
 
-fn config_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    match std::env::var("SSH_CLAUDE_CONFIG_DIR") { // lets a server (or a container) choose where everything is kept; cli.rs follows the same rule
-        Ok(d) if !d.is_empty() => Ok(PathBuf::from(d)),
-        _ => app.path().app_config_dir().map_err(|e| e.to_string()).inspect(|d| cli::adopt_old_dir(d)),
-    }
+/// One rule for the settings folder, shared with the lock and the command-line setup (SSH_CLAUDE_CONFIG_DIR overrides it for all of them).
+fn config_dir(_app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    Ok(cli::config_dir())
 }
 
 /// A Windows release build has no console, so a command-line run would print nowhere: attach to the one it was started from.
@@ -204,11 +203,17 @@ fn attach_console() {
     extern "system" {
         fn AttachConsole(pid: u32) -> i32;
         fn SetStdHandle(which: u32, handle: *mut core::ffi::c_void) -> i32;
+        fn GetStdHandle(which: u32) -> *mut core::ffi::c_void;
     }
     // SAFETY: plain Win32 calls with valid arguments; the opened console handles are kept for the life of the program.
     unsafe {
         if AttachConsole(u32::MAX) != 0 {
             for (which, name, write) in [(0xFFFF_FFF5u32, "CONOUT$", true), (0xFFFF_FFF4, "CONOUT$", true), (0xFFFF_FFF6, "CONIN$", false)] {
+                // a handle that is already a pipe or file (`echo pw | ...`, `... > out.txt`) is left alone
+                let cur = GetStdHandle(which) as isize;
+                if cur != 0 && cur != -1 {
+                    continue;
+                }
                 if let Ok(f) = std::fs::OpenOptions::new().read(!write).write(write).open(name) {
                     SetStdHandle(which, f.as_raw_handle() as *mut _);
                     std::mem::forget(f);
@@ -228,7 +233,10 @@ async fn wait_for_stop() {
             return;
         }
     }
-    let _ = tokio::signal::ctrl_c().await;
+    if tokio::signal::ctrl_c().await.is_err() {
+        eprintln!("could not listen for Ctrl+C; stop this server by ending its process");
+        std::future::pending::<()>().await; // a failed handler is not a request to stop
+    }
 }
 
 fn size(rows: u16, cols: u16) -> PtySize {
@@ -374,8 +382,10 @@ fn main() {
     let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
 
     let mcp_listener = bind_mcp().map_err(|e| eprintln!("The AI server could not start: {e}")).ok(); // before the config below, which holds the port
-    let mcp_cfg = std::env::temp_dir().join("ssh-claude-mcp.json");
-    web::write_private(&mcp_cfg, mcp_config_text(&token).as_bytes()).expect("write mcp config"); // the token is in it: owner-only from the moment the file exists
+    let mcp_cfg = cli::config_dir().join(format!("mcp-{}.json", MCP_PORT.load(std::sync::atomic::Ordering::SeqCst)));
+    if let Err(e) = web::write_private(&mcp_cfg, mcp_config_text(&token).as_bytes()) { // the token is in it: owner-only from the moment the file exists
+        eprintln!("The AI config file could not be written ({}): {e}", mcp_cfg.display());
+    }
 
     let hub = Arc::new(mcp::Hub::new(token.clone()));
     let hub_for_ui = hub.clone();
@@ -420,7 +430,7 @@ fn main() {
             app.state::<App>().hub.scope.set_mode(web.visibility()); // who sees what, as saved
             let web_app = app.handle().clone();
             if headless && !web.enabled() {
-                eprintln!("The web interface is off, so a headless server has nothing to serve. Set it up first, for example:\n  ssh-claude web add-user NAME --role admin\n  ssh-claude web enable --bind 0.0.0.0 --allow 10.0.0.0/8");
+                eprintln!("The web interface is off, so a headless server has nothing to serve. Set it up first, for example:\n  smart-ssh-console web add-user NAME --role admin\n  smart-ssh-console web enable --bind 0.0.0.0 --allow 10.0.0.0/8");
                 std::process::exit(2);
             }
             let web_for_stop = web.clone();
@@ -450,8 +460,8 @@ fn main() {
             std::thread::spawn(move || loop {
                 std::thread::sleep(Duration::from_secs(5));
                 let limit = Duration::from_secs(m.load(Ordering::Relaxed) * 60);
-                let idle = t.lock().unwrap().elapsed();
-                if m.load(Ordering::Relaxed) != 0 && idle >= limit && v.lock().unwrap().take().is_some() {
+                let idle = t.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+                if m.load(Ordering::Relaxed) != 0 && idle >= limit && v.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
                     emit_all(&handle, "vault-locked", Value::Null);
                 }
             });

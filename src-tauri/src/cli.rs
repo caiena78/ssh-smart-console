@@ -68,8 +68,12 @@ pub fn adopt_old_dir(new: &Path) {
         Ok(())
     }
     if std::fs::rename(&old, new).is_err() {
-        if let Err(e) = copy(&old, new) {
+        // copy beside it and rename when whole, so a failed copy is not mistaken for a finished move on the next start
+        let tmp = new.with_file_name(format!("{ID}.tmp"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        if let Err(e) = copy(&old, &tmp).and_then(|_| std::fs::rename(&tmp, new)) {
             eprintln!("could not bring {} over to {}: {e}", old.display(), new.display());
+            let _ = std::fs::remove_dir_all(&tmp);
         }
     }
 }
@@ -151,9 +155,11 @@ pub fn run(dir: &Path, args: &[String], password: Password, out: &mut dyn Write)
         return Ok(());
     };
     let mutating = ["add-user", "set-password", "set-role", "enable-user", "disable-user", "delete-user", "enable", "disable", "fingerprint", "visibility"];
-    if mutating.contains(&cmd.as_str()) && lock::held_by_other(dir) {
-        return Err("The app is running with this configuration, and would overwrite the change. Stop it first (or use its Web users window).".into());
-    }
+    // A change holds the lock for the whole run (through any password prompt), so an app cannot start halfway and overwrite it, and a
+    // lock that cannot be taken for any reason means "cannot tell": refuse.
+    let _lock = if mutating.contains(&cmd.as_str()) {
+        Some(lock::hold(dir).map_err(|e| format!("The app is running with this configuration, or its settings folder cannot be locked ({e}). Stop the app first (or use its Web users window), so it does not overwrite the change."))?)
+    } else { None };
     let w = web::Web::new(dir.to_path_buf(), Arc::new(Null));
     let say = |out: &mut dyn Write, s: String| writeln!(out, "{s}").map_err(|e| e.to_string());
     let one = |words: &[String], what: &str| words.first().cloned().ok_or_else(|| format!("Say which {what}."));

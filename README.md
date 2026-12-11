@@ -1168,7 +1168,8 @@ The macOS and Linux locations are the standard ones Tauri uses; only the Windows
 | Item | Location |
 |---|---|
 | Panel sizes, panel and sidebar visibility, window size | The app's browser storage (per user) |
-| `ssh-claude-mcp.json`, `ssh-claude-prompt.txt` | The system temp folder, rewritten each time the app starts |
+| `mcp-PORT.json` | The settings folder (private to you), rewritten each time the app starts; PORT is the AI server port of that copy |
+| `ssh-claude-prompt.txt` | The system temp folder, rewritten each time the app starts |
 
 On first run with config files, any sessions saved by earlier versions in the browser storage are copied into `config.json` once.
 
@@ -1202,7 +1203,7 @@ Read these before using it on real equipment.
 
 | Symptom | What to try |
 |---|---|
-| **"AI server not running"** in the status bar | Another copy of the app is already using port 8765. Close it and restart. |
+| **"AI server not running"** in the status bar | Port 8765 and the 19 after it are all in use and no other port was free. Close what is using them and restart. |
 | **Claude says it can't find the SSH tools** | Open Claude from the terminal menu (**Claude**), not by typing `claude` yourself. Type `/mcp` inside Claude to see if the `ssh` server is connected. |
 | **`claude` is not recognized** in a terminal | Check that `claude` works in a normal terminal. The app uses your PATH plus the `sshctl` folder. |
 | **Output stops at `--More--`** | Set the session's pager commands (click **Pager** in the status bar). The fallback should also press space for you. If a session is already stuck, run any command and the app sends `q` first. |
@@ -1317,7 +1318,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 
 ### Version
 
-The version is **0.4.23** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
+The version is **0.4.24** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
 
 ### Installers for each platform
 
