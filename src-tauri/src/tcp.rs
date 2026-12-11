@@ -153,7 +153,8 @@ pub fn open(
     sock.set_read_timeout(Some(Duration::from_millis(100)))?; // lets the reader thread notice a closed tab
     let naws = Arc::new(AtomicBool::new(false));
     let reader = Reader { sock: sock.try_clone()?, reply: sock.try_clone()?, telnet: telnet.then(|| Telnet::new(term, rows, cols, naws.clone())) };
-    Session::from_console(reader, Box::new(Writer { sock, telnet, naws }), rows, cols, on_data, on_close)
+    let probe = crate::netstat::Probe::owned(sock.try_clone()?, format!("{host}:{port}"));
+    Ok(Session::from_console(reader, Box::new(Writer { sock, telnet, naws }), rows, cols, on_data, on_close)?.with_probe(probe))
 }
 
 #[cfg(test)]

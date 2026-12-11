@@ -47,7 +47,7 @@ pub fn required_role(cmd: &str) -> Option<Role> {
 /// Who may see an event the app emits.
 pub fn event_visible(role: Role, event: &str) -> bool {
     match event {
-        "ssh-data" | "ssh-closed" | "ssh-opened" | "ssh-renamed" | "log-error" | "web-resync" | "config-changed" | "policy-changed" | "scope-changed" => true,
+        "ssh-data" | "ssh-closed" | "ssh-opened" | "ssh-renamed" | "ssh-health" | "log-error" | "web-resync" | "config-changed" | "policy-changed" | "scope-changed" => true,
         "vault-locked" | "prompt-problem" => role >= Role::Operator,
         "pty-data" | "pty-exit" | "pty-opened" | "app-request" => role >= Role::Admin,
         _ => false,

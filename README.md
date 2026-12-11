@@ -12,7 +12,7 @@ It is also a command-line tool: `sshctl` lets you drive an open session from Pow
 ## Features
 
 - **SecureCRT-style basics.** Jump hosts, SSH agent login (Pageant and Windows OpenSSH), keepalive with automatic reconnect, telnet and raw TCP tabs, search in a terminal's scrollback, and an importer for SecureCRT's Sessions folder. See [Sessions](#sessions).
-- **SSH tabs.** Open as many sessions as you like at once, with a colored link light on each tab (green connected, red dropped). Sessions come from a saved list in the sidebar, organized in folders.
+- **SSH tabs.** Open as many sessions as you like at once, with a colored link light on each tab (green connected, yellow when the connection is losing data or slowing down, red dropped). Hover over the light for the numbers. Sessions come from a saved list in the sidebar, organized in folders.
 - **Serial consoles.** Console into a device through a USB or built-in serial port. A console is a tab like any other, with the same saved sessions, pager handling, and AI access as SSH, plus a **Send break** button for interrupting a boot. See [Serial consoles](#serial-consoles).
 - **Terminal panel.** VS Code style: several terminals at once, listed on the right, each one renameable and killable. The default shell is PowerShell on Windows and your login shell on macOS and Linux, and you can choose any other.
 - **AI access.** Claude connects to your open sessions through an MCP server that the app runs. It can list sessions, run a command in one, and read a screen. Other AI tools can use the same MCP server or the `sshctl` command.
@@ -114,6 +114,11 @@ The first run compiles everything, which takes several minutes. Later runs take 
 
 - **Sidebar.** Your saved sessions, grouped by folder. Type in the search box to filter. Hover over a session for connect, edit, and delete (delete needs two clicks). A green light means a tab for it is open.
 - **Tabs.** One per open session. Click to switch, **✕** or middle-click to close. Closing a tab disconnects it.
+- **Link light (connection health).** Green: connected and healthy. Yellow: in the last minute more than 2% of the data sent had to be sent again, the connection timed out waiting for the other end, or the round trip rose above three times its normal level (and at least 20 ms above it, so a fast LAN does not flicker). It turns green again after a clean minute. Red: disconnected. Hover over the light for the round trip, how much was sent again, timeouts, and how long it has been connected. The app reads these from your operating system's own counters for the connection every 2.5 seconds; no admin rights are needed.
+  - Only this computer's connection is measured. Through a **jump host** or a **proxy**, that connection goes to the jump host or proxy, so a bad link beyond it does not show; the hover text says what was measured.
+  - A session with no traffic has nothing to measure. Keepalive (on by default) gives it some, so problems show while you are not typing.
+  - Serial consoles have no network connection and keep the plain green/red light.
+  - Each system reports a little differently. Windows (10 version 1703 or later) also counts how often the device reported missing data. macOS has no timeout count. Linux reports timeouts from kernel 6.7 and data that arrived out of order from 5.4; older kernels report less.
 - **Policy button.** Top right. Shows how many rules there are and what happens to a line no rule matches (green = blocked, amber = asks you, red = allowed). Click it to see the rules, try a command against them, and (admins) change them. See [Policy](#policy-what-the-ai-and-plugins-may-send).
 - **Terminal panel.** The **+** opens a terminal in your default shell. The arrow beside it offers Claude, another command, and any other shell on your machine. Double-click a terminal in the list to rename it.
 - **Status bar.** Shows the active session and its pager setting (click it to change), the vault state (click to lock or unlock), and whether the AI server is listening.
@@ -1312,7 +1317,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 
 ### Version
 
-The version is **0.4.22** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
+The version is **0.4.23** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
 
 ### Installers for each platform
 

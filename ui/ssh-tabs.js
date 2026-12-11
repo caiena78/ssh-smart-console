@@ -17,6 +17,14 @@
     tapOutput(e.payload.id, bytes); // auto-login rules and scripts read the plain output; the terminal gets the colored one
     route(ssh, sshPending, e.payload.id, highlight(e.payload.id, bytes));
   });
+  // ---- connection health: the app reads each session's TCP counters and says when the link light should be yellow (see netstat.rs)
+  const ledState = s => (s.closed ? "down" : s.health?.warn ? "warn" : "ok");
+  const ledTitle = s => (s.closed ? "Disconnected" : s.health?.text || "Connected");
+  function paintLed(s) { if (s.ledEl) { s.ledEl.className = "led " + ledState(s); s.ledEl.title = ledTitle(s); } }
+  listen("ssh-health", e => {
+    const s = ssh.get(e.payload.id);
+    if (s) { s.health = { warn: !!e.payload.warn, text: String(e.payload.text || "") }; paintLed(s); } // in place: an open tooltip stays put
+  });
   listen("log-error", e => { const s = ssh.get(e.payload.id); if (s) { s.logging = false; renderTabs(); } toast(String(e.payload.error), "error"); });
   listen("ssh-closed", e => {
     const s = ssh.get(e.payload.id);
@@ -50,7 +58,7 @@
     if (ssh.has(info.id)) { t.term.dispose(); el.remove(); return; }
     t.term.resize(snap.cols, snap.rows);
     t.term.write(new Uint8Array(snap.data));
-    ssh.set(info.id, { id: info.id, name: info.name, orig: info.name, logging: false, logPath: "", el, ...t, cfg: cfgFromInfo(info), closed: !!info.closed, attached: true });
+    ssh.set(info.id, { id: info.id, name: info.name, orig: info.name, logging: false, logPath: "", el, ...t, cfg: cfgFromInfo(info), closed: !!info.closed, attached: true, health: info.health || null });
     tapReady(info.id);
     if (can("operator") && !info.closed) { t.term.onData(d => quiet(invoke("ssh_write", { id: info.id, data: d }))); watchPaste(el, info.id, t.term); }
     flush(sshPending, info.id, t.term);
@@ -69,7 +77,7 @@
     if (ssh.has(info.id)) { t.term.dispose(); el.remove(); return; }
     t.term.resize(snap.cols, snap.rows);
     t.term.write(new Uint8Array(snap.data));
-    ssh.set(info.id, { id: info.id, name: info.name, orig: info.name, logging: false, logPath: "", el, ...t, cfg: { ...cfg }, closed: !!info.closed });
+    ssh.set(info.id, { id: info.id, name: info.name, orig: info.name, logging: false, logPath: "", el, ...t, cfg: { ...cfg }, closed: !!info.closed, health: info.health || null });
     tapReady(info.id);
     t.term.onData(d => quiet(invoke("ssh_write", { id: info.id, data: backspaceKey(cfg, d) })));
     watchPaste(el, info.id, t.term);
@@ -103,6 +111,7 @@
       const s = ssh.get(i.id);
       if (!s) { await (DETACHED?.cfgs?.[i.id] ? adopt(i, DETACHED.cfgs[i.id]) : attach(i)); continue; }
       if (s.name !== i.name) s.name = i.name;
+      if (i.health) s.health = i.health;
       if (i.closed && !s.closed) { s.closed = true; s.term.write("\r\n\x1b[31m[disconnected]\x1b[0m\r\n"); }
     }
     for (const s of [...ssh.values()]) if (!ids.has(s.id)) dropTab(s.id);
@@ -126,7 +135,7 @@
         ondrop: e => { e.preventDefault(); moveTab(+e.dataTransfer.getData("text/plain"), s.id); },
         onauxclick: e => { if (e.button === 1) closeSsh(s.id); },
         oncontextmenu: e => { e.preventDefault(); tabMenu(s, e); },
-      }, led(s.closed ? "down" : "ok"), s.logging ? h("i", { class: "rec", title: "Saving to " + s.logPath }) : null, h("span", { class: "nm" }, s.name), btn("x", "Close session", () => closeSsh(s.id)));
+      }, (s.ledEl = h("i", { class: "led " + ledState(s), title: ledTitle(s) })), s.logging ? h("i", { class: "rec", title: "Saving to " + s.logPath }) : null, h("span", { class: "nm" }, s.name), btn("x", "Close session", () => closeSsh(s.id)));
       $("tabs").append(t);
     }
     $("sshEmpty").hidden = ssh.size > 0;

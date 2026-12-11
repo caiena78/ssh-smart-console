@@ -1,6 +1,7 @@
 // Session core: one SSH shell channel or one serial console, feeding a vt100 screen that the UI and AI tools can
 // both read. Everything above the transport (capture, pager handling, prompt detection) is shared.
 use crate::hostkeys::{self, HostKeys};
+use crate::netstat::{Probe, Report, Tracked};
 use russh::{client, keys, ChannelMsg, ChannelWriteHalf};
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
@@ -114,13 +115,72 @@ const QUIET_LONG: Duration = Duration::from_secs(30);
 
 const CAPTURE_MAX: usize = 4 << 20; // shortcut: output beyond 4 MB per command is dropped, raise or stream if needed
 
-/// Replay captured bytes on a terminal tall enough to never scroll, so the AI gets the whole output as plain text.
+/// Cells (rows x cols) in one replay terminal: about 64 MB, whatever the tab's width.
+const RENDER_CELLS: usize = 2_000_000;
+
+/// Replay captured bytes as plain text, so the AI gets the whole output. The output is cut into chunks at line ends and each chunk
+/// is replayed on its own terminal, tall enough (wrapped lines and tabs counted) that nothing scrolls off the top.
+/// shortcut: a move to an absolute row (`ESC[24;1H`) or a cursor-up that reaches back past a chunk's start is replayed within that
+/// chunk only, so such output can still be overwritten (plan.md F11); clamp cursor-row moves if a device turns out to need it.
 fn render(bytes: &[u8], cols: NonZeroU16) -> String {
-    let lines = bytes.iter().filter(|&&b| b == b'\n').count();
-    let rows = (lines + 60).clamp(50, 20_000) as u16;
+    let c = usize::from(cols.get());
+    let rows = (RENDER_CELLS / c).clamp(64, 4000);
+    let budget = rows * 3 / 4; // the rest is room for what the estimate misses (cursor-down moves and the like)
+    let mut out = String::new();
+    let mut start = 0;
+    while start < bytes.len() {
+        let end = start + chunk_len(&bytes[start..], c, budget);
+        out.push_str(&render_chunk(&bytes[start..end], cols, rows as u16));
+        start = end;
+    }
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+/// Rows a line can take at most: a tab moves up to 8 columns, every other byte at most one.
+fn rows_for(line: &[u8], cols: usize) -> usize {
+    let tabs = line.iter().filter(|&&b| b == b'\t').count();
+    1 + (line.len() + 7 * tabs) / cols
+}
+
+/// How many bytes of `b` make the next chunk: whole lines that fit in `budget` rows, or, for one line too long to fit alone,
+/// as much of it as surely fits (cut before a UTF-8 continuation byte, never inside a character).
+fn chunk_len(b: &[u8], cols: usize, budget: usize) -> usize {
+    let (mut rows, mut pos) = (0, 0);
+    for line in b.split_inclusive(|&x| x == b'\n') {
+        let need = rows_for(line, cols);
+        if rows + need > budget {
+            if pos > 0 {
+                return pos;
+            }
+            let mut cut = ((budget - 1) * cols / 8).clamp(1, line.len());
+            while cut > 1 && cut < line.len() && line[cut] & 0xC0 == 0x80 {
+                cut -= 1;
+            }
+            return cut;
+        }
+        rows += need;
+        pos += line.len();
+    }
+    pos
+}
+
+/// The text of one chunk, up to the cursor (or the last row written, if the cursor was moved above it). Blank lines are kept,
+/// and a chunk ends with a newline exactly when its bytes do, so chunks join into the text one tall terminal would show.
+fn render_chunk(b: &[u8], cols: NonZeroU16, rows: u16) -> String {
     let mut p = vt100::Parser::new(NonZeroU16::new(rows).unwrap(), cols, 0);
-    p.process(bytes);
-    p.screen().contents()
+    p.process(b);
+    let s = p.screen();
+    let cursor = s.cursor_position().0;
+    let last = s.rows(0, cols.get()).enumerate().filter(|(_, r)| !r.is_empty()).map(|(i, _)| i as u16).last().unwrap_or(0);
+    let end = cursor.max(last);
+    let mut text = s.contents_between(0, 0, end, cols.get());
+    if end > cursor && b.ends_with(b"\n") {
+        text.push('\n');
+    }
+    text
 }
 
 /// `keys` None = the user turned host key checking off. `why` carries the reason a key was refused out of the handler, whose
@@ -150,10 +210,6 @@ fn why_text(why: &Mutex<String>, e: russh::Error) -> Err {
     if w.is_empty() { e.into() } else { w.into() }
 }
 
-async fn open(config: Arc<client::Config>, addr: (&str, u16), keys: Option<HostKeys>) -> Result<client::Handle<Handler>, Err> {
-    let why = Arc::new(Mutex::new(String::new()));
-    client::connect(config, addr, Handler { keys, why: why.clone() }).await.map_err(|e| why_text(&why, e))
-}
 
 /// How long to wait for a device (or proxy, or jump host) to answer before giving up. Without it a host that accepts the connection and then says
 /// nothing leaves the tab on "Connecting..." forever.
@@ -166,12 +222,16 @@ async fn within<T>(what: &str, f: impl std::future::Future<Output = Result<T, Er
     tokio::time::timeout(CONNECT_WAIT, f).await.unwrap_or_else(|_| Err(format!("No answer from {what} after {} seconds.", CONNECT_WAIT.as_secs()).into()))
 }
 
-async fn open_hop(config: Arc<client::Config>, host: &str, port: u16, keys: Option<HostKeys>, proxy: &Option<crate::proxy::Proxy>) -> Result<client::Handle<Handler>, Err> {
+/// Connect to the first hop (directly or through the proxy) and log in to nothing yet. The socket is opened here rather than by russh so
+/// its TCP counters can be read for the tab's link light (netstat.rs); `what` names where that socket really goes.
+async fn open_hop(config: Arc<client::Config>, host: &str, port: u16, keys: Option<HostKeys>, proxy: &Option<crate::proxy::Proxy>, what: String) -> Result<(client::Handle<Handler>, Arc<Probe>), Err> {
     within(&format!("{host}:{port}"), async {
-        match proxy {
-            None => open(config, (host, port), keys).await,
-            Some(p) => open_over(config, crate::proxy::connect(p, host, port).await?, keys).await,
-        }
+        let sock = match proxy {
+            None => tokio::net::TcpStream::connect((host, port)).await?,
+            Some(p) => crate::proxy::connect(p, host, port).await?,
+        };
+        let (sock, probe) = Tracked::new(sock, what);
+        Ok((open_over(config, sock, keys).await?, probe))
     }).await
 }
 
@@ -270,6 +330,8 @@ pub struct Session {
     closed: Arc<AtomicBool>,          // set when the other end closes or the cable is pulled; also tells a serial reader to stop
     run_lock: tokio::sync::Mutex<()>, // serializes run() so parallel tool calls do not interleave keystrokes
     sftp: tokio::sync::OnceCell<Arc<russh_sftp::client::SftpSession>>, // opened the first time the file browser asks
+    probe: Option<Arc<Probe>>,        // reads the connection's TCP counters; None for a serial console
+    health: Mutex<Option<Report>>,    // the latest judgement of those counters, for windows that join later
 }
 
 impl Drop for Session {
@@ -310,15 +372,22 @@ impl Session {
             return Err("terminal size must be non-zero".into());
         };
         let config = Arc::new(client::Config { preferred: preferred_with_legacy(), keepalive_interval: net.keepalive, ..Default::default() });
-        let (mut h, jump) = match net.jump {
-            None => (open_hop(config, host, port, keys, &net.proxy).await?, None),
+        // the socket goes to the proxy if there is one, else the jump host if there is one, else the device
+        let (via_proxy, via_jump) = (net.proxy.as_ref().map(|x| format!("{}:{}", x.host, x.port)), net.jump.is_some());
+        let first = |h: &str, p: u16| match &via_proxy {
+            Some(x) => format!("the proxy {x} (not the device: what lies beyond it is not measured)"),
+            None if via_jump => format!("the jump host {h}:{p} (not the device: the link beyond it is not measured)"),
+            None => format!("{h}:{p}"),
+        };
+        let ((mut h, probe), jump) = match net.jump {
+            None => (open_hop(config, host, port, keys, &net.proxy, first(host, port)).await?, None),
             Some(j) => {
                 let what = format!("the jump host {}", j.host);
-                let mut jh = open_hop(config.clone(), &j.host, j.port, j.keys, &net.proxy).await.map_err(|e| -> Err { format!("{what}: {e}").into() })?;
+                let (mut jh, probe) = open_hop(config.clone(), &j.host, j.port, j.keys, &net.proxy, first(&j.host, j.port)).await.map_err(|e| -> Err { format!("{what}: {e}").into() })?;
                 login(&mut jh, &j.user, j.auth).await.map_err(|e| -> Err { format!("{what}: {e}").into() })?;
                 let ch = jh.channel_open_direct_tcpip(host, port.into(), "127.0.0.1", 0).await
                     .map_err(|e| -> Err { format!("{what} could not reach {host}:{port}: {e}").into() })?;
-                (within(&format!("{host}:{port}"), open_over(config, ch.into_stream(), keys)).await?, Some(jh))
+                ((within(&format!("{host}:{port}"), open_over(config, ch.into_stream(), keys)).await?, probe), Some(jh))
             }
         };
         login(&mut h, user, auth).await?;
@@ -346,7 +415,7 @@ impl Session {
             closed2.store(true, Ordering::SeqCst);
             on_close();
         });
-        Ok(Self { link: Link::Ssh { write, handle: h, _jump: jump, _forwards: forwards }, screen, closed, run_lock: Default::default(), sftp: Default::default() })
+        Ok(Self { link: Link::Ssh { write, handle: h, _jump: jump, _forwards: forwards }, screen, closed, run_lock: Default::default(), sftp: Default::default(), probe: Some(probe), health: Default::default() })
     }
 
     /// A session over a serial console. `reader` is read on its own thread; it should time out regularly
@@ -377,7 +446,26 @@ impl Session {
             stop.store(true, Ordering::SeqCst);
             on_close();
         });
-        Ok(Self { link: Link::Console(Mutex::new(console)), screen, closed, run_lock: Default::default(), sftp: Default::default() })
+        Ok(Self { link: Link::Console(Mutex::new(console)), screen, closed, run_lock: Default::default(), sftp: Default::default(), probe: None, health: Default::default() })
+    }
+
+    /// A console over a network socket (telnet, raw TCP): its TCP counters can be read for the link light.
+    pub fn with_probe(mut self, probe: Arc<Probe>) -> Self {
+        self.probe = Some(probe);
+        self
+    }
+
+    pub fn probe(&self) -> Option<Arc<Probe>> {
+        self.probe.clone()
+    }
+
+    /// The latest connection health (None until the first reading, and always for a serial console).
+    pub fn health(&self) -> Option<Report> {
+        self.health.lock().unwrap().clone()
+    }
+
+    pub fn set_health(&self, r: Report) {
+        *self.health.lock().unwrap() = Some(r);
     }
 
     /// The SFTP subsystem of this SSH session, on a channel of its own next to the shell (opened once, then reused).
@@ -580,6 +668,66 @@ mod tests {
         let bytes: Vec<u8> = (1..=300).flat_map(|i| format!("line {i}\r\n").into_bytes()).collect();
         let out = super::render(&bytes, std::num::NonZeroU16::new(80).unwrap());
         assert!(out.contains("line 1\n") && out.contains("line 300"), "lost lines");
+    }
+
+    fn cols(n: u16) -> std::num::NonZeroU16 {
+        std::num::NonZeroU16::new(n).unwrap()
+    }
+
+    #[test]
+    fn render_keeps_lines_that_wrap() {
+        // 300 lines of 400 characters need 1,500 rows at 80 columns; the old renderer lost the start
+        let lines: Vec<String> = (1..=300).map(|i| format!("{:<400}", format!("line {i} ")).replace(' ', "x")).collect();
+        let bytes: Vec<u8> = lines.iter().flat_map(|l| format!("{l}\r\n").into_bytes()).collect();
+        let out = super::render(&bytes, cols(80));
+        assert_eq!(out, lines.join("\n"));
+    }
+
+    #[test]
+    fn render_keeps_more_than_twenty_thousand_lines() {
+        let bytes: Vec<u8> = (1..=25_000).flat_map(|i| format!("line {i}\r\n").into_bytes()).collect();
+        let out = super::render(&bytes, cols(80));
+        let got: Vec<&str> = out.lines().collect();
+        assert_eq!(got.len(), 25_000);
+        assert_eq!((got[0], got[24_999]), ("line 1", "line 25000"));
+    }
+
+    #[test]
+    fn render_keeps_blank_lines_and_the_prompt_across_chunks() {
+        // blank lines fall at every chunk boundary somewhere in here; the prompt with no newline ends the output
+        let mut bytes: Vec<u8> = (1..=6_000).flat_map(|i| format!("l{i}\r\n\r\n").into_bytes()).collect();
+        bytes.extend_from_slice(b"sw1#");
+        let out = super::render(&bytes, cols(80));
+        let want: String = (1..=6_000).map(|i| format!("l{i}\n\n")).collect::<String>() + "sw1#";
+        assert_eq!(out, want);
+    }
+
+    #[test]
+    fn render_applies_a_pager_erase_and_tabs() {
+        let mut bytes: Vec<u8> = (1..=3_000).flat_map(|i| format!("a{i}\r\n").into_bytes()).collect();
+        bytes.extend_from_slice(b" --More-- \r          \rnext\r\n");
+        bytes.extend_from_slice(&[b'\t'; 400]);
+        bytes.extend_from_slice(b"end\r\n");
+        let out = super::render(&bytes, cols(80));
+        assert!(out.starts_with("a1\n") && !out.contains("More"), "{}", &out[..40]);
+        // the erase leaves spaces after "next"; tabs stop at the last column (they never wrap), so "end" starts there
+        let tail = &out[out.len() - 100..];
+        assert!(out.contains("a3000\nnext ") && tail.ends_with(&format!("\n{}end", " ".repeat(79))), "lost the end: {tail:?}");
+    }
+
+    #[test]
+    fn render_keeps_one_line_longer_than_a_chunk() {
+        // 1 MB with no newline at all, with multi-byte characters so a cut cannot split one
+        let line = "é0123456789".repeat(80_000);
+        let out = super::render(line.as_bytes(), cols(80));
+        assert_eq!(out.replace('\n', ""), line);
+        assert!(!out.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn render_of_nothing_is_empty() {
+        assert_eq!(super::render(b"", cols(80)), "");
+        assert_eq!(super::render(b"\r\n\r\n", cols(80)), "");
     }
 }
 

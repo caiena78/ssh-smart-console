@@ -289,8 +289,9 @@ Files are plain names in that one folder (no sub-folders). A file the device wri
                 None => (String::new(), String::new()), // a serial console
             };
             let (_, rows, cols) = e.session.snapshot();
+            let health = e.session.health().map(|r| json!({"warn": r.warn, "text": r.text}));
             json!({"id": e.id, "name": e.name, "info": e.info, "user": user, "host": host, "closed": e.session.is_closed(),
-                   "active": Some(e.id) == active, "rows": rows, "cols": cols})
+                   "active": Some(e.id) == active, "rows": rows, "cols": cols, "health": health})
         }).collect()
     }
 

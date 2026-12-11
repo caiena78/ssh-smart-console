@@ -142,7 +142,7 @@ impl Scope {
     /// follows the owner of the AI that made it, the rest are for everyone (who is allowed them by role, see web::event_visible).
     pub fn event_visible(&self, v: &Viewer, name: &str, payload: &Value) -> bool {
         let kind = match name {
-            "ssh-data" | "ssh-closed" | "ssh-opened" | "ssh-renamed" | "log-error" => Some(Kind::Ssh),
+            "ssh-data" | "ssh-closed" | "ssh-opened" | "ssh-renamed" | "ssh-health" | "log-error" => Some(Kind::Ssh),
             "pty-data" | "pty-exit" | "pty-opened" => Some(Kind::Pty),
             _ => None,
         };

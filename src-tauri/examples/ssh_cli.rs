@@ -1,5 +1,6 @@
 // Phase 1 check: cargo run --example ssh_cli -- <host> <port> <user> <keyfile>
 #[path = "../src/ssh.rs"]
+#[allow(dead_code)]
 mod ssh;
 #[path = "../src/hostkeys.rs"]
 #[allow(dead_code)]
@@ -7,6 +8,12 @@ mod hostkeys;
 #[path = "../src/vault.rs"]
 #[allow(dead_code)]
 mod vault;
+#[path = "../src/proxy.rs"]
+#[allow(dead_code)]
+mod proxy;
+#[path = "../src/netstat.rs"]
+#[allow(dead_code)]
+mod netstat;
 use std::time::Duration;
 
 #[tokio::main]

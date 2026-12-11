@@ -15,6 +15,7 @@ mod lock;
 mod log;
 mod mcp;
 mod netbox;
+mod netstat;
 mod plugin_cmds;
 mod plugins;
 mod policy;

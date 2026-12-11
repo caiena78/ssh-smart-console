@@ -38,6 +38,7 @@
     .led.ok { background: var(--ok); box-shadow: 0 0 0 1px rgba(0,0,0,.35), 0 0 7px 1px rgba(53,208,127,.55); }
     .led.down { background: var(--down); box-shadow: 0 0 0 1px rgba(0,0,0,.35), 0 0 7px 1px rgba(239,91,91,.5); }
     .led.warn { background: var(--warn); box-shadow: 0 0 0 1px rgba(0,0,0,.35), 0 0 7px 1px rgba(240,180,41,.5); }
+    .tab .led { cursor: help; } /* hover: the connection's health (ssh-tabs.js) */
 
     #app { height: 100%; display: flex; flex-direction: column; }
     #body { flex: 1; min-height: 0; display: grid; grid-template-columns: 260px 5px 1fr; }

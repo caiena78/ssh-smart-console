@@ -62,9 +62,39 @@ pub async fn ssh_connect(
     )
     .await
     .map_err(|e| { st.logs.lock().unwrap().remove(&id); e.to_string() })?;
-    let name = st.hub.add(id, &label, format!("{user}@{host}:{port}"), Arc::new(s), (poff.trim().into(), pon.trim().into()));
+    let s = Arc::new(s);
+    let name = st.hub.add(id, &label, format!("{user}@{host}:{port}"), s.clone(), (poff.trim().into(), pon.trim().into()));
     emit_all(&app, "ssh-opened", json!({"id": id, "name": name})); // every other window shows the new tab
+    watch_health(app, id, &s);
     Ok(json!({"id": id, "name": name, "log": log_path}))
+}
+
+/// Read a session's TCP counters every few seconds for as long as it is open, and tell the windows when its link light or the numbers
+/// behind it change ("ssh-health": yellow or not, and the hover text). Nothing for a serial console, which has no socket.
+fn watch_health(app: tauri::AppHandle, id: u32, s: &Arc<ssh::Session>) {
+    if s.probe().is_none() {
+        return;
+    }
+    let (weak, started) = (Arc::downgrade(s), Instant::now());
+    tokio::spawn(async move {
+        let mut health = None;
+        let mut last: Option<crate::netstat::Report> = None;
+        loop {
+            tokio::time::sleep(crate::netstat::TICK).await;
+            // hold the session only for the reading, so closing the tab is never held up by this
+            let Some(s) = weak.upgrade() else { break };
+            let Some(probe) = s.probe().filter(|_| !s.is_closed()) else { break };
+            let Some(c) = probe.read() else { break };
+            let h = health.get_or_insert_with(|| crate::netstat::Health::new(probe.what.clone(), started));
+            let r = h.update(Instant::now(), c);
+            s.set_health(r.clone());
+            drop((s, probe));
+            if last.as_ref() != Some(&r) {
+                emit_all(&app, "ssh-health", json!({"id": id, "warn": r.warn, "text": r.text}));
+                last = Some(r);
+            }
+        }
+    });
 }
 
 /// Forget the saved key of a host, after the user confirmed a changed key is expected (a replaced or reset device).
@@ -228,8 +258,10 @@ pub async fn tcp_connect(
         move || { logs2.lock().unwrap().remove(&id); emit_all(&a2, "ssh-closed", json!({"id": id})); }))
         .await.map_err(|e| e.to_string())?
         .map_err(|e| { st.logs.lock().unwrap().remove(&id); e.to_string() })?;
-    let name = st.hub.add(id, &label, format!("{host}:{port} {}", if telnet { "telnet" } else { "tcp" }), Arc::new(s), (poff.trim().into(), pon.trim().into()));
+    let s = Arc::new(s);
+    let name = st.hub.add(id, &label, format!("{host}:{port} {}", if telnet { "telnet" } else { "tcp" }), s.clone(), (poff.trim().into(), pon.trim().into()));
     emit_all(&app, "ssh-opened", json!({"id": id, "name": name}));
+    watch_health(app.clone(), id, &s);
     Ok(json!({"id": id, "name": name, "log": log_path}))
 }
 
