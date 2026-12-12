@@ -137,7 +137,7 @@
 
   async function editRemote(s0) {
     if (!(await unlockVault())) return; // the password is kept in the vault
-    const s = s0 || { id: newId(), name: "", host: "", port: 8443, user: "", credential: "", fingerprint: "" };
+    const s = s0 ? { ...s0 } : { id: newId(), name: "", host: "", port: 8443, user: "", credential: "", fingerprint: "" }; // a copy: Cancel must not keep "Ignore certificate"
     const name = h("input", { type: "text", value: s.name, placeholder: "Lab server" });
     const host = h("input", { type: "text", value: s.host, placeholder: "10.1.2.3 or server.example.com" });
     const port = h("input", { type: "number", value: String(s.port || 8443), min: "1", max: "65535" });

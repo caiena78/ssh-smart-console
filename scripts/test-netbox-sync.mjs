@@ -328,4 +328,48 @@ test("a login applied by hand survives a sync that sets none, and the console po
   assert.deepEqual([p.update[0].after.user, p.update[0].after.credential, ST.loginFor(p.update[0].after)], ["chad.aiena", "c9", "chad.aiena+port01"]);
 });
 
+test("a regex keeps its case: \\D is not \\d, and matching still ignores case", () => {
+  const t = value => N.testRow(rec(), { field: "device_name", op: "matches", value });
+  assert.equal(t("^[A-Z]{2}-\\d\\D"), true, "EC-2H");
+  assert.equal(t("^\\D+$"), false, "the name has digits");
+  assert.equal(t("^ec-"), true);
+  assert.equal(N.testRow(rec(), { field: "device_name", op: "not_matches", value: "^\\S+$" }), false);
+});
+
+test("a placeholder that names a built-in property comes out empty", () => {
+  assert.equal(N.render("{constructor}{toString}{__proto__}x", N.vars(rec())), "x");
+});
+
+test("a device NetBox lists twice becomes one session", () => {
+  const p = N.plan([rec(), rec()], cfg(), [], ctx);
+  assert.deepEqual([p.add.length, p.duplicates.length], [1, 0]);
+});
+
+test("each copy keeps its own hand-applied login, and the no-login warning counts the kept one", () => {
+  const tree = { ...syncOnce([rec()], cfg(), [])[0] };
+  const mine = { ...tree, folder: "Favourites", user: "chad", credential: "c1", netbox: { ...tree.netbox, moved: true } };
+  const p = N.plan([rec({ ip: "10.99.0.1" })], cfg({ syncMoved: true }), [tree, mine], ctx);
+  const moved = p.update.find(u => u.moved).after, inTree = p.update.find(u => !u.moved).after;
+  assert.deepEqual([moved.user, moved.credential, moved.host], ["chad", "c1", "10.99.0.1"], "the moved one keeps its login");
+  assert.deepEqual([inTree.user, inTree.credential], ["", ""], "the tree one had none");
+  assert.equal(N.plan([rec()], cfg(), [mine], ctx).noLogin, 0, "the tree copy gets the moved session's login, so no warning");
+});
+
+test("a saved login deleted from the vault is not set on sessions, and a hand-applied one stays", () => {
+  const b = N.buildSession(rec(), cfg({ credential: "gone" }), ctx).session;
+  assert.equal(b.credential, "");
+  const applied = { ...syncOnce([rec()], cfg(), [])[0], user: "chad", credential: "c1" };
+  assert.deepEqual(N.plan([rec()], cfg({ credential: "gone" }), [applied], ctx).unchanged, 1);
+});
+
+test("a console port set by hand on a device's session is removed by the sync, and the next sync changes nothing", () => {
+  const sessions = syncOnce([rec()], cfg(), []);
+  sessions[0].consolePort = "03";
+  const p = N.plan([rec()], cfg(), sessions, ctx);
+  assert.equal(p.update.length, 1);
+  const after = N.apply(p, sessions, false);
+  assert.equal("consolePort" in after[0], false);
+  assert.equal(N.plan([rec()], cfg(), after, ctx).unchanged, 1);
+});
+
 console.log(`\n${passed} tests passed`);

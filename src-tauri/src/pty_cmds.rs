@@ -159,6 +159,11 @@ pub fn pty_kill(st: State<App>, id: u32) {
     if !st.hub.scope.visible_now(scope::Kind::Pty, id) {
         return;
     }
+    end_pty(&st, id);
+}
+
+/// Take terminal `id` out of the list and end its process (pty_kill, and a web user who is gone).
+pub fn end_pty(st: &App, id: u32) {
     let p = st.ptys.lock().unwrap().remove(&id); // out of the list first: the waiting below must not hold up the other terminals
     if let Some(mut p) = p {
         // dropping the master also closes the pseudo console. On Unix, kill() reaps a child that quits on SIGHUP but not one it

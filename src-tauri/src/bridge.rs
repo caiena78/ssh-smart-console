@@ -23,8 +23,8 @@ type Reply = Result<Value, String>;
 
 pub struct Bridge {
     next: AtomicU64,
-    /// Each request waiting for its answer, and whether a window has claimed it (see `claim`).
-    pending: Mutex<HashMap<u64, (oneshot::Sender<Reply>, bool)>>,
+    /// Each request waiting for its answer, whether a window has claimed it (see `claim`), and whose AI asked (see `owner`).
+    pending: Mutex<HashMap<u64, (oneshot::Sender<Reply>, bool, String)>>,
     emit: Mutex<Option<Box<dyn Fn(u64, &str, &Value) + Send + Sync>>>,
     /// The "AI app control" switch in the View menu. Off means every request is refused.
     pub enabled: AtomicBool,
@@ -63,7 +63,7 @@ impl Bridge {
     pub async fn ask(&self, action: &str, args: Value, wait: Duration) -> Result<Value, String> {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, (tx, false));
+        self.pending.lock().unwrap().insert(id, (tx, false, crate::scope::viewer().name));
         {
             let guard = self.emit.lock().unwrap();
             let Some(emit) = guard.as_ref() else {
@@ -92,9 +92,14 @@ impl Bridge {
         }
     }
 
+    /// Whose AI made request `id` ("" = the desktop's), while it waits: only someone who may see that owner's sessions answers it.
+    pub fn owner(&self, id: u64) -> Option<String> {
+        self.pending.lock().unwrap().get(&id).map(|p| p.2.clone())
+    }
+
     /// The window's answer to request `id`. `ok == false` carries the reason as text (denied, invalid, and so on).
     pub fn reply(&self, id: u64, ok: bool, value: Value) {
-        if let Some((tx, _)) = self.pending.lock().unwrap().remove(&id) {
+        if let Some((tx, ..)) = self.pending.lock().unwrap().remove(&id) {
             let _ = tx.send(if ok { Ok(value) } else { Err(value.as_str().map(String::from).unwrap_or_else(|| value.to_string())) });
         }
     }
@@ -211,6 +216,23 @@ mod tests {
         b.reply(id, true, json!("Deleted x."));
         assert_eq!(call.await.unwrap().unwrap(), json!("Deleted x."));
         assert!(!b.claim(id) && !b.claim(9999), "answered, or never asked");
+    }
+
+    #[tokio::test]
+    async fn a_request_remembers_whose_ai_asked_while_it_waits() {
+        use crate::scope::{Viewer, VIEWER};
+        let b = Arc::new(Bridge::new());
+        let ids = Arc::new(Mutex::new(vec![]));
+        let seen = ids.clone();
+        b.set_emitter(move |id, _, _| seen.lock().unwrap().push(id));
+        let b2 = b.clone();
+        let call = tokio::spawn(VIEWER.scope(Viewer::web("bob", true), async move { b2.ask("review_command", json!({}), Duration::from_secs(2)).await }));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let id = ids.lock().unwrap()[0];
+        assert_eq!(b.owner(id).as_deref(), Some("bob"), "app_reply and app_claim hold the answer to who may see bob's sessions");
+        b.reply(id, true, json!("ok"));
+        call.await.unwrap().unwrap();
+        assert_eq!(b.owner(id), None, "answered: nothing to check any more");
     }
 
     #[test]

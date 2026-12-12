@@ -787,7 +787,7 @@ The preview shows how many moved sessions are left as they are, and marks the mo
 Rules for what a sync may touch:
 
 - **It only changes sessions it created.** They're recognized by their NetBox ID and shown with a small **NetBox** tag in the sidebar. Sessions you made yourself are never changed or removed.
-- **Updates change only the fields a sync owns:** folder, name, address, port, username, key, saved login and pager. Anything else on a session is left alone. Editing a synced session by hand works, but the next sync replaces those fields (except the folder of one you moved), so change the rules instead.
+- **Updates change only the fields a sync owns:** folder, name, address, port, username, key, saved login, pager and console server port (removed from a device's session if set by hand). Anything else on a session is left alone. Editing a synced session by hand works, but the next sync replaces those fields (except the folder of one you moved), so change the rules instead.
 - **Syncing twice changes nothing** the second time.
 - **It only reads from NetBox.** A read-only token is enough.
 
@@ -1064,7 +1064,7 @@ The desktop app can show another computer's sessions in a window of its own, ins
 
 **Adding a server.** Press *Add a server...* and enter a name, the address and port (8443 by default), and your user name and password there. Your password is saved **in this app's vault** (as a saved login called "Remote: name"), never in the settings file, so the vault must be unlocked. Then press **Check certificate**: the app connects, shows the certificate the server presents (its SHA-256 fingerprint) and sends nothing else. Compare it with the fingerprint shown in that server's own **File → Web interface** window, tick the box when they are the same, and save. The fingerprint is then **pinned** to that server.
 
-**Opening it.** *Open* signs in and opens a window with the normal UI showing that computer's open sessions, with exactly the menus and rights your role there gives you (viewer, operator or admin). Closing the window disconnects; the server's sessions keep running. If the connection drops, the window says so, reconnects by itself, and shows the sessions again. If the server's session ends, the app signs in again for you.
+**Opening it.** *Open* signs in and opens a window with the normal UI showing that computer's open sessions, with exactly the menus and rights your role there gives you (viewer, operator or admin). Closing the window disconnects; the server's sessions keep running. If the connection drops, the window says so, reconnects by itself, and shows the sessions again. If the server's session ends, the app signs in again for you; if the server turns the saved password down (it was changed, or the user disabled), it does not try it again, so close the window, fix the password with *Edit* and open the server again. A remote window can reach only its own server, never this computer's sessions, terminals, vault or settings.
 
 **Pinned means pinned.** A server that presents any other certificate (it was replaced, or someone is in the middle) is refused before your password is sent, with a message telling you to check the fingerprint again; to accept a replaced certificate on purpose, edit the server and press *Check certificate* again. **Ignoring the check.** The refusal dialog also offers *Connect anyway (this time)*, and the server's edit window has *Ignore certificate...* to skip the check for that server for good. Both show a warning first. With the check skipped, a man-in-the-middle would go unnoticed and would get your password, so use it only on a network you trust.
 
@@ -1318,7 +1318,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 
 ### Version
 
-The version is **0.4.28** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
+The version is **0.4.29** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
 
 ### Installers for each platform
 
@@ -1359,7 +1359,7 @@ node scripts/test-netbox-sync.mjs    # the NetBox sync logic
 node scripts/test-session-tools.mjs  # applying one login to many sessions
 ```
 
-There are **236 Rust tests** (the vault's cryptography, shell handling, the policy engine, pager and prompt detection, output capture, serial consoles, the NetBox client, plugins and secrets, the web interface and its roles, remote servers, the command line), plus the Node tests: **28** of the NetBox sync logic, **19** of the bulk login tools and folders, and **26** of the AI app-control rules (`node scripts/test-*.mjs`). The console tests run the real session code against a **simulated router**. The NetBox client tests run against a small **fake NetBox server**.
+There are **244 Rust tests** (the vault's cryptography, shell handling, the policy engine, pager and prompt detection, output capture, serial consoles, the NetBox client, plugins and secrets, the web interface and its roles, remote servers, the command line), plus the Node tests: **34** of the NetBox sync logic, **19** of the bulk login tools and folders, and **26** of the AI app-control rules (`node scripts/test-*.mjs`). The console tests run the real session code against a **simulated router**. The NetBox client tests run against a small **fake NetBox server**.
 
 ### How it fits together
 

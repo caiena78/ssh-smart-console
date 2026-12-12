@@ -8,6 +8,17 @@ use std::sync::Mutex;
 
 const ROTATE_AT: u64 = 1_000_000; // bytes: the file moves to <name>.1.log and a new one starts, so it cannot grow without end
 
+/// Text a stranger sent, made safe for one line of a plain log: no control, bidi, zero-width or line-separator characters, no "|".
+/// (Shared with web-audit.log.)
+pub fn clean(s: &str) -> String {
+    s.chars().map(|c| if c == '|' || hidden(c) { ' ' } else { c }).collect()
+}
+
+/// A control, bidi, zero-width or line-separator character. (Also used for NetBox text, netbox.rs.)
+pub fn hidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+}
+
 #[derive(Default)]
 pub struct ConnLog {
     path: Mutex<Option<PathBuf>>,
@@ -45,7 +56,7 @@ impl ConnLog {
         if std::fs::metadata(&path).map(|m| m.len() > ROTATE_AT).unwrap_or(false) {
             let _ = std::fs::rename(&path, path.with_extension("1.log"));
         }
-        let clean = |s: &str, max: usize| s.chars().map(|c| if c.is_control() || c == '|' { ' ' } else { c }).take(max).collect::<String>();
+        let clean = |s: &str, max: usize| clean(s).chars().take(max).collect::<String>();
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -76,9 +87,13 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.lines().count(), 1, "a line break in a name cannot forge a second entry: {text:?}");
         assert!(text.contains("| 10.0.0.1 | request | get a b  forged   line"), "{text}");
+        // a TFTP file name is any text a stranger sends: a line separator or a bidi override must not forge or disguise an entry
+        log.write("10.0.0.1", "request", "get x\u{2028}2026-01-01 | 1.2.3.4 | done\u{202e}gfc.eroc\u{200b}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with("| 10.0.0.1 | request | get x 2026-01-01   1.2.3.4   done gfc.eroc \n"), "{text:?}");
         log.set_on(false);
         log.write("10.0.0.1", "request", "later");
-        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1, "turning it off stops it at once");
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2, "turning it off stops it at once");
     }
 
     #[test]

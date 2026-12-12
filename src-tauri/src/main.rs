@@ -273,13 +273,20 @@ async fn netbox_fetch(st: State<'_, App>, query: String, include_vms: bool, vm_q
 /// The window's answer to an app-control request (see bridge.rs). Only the window can call this.
 #[tauri::command]
 fn app_reply(st: State<App>, id: u64, ok: bool, value: Value) {
-    st.hub.bridge.reply(id, ok, value);
+    if may_answer(&st, id) {
+        st.hub.bridge.reply(id, ok, value);
+    }
 }
 
 /// Before an approval prompt changes anything: whether this window is the one answering (see Bridge::claim).
 #[tauri::command]
 fn app_claim(st: State<App>, id: u64) -> bool {
-    st.hub.bridge.claim(id)
+    may_answer(&st, id) && st.hub.bridge.claim(id)
+}
+
+/// A request goes only to the people who may see its AI's owner (scope::event_visible); the ids are sequential, so the answer is held to that too.
+fn may_answer(st: &App, id: u64) -> bool {
+    st.hub.bridge.owner(id).map_or(true, |o| st.hub.scope.owner_visible(&scope::viewer(), &o))
 }
 
 /// Help → About: the version (from Cargo.toml, the one place it is kept) and where the project lives.
@@ -496,7 +503,7 @@ fn main() {
             discovery: Default::default(),
             next_remote: AtomicU32::new(1),
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(gate(tauri::generate_handler![
             session_cmds::ssh_connect, session_cmds::tcp_connect, session_cmds::window_open, sftp_cmds::sftp_list, sftp_cmds::sftp_download, sftp_cmds::sftp_upload, sftp_cmds::sftp_mkdir, sftp_cmds::sftp_rename, sftp_cmds::sftp_remove, session_cmds::ssh_send_login, config_cmds::import_securecrt, session_cmds::ssh_forget_host_key, session_cmds::ssh_write, session_cmds::ssh_resize, session_cmds::ssh_close, session_cmds::ssh_rename, session_cmds::log_start, session_cmds::log_stop, session_cmds::set_active, session_cmds::set_pager, session_cmds::mcp_status,
             session_cmds::serial_ports, serial_connect, session_cmds::serial_break, app_reply, app_claim, set_app_control, tftp_status, tftp_set, tftp_set_log, app_info, open_repo, discovery_interfaces, discovery_status, discovery_start, discovery_stop,
             prompt_cmds::prompt_info, prompt_cmds::prompt_choose, prompt_cmds::prompt_use_default, prompt_cmds::prompt_reset, prompt_cmds::prompt_open, prompt_cmds::prompt_read, prompt_cmds::prompt_write,
@@ -507,7 +514,7 @@ fn main() {
             vault_cmds::vault_backup, vault_cmds::vault_set_idle, vault_cmds::vault_touch, netbox_test, netbox_fetch, plugin_cmds::plugin_list, plugin_cmds::plugin_run, plugin_cmds::plugin_read, plugin_cmds::plugin_write, plugin_cmds::plugin_remove, plugin_cmds::plugin_sync,
             secret_cmds::hc_defaults, secret_cmds::hc_login, secret_cmds::hc_use_cli, secret_cmds::hc_status, secret_cmds::hc_logout, secret_cmds::secret_resolve, secret_cmds::secret_list, secret_cmds::secret_set, secret_cmds::secret_delete, secret_cmds::secret_sync, secret_cmds::secret_layout,
             session_cmds::ssh_list, session_cmds::ssh_snapshot, policy_cmds::policy_get, policy_cmds::policy_set, policy_cmds::policy_test, policy_cmds::policy_summary, policy_cmds::policy_preset, remote_cmds::remote_probe, remote_open, remote_cmds::remote_invoke, web_backend::web_status, web_configure, web_backend::web_set_visibility, web_backend::web_set_log, web_backend::web_users_list, web_backend::web_users_add, web_backend::web_users_set, web_backend::web_users_delete, web_backend::web_audit
-        ])
+        ]))
         .build(tauri::generate_context!())
         .expect("tauri failed")
         .run(move |_app, event| {

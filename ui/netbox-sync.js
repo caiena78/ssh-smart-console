@@ -61,7 +61,8 @@
   function testRow(r, row) {
     const base = NEGATED[row.op] || row.op, fn = POSITIVE[base];
     if (!fn) return false;
-    const target = base === "in" ? splitList(row.value) : String(row.value ?? "").toLowerCase();
+    // a regex keeps its case (lowercasing turns \D \S \W \B into \d \s \w \b); its "i" flag ignores case instead
+    const target = base === "in" ? splitList(row.value) : base === "matches" ? String(row.value ?? "") : String(row.value ?? "").toLowerCase();
     let hit;
     try { hit = valuesOf(r, row.field).some(x => fn(String(x).toLowerCase(), target)); } catch { return false; } // a bad regex matches nothing
     return NEGATED[row.op] ? !hit : hit;
@@ -97,7 +98,7 @@
   }
 
   /** Fill {placeholders}; unknown ones become empty. */
-  const render = (tpl, v) => String(tpl ?? "").replace(/\{([a-zA-Z0-9_]+)\}/g, (_, k) => v[k] ?? "");
+  const render = (tpl, v) => String(tpl ?? "").replace(/\{([a-zA-Z0-9_]+)\}/g, (_, k) => (Object.prototype.hasOwnProperty.call(v, k) ? v[k] : "")); // not {constructor}
 
   /** A folder path: "/" in the template separates levels, "/" inside a value does not, and empty levels disappear. */
   function renderPath(tpl, v) {
@@ -146,6 +147,7 @@
     if (!s.host) return { skip: "no primary IP address" };
     const login = s.credential && ctx.creds && ctx.creds.get(s.credential);
     if (login) s.user = login.username;
+    else if (ctx.creds) s.credential = ""; // a login deleted from the vault: none, so a login applied by hand is kept
     if (r.kind === "console") { // the tree: the console server is the root, in the folder of its own role
       if (!(cfg.overrides || []).some(o => o && o.target === "folder" && matchesAll(r, o.when))) s.folder = renderPath(cfg.consoleFolder || CONSOLE_FOLDER, v);
     }
@@ -181,23 +183,25 @@
     const out = { add: [], update: [], unchanged: 0, remove: [], skipped: [], excluded: (records || []).length - included.length, noLogin: 0, duplicates: [],
       movedLeft: moved ? 0 : pinned.size }; // moved sessions this sync does not touch, because the option is off
     const seen = new Set(), built = [];
+    // a login applied by hand stays when the sync sets none (each copy keeps its own)
+    const keep = (s, had) => (had && !s.credential && !s.user ? { ...s, user: had.user || "", credential: had.credential || "", key: had.key || "" } : s);
     for (const r of included) {
+      const k = keyOf(r);
+      if (seen.has(k)) continue; // NetBox listed it twice (offset paging while NetBox changes): one session, not two
       const b = buildSession(r, cfg, ctx);
       if (b.skip) { out.skipped.push({ rec: r, reason: b.skip }); continue; }
       built.push(b.session);
-      const k = keyOf(r);
       seen.add(k);
-      if (!b.session.credential && !b.session.user) out.noLogin++;
       const ex = existing.get(k), mv = pinned.get(k);
-      const had = (ex || mv)?.s; // a login applied by hand stays when the sync sets none
-      if (had && !b.session.credential && !b.session.user) Object.assign(b.session, { user: had.user || "", credential: had.credential || "", key: had.key || "" });
+      const t = keep(b.session, (ex || mv)?.s);
+      if (!t.credential && !t.user) out.noLogin++;
       if (tree) {
-        if (!ex) { if (!mv || !moved || copy) out.add.push(b.session); } // new, or moved out of the tree and so missing from it
-        else if (MANAGED.some(f => (ex.s[f] ?? "") !== (b.session[f] ?? ""))) out.update.push({ index: ex.i, before: ex.s, after: b.session });
+        if (!ex) { if (!mv || !moved || copy) out.add.push(t); } // new, or moved out of the tree and so missing from it
+        else if (MANAGED.some(f => (ex.s[f] ?? "") !== (t[f] ?? ""))) out.update.push({ index: ex.i, before: ex.s, after: t });
         else out.unchanged++;
       }
       if (moved && mv) {
-        const after = { ...b.session, folder: mv.s.folder, netbox: mv.s.netbox }; // where the user put it, and still marked as moved
+        const after = { ...keep(b.session, mv.s), folder: mv.s.folder, netbox: mv.s.netbox }; // where the user put it, and still marked as moved
         if (MOVED_FIELDS.some(f => (mv.s[f] ?? "") !== (after[f] ?? ""))) out.update.push({ index: mv.i, before: mv.s, after, moved: true });
         else out.unchanged++;
       }
@@ -216,7 +220,10 @@
 
   /** The session list after applying a plan. Sessions that are not from NetBox are never touched. */
   function apply(p, sessions, removeStale) {
-    for (const u of p.update) Object.assign(sessions[u.index], u.after);
+    for (const u of p.update) {
+      Object.assign(sessions[u.index], u.after);
+      for (const f of MANAGED) if (u.after[f] === undefined) delete sessions[u.index][f]; // a console port set by hand on a device's session
+    }
     const drop = new Set(removeStale ? p.remove.map(r => r.session) : []);
     return [...sessions.filter(s => !drop.has(s)), ...p.add];
   }

@@ -28,7 +28,8 @@ pub async fn plugin_run(app: tauri::AppHandle, st: State<'_, App>, name: String,
     // a vault request's path can come from the arguments (which the AI picks): only the user's allowed paths are read
     let allowed = if spec.iter().any(|e| e["source"] == "vault") { hc_from_config(&config_load(app.clone())?).0 } else { vec![] };
     let (hc, vault, kv, typed, hub) = (st.hc.clone(), st.vault.clone(), kv.unwrap_or_else(|| "secret".into()), st.typed.clone(), st.hub.clone());
-    tauri::async_runtime::spawn_blocking(move || {
+    let who = scope::viewer(); // the blocking thread has no viewer of its own: without this a "blocked" notice would read as the desktop's
+    tauri::async_runtime::spawn_blocking(move || scope::VIEWER.sync_scope(who, || {
         // What the user typed into password fields never reaches the plugin: it gets a placeholder and the app keeps the text.
         let (mut args, mut answers) = (if args.is_object() { args } else { json!({}) }, answers.filter(|v| v.is_object()).unwrap_or_else(|| json!({})));
         if let Some(sec) = secrets.as_ref().and_then(|v| v.as_object()).filter(|m| !m.is_empty()) {
@@ -72,7 +73,7 @@ pub async fn plugin_run(app: tauri::AppHandle, st: State<'_, App>, name: String,
         out["args"] = args;
         out["answers"] = answers;
         Ok(out)
-    }).await.map_err(|e| e.to_string())?
+    })).await.map_err(|e| e.to_string())?
 }
 
 /// The files of a plugin (so the AI can base a change on them).

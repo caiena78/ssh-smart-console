@@ -31,7 +31,8 @@ fn auth(token: &str) -> String {
 fn get(agent: &ureq::Agent, conn: &Conn, path: &str) -> Result<Value, String> {
     let url = format!("{}{}", conn.url.trim_end_matches('/'), path);
     match agent.get(&url).set("Authorization", &auth(&conn.token)).set("Accept", "application/json").call() {
-        Ok(r) => r.into_json::<Value>().map_err(|e| format!("NetBox sent something that is not JSON: {e}")),
+        // Read up to 256 MB a page: a broken or hostile server could otherwise send an endless body. Far above a real page.
+        Ok(r) => serde_json::from_reader(std::io::Read::take(r.into_reader(), 256 << 20)).map_err(|e| format!("NetBox sent something that is not JSON: {e}")),
         Err(ureq::Error::Status(code, _)) => Err(match code {
             401 | 403 => "NetBox refused the token. Check that it is correct and allowed to read devices and sites.".to_string(),
             404 => "NetBox answered 404. The address should be the base URL, such as https://netbox.example.com.".to_string(),
@@ -54,8 +55,9 @@ fn get_all(agent: &ureq::Agent, conn: &Conn, first: &str) -> Result<Vec<Value>, 
     let (mut out, mut next) = (Vec::new(), Some(first.to_string()));
     while let Some(path) = next.take() {
         let page = get(agent, conn, &path)?;
-        if let Some(rows) = page["results"].as_array() {
-            out.extend(rows.iter().cloned());
+        match page["results"].as_array() {
+            Some(rows) if !rows.is_empty() => out.extend(rows.iter().cloned()),
+            _ => break, // an empty page that still links on would loop for ever
         }
         if out.len() > CAP {
             return Err(format!("More than {CAP} items matched. Narrow the query under What to sync."));
@@ -80,8 +82,13 @@ fn clean_query(q: &str) -> Result<String, String> {
     Ok(q.to_string())
 }
 
+/// Text from NetBox, which becomes session names, hosts and folders the AI and approval boxes show: control, bidi and
+/// zero-width characters become spaces.
 fn s(v: &Value) -> String {
-    v.as_str().unwrap_or("").to_string()
+    text(v.as_str().unwrap_or(""))
+}
+fn text(t: &str) -> String {
+    t.chars().map(|c| if crate::connlog::hidden(c) { ' ' } else { c }).collect()
 }
 fn nm(v: &Value) -> String {
     s(&v["name"])
@@ -106,7 +113,7 @@ fn custom_fields(d: &Value) -> Value {
     if let Some(cf) = d["custom_fields"].as_object() {
         for (k, v) in cf {
             let text = match v {
-                Value::String(x) => x.clone(),
+                Value::String(x) => text(x),
                 Value::Number(n) => n.to_string(),
                 Value::Bool(b) => b.to_string(),
                 _ => continue, // null, lists and objects are not useful in a template
@@ -272,7 +279,10 @@ pub fn fetch_entry(conn: &Conn, e: &Value) -> Result<Value, String> {
                     let (mut out, mut next) = (rows.clone(), first["next"].as_str().and_then(api_path));
                     while let Some(n) = next.take() {
                         let page = get(&agent, conn, &n)?;
-                        out.extend(page["results"].as_array().cloned().unwrap_or_default());
+                        match page["results"].as_array() {
+                            Some(rows) if !rows.is_empty() => out.extend(rows.iter().cloned()),
+                            _ => break, // as in get_all
+                        }
                         if out.len() > CAP {
                             return Err(format!("More than {CAP} items matched. Narrow the query."));
                         }
@@ -567,6 +577,25 @@ mod tests {
         let n = seen.lock().unwrap().len();
         assert!(fetch_entry(&c, &by(&["a b&x=1", ""])).unwrap_err().contains("nothing to look for"));
         assert_eq!(seen.lock().unwrap().len(), n, "unsafe text never reaches NetBox");
+    }
+
+    #[test]
+    fn an_empty_page_that_links_on_ends_the_paging() {
+        let looping = json!({"results": [], "next": "http://x/api/dcim/sites/?limit=1000"}).to_string();
+        let (url, seen) = fake_netbox(vec![("/api/dcim/sites/", 200, looping.clone()), ("/api/dcim/", 200, looping)]);
+        let c = Conn { url, token: "t".into() };
+        assert_eq!(fetch(&c, "", false, "").unwrap()["records"], json!([]));
+        assert_eq!(fetch_entry(&c, &json!({"path": "/api/dcim/sites/"})).unwrap(), json!([]));
+        assert_eq!(seen.lock().unwrap().len(), 5, "sites, devices, console ports, the plugin's two pages: not for ever");
+    }
+
+    #[test]
+    fn hidden_characters_in_netbox_text_become_spaces() {
+        let d = json!({"id": 1, "name": "sw1\r\nfake line\u{202e}x", "custom_fields": {"note": "a\u{200b}b\tc"}, "tags": [{"name": "t\u{2028}"}]});
+        let r = record("device", &d, &HashMap::new());
+        assert_eq!(r["name"], "sw1  fake line x");
+        assert_eq!(r["cf"]["note"], "a b c");
+        assert_eq!(r["tags"][0], "t ");
     }
 
     #[test]

@@ -34,8 +34,9 @@ pub fn is_saved_session(cfg: &Value, cmd: &str, a: &Value) -> bool {
             return s["type"] == "serial" && !text(&a["port"]).is_empty() && text(&s["port"]) == text(&a["port"]);
         }
         // the options must match too, or an operator could add their own jump host (or the agent) to a saved session
+        // ...and only as an object: ssh_connect also reads an array, by position, which the lookups by name below would see as empty
         let opt = |v: &Value, k: &str| text(&v["opts"][k]);
-        let same_opts = text(&s["jump"]) == opt(a, "jump") && (s["agent"] == true) == (a["opts"]["agent"] == true) && text(&s["forwards"]) == opt(a, "forwards") && text(&s["proxy"]) == opt(a, "proxy");
+        let same_opts = (a["opts"].is_null() || a["opts"].is_object()) && text(&s["jump"]) == opt(a, "jump") && (s["agent"] == true) == (a["opts"]["agent"] == true) && text(&s["forwards"]) == opt(a, "forwards") && text(&s["proxy"]) == opt(a, "proxy");
         is_ssh(s) && same_opts && !text(&a["host"]).is_empty() && text(&s["host"]) == text(&a["host"]) && port(&s["port"]) == port(&a["port"])
             && text(&s["user"]) == text(&a["user"]) && text(&s["credential"]) == text(&a["credential"]) && text(&s["key"]) == text(&a["key"])
     }))
@@ -166,9 +167,7 @@ impl web::Backend for WebBackend {
         let st = self.0.state::<App>();
         let ids: Vec<u32> = st.ptys.lock().unwrap().keys().copied().filter(|id| st.hub.scope.owner(scope::Kind::Pty, *id) == user).collect();
         for id in ids {
-            if let Some(mut p) = st.ptys.lock().unwrap().remove(&id) {
-                let _ = p.child.kill();
-            }
+            end_pty(&st, id); // as pty_kill: not under the terminal list's lock, and reaped
             drop_user_token(&st.hub, id);
         }
     }
@@ -208,9 +207,10 @@ pub fn web_set_log(web: State<Arc<web::Web>>, on: bool) -> Result<Value, String>
 #[tauri::command]
 pub fn web_set_visibility(app: tauri::AppHandle, web: State<Arc<web::Web>>, st: State<App>, mode: String) -> Result<Value, String> {
     let m = scope::Mode::parse(&mode)?;
-    web.set_visibility(m)?;
+    let saved = web.set_visibility(m); // a failed save still changes the setting in memory (and the window shows it): enforce what it shows
     st.hub.scope.set_mode(m);
     emit_all(&app, "scope-changed", json!({"mode": m.name()})); // every window looks again at what it may see
+    saved?;
     Ok(web.status())
 }
 
@@ -298,6 +298,16 @@ mod web_tests {
         assert!(!is_saved_session(&cfg, "ssh_connect", &with(json!({"forwards": "8080:10.9.9.9:22"}))), "a port forward the admin did not save");
         assert!(!is_saved_session(&cfg, "ssh_connect", &with(json!({"proxy": "socks5://10.9.9.9:1080"}))), "a proxy the admin did not save");
         assert!(is_saved_session(&cfg, "ssh_connect", &with(json!({"jump": "", "agent": false, "jumpPassword": "x"}))), "empty options are a plain connection");
+        // options sent as an array: ssh_connect would read them by position (agent, jump, ..., forwards, proxy), so they are refused
+        let arr = json!([true, "edge", "", "", "8080:10.9.9.9:22", "socks5://10.9.9.9:1080"]);
+        let read = serde_json::from_value::<Option<ConnOpts>>(arr.clone()).unwrap().unwrap();
+        assert!(read.agent && read.jump == "edge" && read.proxy.starts_with("socks5"), "what ssh_connect would use");
+        assert!(!is_saved_session(&cfg, "ssh_connect", &with(arr)) && !is_saved_session(&cfg, "ssh_connect", &with(json!([]))));
+        // the saved entry's type decides telnet or raw TCP
+        let cfg2 = json!({"sessions": [{"name": "t", "type": "telnet", "host": "10.3.3.3", "port": "23"}]});
+        assert!(is_saved_session(&cfg2, "tcp_connect", &json!({"host": "10.3.3.3", "port": 23, "telnet": true})));
+        assert!(!is_saved_session(&cfg2, "tcp_connect", &json!({"host": "10.3.3.3", "port": 23, "telnet": false})), "not as raw TCP");
+        assert!(!is_saved_session(&cfg2, "tcp_connect", &json!({"host": "10.3.3.3", "port": 2323, "telnet": true})));
         assert!(!is_saved_session(&cfg, "serial_connect", &json!({"port": "COM9"})) && !is_saved_session(&cfg, "serial_connect", &json!({})));
         assert!(!is_saved_session(&cfg, "ssh_connect", &json!({"host": "COM3", "port": 22})), "a serial entry is not an SSH session");
         assert!(!is_saved_session(&Value::Null, "ssh_connect", &ssh("10.1.1.1", json!(22), "admin", "c1")), "no saved sessions, nothing");

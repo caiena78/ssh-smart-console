@@ -47,7 +47,9 @@
     try { [conn, creds] = await Promise.all([invoke("vault_netbox_get"), invoke("vault_list")]); } catch (e) { toast(String(e), "error"); return; }
     const ctx = { creds: new Map(creds.map(c => [c.id, c])), pagerFor: n => { const p = PRESETS.find(x => x[0] === n); return p ? [p[1], p[2]] : ["", ""]; } };
     const panels = {};
-    const changed = () => { nbSave(); preview(); };
+    // a rule change or a new fetch changes what "remove" and "apply anyway" refer to, so they must be ticked again
+    const untick = () => { removeBox.checked = ackBox.checked = false; };
+    const changed = () => { nbSave(); untick(); preview(); };
     const bind = (el, key) => { el.value = cfg[key] ?? ""; el.addEventListener("input", () => { cfg[key] = el.value; changed(); }); return el; };
     const text = (key, placeholder = "") => bind(h("input", { type: "text", placeholder }), key);
     const choose = (key, options) => { const s = h("select", {}, ...options.map(([v, l]) => h("option", { value: v }, l))); return bind(s, key); };
@@ -206,7 +208,7 @@
       }
       delete undoBtn.dataset.arm;
       sessions = nbUndo.before; nbUndo = null; save("nbUndo", null);
-      saveConfig(); renderList(); drawUndo(); preview();
+      saveConfig(); renderList(); drawUndo(); untick(); preview();
       toast("Your sessions are back as they were before the last sync.", "ok");
     };
     fetchBtn.onclick = async () => {
@@ -214,7 +216,7 @@
       try {
         if (connDirty() && !(await saveConn())) throw new Error("Fix the connection on the Connection tab first.");
         const r = await invoke("netbox_fetch", { query: cfg.query || "", includeVms: !!cfg.includeVMs, vmQuery: cfg.vmQuery || "" });
-        nbRecords = r.records;
+        nbRecords = r.records; untick();
         fetchMsg.textContent = `Fetched ${r.devices} device${r.devices === 1 ? "" : "s"}${cfg.includeVMs ? ` and ${r.vms} virtual machine${r.vms === 1 ? "" : "s"}` : ""} at ${new Date().toLocaleTimeString()}.`;
       } catch (e) { fetchMsg.className = "hint err"; fetchMsg.textContent = String(e.message || e); }
       fetchBtn.disabled = false;

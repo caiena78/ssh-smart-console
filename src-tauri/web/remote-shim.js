@@ -15,7 +15,8 @@
       (handlers[name] = handlers[name] || []).push(cb);
       if (!started) {
         started = real.event.listen("remote-event", e => {
-          const { event, payload } = e.payload || {};
+          const { id, event, payload } = e.payload || {};
+          if (id !== cfg.id) return; // another remote window's server
           for (const f of (handlers[event] || []).slice()) {
             try { f({ event, payload }); } catch (x) { console.error(x); }
           }

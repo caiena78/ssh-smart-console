@@ -147,7 +147,7 @@ impl Shared {
             let _ = std::fs::rename(&path, self.dir.join("web-audit.1.log"));
         }
         // the user name of a failed sign-in is whatever a stranger typed: no control, bidi or line-separator characters reach the file
-        let clean = |s: &str| s.chars().map(|c| if c.is_control() || c == '|' || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}') { ' ' } else { c }).collect::<String>();
+        let clean = crate::connlog::clean;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(f, "{} | {} | {} | {}", now(), clean(ip), clean(user), clean(what));
         }

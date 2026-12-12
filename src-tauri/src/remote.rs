@@ -12,7 +12,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, Mutex};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
 use zeroize::Zeroizing;
@@ -79,9 +79,14 @@ fn agent(cfg: Arc<ClientConfig>) -> ureq::Agent {
     ureq::AgentBuilder::new().tls_config(cfg).timeout_connect(Duration::from_secs(10)).timeout(Duration::from_secs(60)).redirects(0).build()
 }
 
+/// A reply's JSON, read up to 64 MB (the event stream's own limit): a hostile server could otherwise send an endless body.
+fn body(r: ureq::Response) -> Result<Value, String> {
+    serde_json::from_reader(std::io::Read::take(r.into_reader(), 64 << 20)).map_err(|e| e.to_string())
+}
+
 fn nice(e: ureq::Error, host: &str, port: u16) -> String {
     match e {
-        ureq::Error::Status(code, r) => r.into_json::<Value>().ok().and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_else(|| match code {
+        ureq::Error::Status(code, r) => body(r).ok().and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_else(|| match code {
             401 => "The server did not accept the sign-in (it may have expired).".to_string(),
             c => format!("The server answered HTTP {c}."),
         }),
@@ -123,6 +128,7 @@ pub struct Conn {
     agent: ureq::Agent,
     cookie: Mutex<String>,
     role: Mutex<String>,
+    refused: AtomicBool, // the server turned the password down: not sent again, or the reconnect loop keeps the account locked
 }
 
 impl Conn {
@@ -131,12 +137,18 @@ impl Conn {
     }
 
     fn login(&self) -> Result<(), String> {
+        if self.refused.load(Ordering::SeqCst) {
+            return Err("The server turned down the saved password. Close this window, check the password (Edit) and open the server again.".into());
+        }
         let r = self.agent.post(&format!("https://{}:{}/api/login", self.host, self.port)).set("X-Requested-With", "sshclaude")
-            .send_json(json!({"user": self.user, "password": &*self.password})).map_err(|e| nice(e, &self.host, self.port))?;
+            .send_json(json!({"user": self.user, "password": &*self.password})).map_err(|e| {
+                if matches!(e, ureq::Error::Status(401, _)) { self.refused.store(true, Ordering::SeqCst); }
+                nice(e, &self.host, self.port)
+            })?;
         let sid = r.header("set-cookie").and_then(|c| c.split(';').next()).and_then(|c| c.strip_prefix("sshc_sid=")).ok_or("The server did not start a session.")?.to_string();
-        let body: Value = r.into_json().map_err(|e| e.to_string())?;
+        let reply = body(r)?;
         *self.cookie.lock().unwrap() = sid;
-        *self.role.lock().unwrap() = body["role"].as_str().unwrap_or("viewer").to_string();
+        *self.role.lock().unwrap() = reply["role"].as_str().unwrap_or("viewer").to_string();
         Ok(())
     }
 
@@ -147,7 +159,7 @@ impl Conn {
             let res = self.agent.post(&format!("https://{}:{}/api/invoke", self.host, self.port)).set("X-Requested-With", "sshclaude")
                 .set("Cookie", &format!("sshc_sid={cookie}")).send_json(json!({"cmd": cmd, "args": args}));
             match res {
-                Ok(r) => return Ok(r.into_json::<Value>().map_err(|e| e.to_string())?["ok"].clone()),
+                Ok(r) => return Ok(body(r)?["ok"].clone()),
                 Err(ureq::Error::Status(401, _)) if attempt == 0 => self.login()?,
                 Err(e) => return Err(nice(e, &self.host, self.port)),
             }
@@ -169,7 +181,7 @@ pub fn connect(host: &str, port: u16, pin: &str, user: &str, password: &str) -> 
     }
     let (cfg, _) = tls(want(pin))?;
     let conn = Conn { host: host.into(), port, pin: pin.into(), user: user.into(), password: Zeroizing::new(password.to_string()), agent: agent(cfg),
-                      cookie: Mutex::new(String::new()), role: Mutex::new(String::new()) };
+                      cookie: Mutex::new(String::new()), role: Mutex::new(String::new()), refused: AtomicBool::new(false) };
     conn.login()?;
     Ok(conn)
 }
@@ -285,6 +297,10 @@ mod tests {
         // the server's session ended (or was cut): the next call signs in again by itself
         admin.break_session();
         assert_eq!(admin.invoke("config_load", json!({})).unwrap()["cmd"], "config_load");
+        // the password is changed on the server: one refused sign-in, then the password is not sent again
+        w.users_set("op", None, None, Some("a new operator password")).unwrap();
+        assert!(op.invoke("config_load", json!({})).unwrap_err().contains("Wrong user name or password"));
+        assert!(op.invoke("config_load", json!({})).unwrap_err().contains("turned down the saved password"));
         w.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }

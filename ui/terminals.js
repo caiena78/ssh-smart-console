@@ -196,7 +196,7 @@
   // Help -> About
   async function about() {
     const info = await invoke("app_info");
-    const open = () => WEB ? window.open(info.repo, "_blank", "noopener") : quiet(invoke("open_repo"));
+    const open = () => WEB ? /^https:\/\//.test(info.repo) && window.open(info.repo, "_blank", "noopener") : quiet(invoke("open_repo")); // in a remote window the URL comes from that server
     await modal({
       title: "About " + info.name,
       body: h("div", { class: "form" },
