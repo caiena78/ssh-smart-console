@@ -77,6 +77,21 @@ pub(super) struct Sess {
     pub(super) user: String,
     pub(super) created: Instant,
     pub(super) last: Instant,
+    pub(super) wall: (SystemTime, SystemTime), // created and last by the wall clock too: on macOS/Linux an Instant stops while asleep
+}
+
+impl Sess {
+    pub(super) fn new(user: String) -> Sess {
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        Sess { user, created: now, last: now, wall: (wall, wall) }
+    }
+    pub(super) fn alive(&self) -> bool {
+        let ago = |t: SystemTime| t.elapsed().unwrap_or_default();
+        self.last.elapsed() <= IDLE && self.created.elapsed() <= LIFETIME && ago(self.wall.1) <= IDLE && ago(self.wall.0) <= LIFETIME
+    }
+    pub(super) fn touch(&mut self) {
+        (self.last, self.wall.1) = (Instant::now(), SystemTime::now());
+    }
 }
 
 #[derive(Default)]
@@ -128,9 +143,8 @@ impl AuthState {
     }
     /// Start a session, dropping the expired ones first: an abandoned session is otherwise only removed when its own cookie is used again.
     pub(super) fn start(&mut self, sid: String, user: String) {
-        self.sessions.retain(|_, s| s.last.elapsed() <= IDLE && s.created.elapsed() <= LIFETIME);
-        let now = Instant::now();
-        self.sessions.insert(sid, Sess { user, created: now, last: now });
+        self.sessions.retain(|_, s| s.alive());
+        self.sessions.insert(sid, Sess::new(user));
     }
     pub(super) fn succeeded(&mut self, ip: IpAddr, user: &str) {
         self.by_ip.remove(&ip);

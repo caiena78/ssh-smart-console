@@ -118,7 +118,7 @@ pub(super) async fn logout_h(State(sh): State<Arc<Shared>>, ConnectInfo(peer): C
     }
     if let Some((user, _, sid)) = sh.who(&headers) {
         sh.auth.lock().unwrap().sessions.remove(&sid);
-        sh.audit(&peer.ip().to_string(), &user, "signed out");
+        sh.audit(&peer.ip().to_canonical().to_string(), &user, "signed out");
     }
     let mut r = Json(json!({"ok": true})).into_response();
     r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&format!("{COOKIE}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0")).unwrap());
@@ -184,7 +184,7 @@ pub(super) async fn invoke_h(State(sh): State<Arc<Shared>>, ConnectInfo(peer): C
         return plain(StatusCode::NOT_FOUND, "That is not available in the web interface. Use the desktop app for it.");
     };
     if role < need {
-        sh.audit(&peer.ip().to_string(), &user, &format!("refused {cmd} (needs {})", need.name()));
+        sh.audit(&peer.ip().to_canonical().to_string(), &user, &format!("refused {cmd} (needs {})", need.name()));
         return plain(StatusCode::FORBIDDEN, &format!("Your role ({}) cannot do that; it needs {}.", role.name(), need.name()));
     }
     if cmd == "web_me" {
@@ -198,7 +198,7 @@ pub(super) async fn invoke_h(State(sh): State<Arc<Shared>>, ConnectInfo(peer): C
     if audited(&cmd) {
         let how = if out.is_ok() { "ok" } else { "failed" };
         let extra = if cmd.starts_with("web_users_") { format!(" {name_arg}") } else { String::new() };
-        sh.audit(&peer.ip().to_string(), &user, &format!("{cmd}{extra} {how}"));
+        sh.audit(&peer.ip().to_canonical().to_string(), &user, &format!("{cmd}{extra} {how}"));
     }
     match out {
         Ok(v) => Json(json!({"ok": v})).into_response(),
@@ -229,6 +229,8 @@ pub(super) async fn ws_h(State(sh): State<Arc<Shared>>, headers: HeaderMap, ws: 
                 _ = down.changed() => break, // the web interface was turned off
                 ev = rx.recv() => match ev {
                     Ok((name, payload)) => {
+                        // signed out, disabled, deleted, or given another role or password: stop now, not at the next tick
+                        if !sh.auth.lock().unwrap().sessions.contains_key(&sid) { break; }
                         if event_visible(role, &name) && sh.backend.event_allowed(&user, role, &name, &payload) && sock.send(Message::Text(json!({"event": name, "payload": payload}).to_string().into())).await.is_err() { break; }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => { // too slow: tell the page to ask for the sessions' state again
@@ -241,10 +243,7 @@ pub(super) async fn ws_h(State(sh): State<Arc<Shared>>, headers: HeaderMap, ws: 
                     _ => {}
                 },
                 _ = tick.tick() => {
-                    let alive = {
-                        let a = sh.auth.lock().unwrap();
-                        a.sessions.get(&sid).is_some_and(|s| s.created.elapsed() <= LIFETIME && s.last.elapsed() <= IDLE)
-                    };
+                    let alive = sh.auth.lock().unwrap().sessions.get(&sid).is_some_and(|s| s.alive());
                     if !alive || sock.send(Message::Ping(Vec::new().into())).await.is_err() { break; } // signed out, expired, or gone
                 }
             }

@@ -81,6 +81,15 @@ fn who_may_connect_is_the_users_choice() {
     assert!(permits(&c, ip("8.8.8.8")), "open to every address");
     assert!(parse_cidr("10.0.0.0/33").is_none() && parse_cidr("x").is_none() && parse_cidr("10.0.0.0/8").is_some());
     assert!(cidr_contains(parse_cidr("0.0.0.0/0").unwrap(), ip("1.2.3.4")));
+    // an entry written as a mapped IPv4 address is that IPv4 address or range, not "everyone" (and no overflow)
+    let mut c = Config { allow: vec!["::ffff:10.1.2.3".into(), "::ffff:192.168.0.0/112".into()], ..Config::default() };
+    assert!(permits(&c, ip("10.1.2.3")) && permits(&c, ip("192.168.7.9")), "the address, and /112 = /16");
+    assert!(!permits(&c, ip("10.1.2.4")) && !permits(&c, ip("8.8.8.8")) && !permits(&c, ip("192.169.0.1")));
+    assert_eq!(parse_cidr("::ffff:10.0.0.0/104"), Some((ip("10.0.0.0"), 8)));
+    assert!(parse_cidr("::ffff:0:0/95").is_none() && parse_cidr("::ffff:1.2.3.4/129").is_none(), "wider than the mapped block, or too long");
+    c.allow = vec!["::ffff:0:0/95".into()];
+    assert!(!permits(&c, ip("8.8.8.8")));
+    assert!(!cidr_contains((ip("10.0.0.0"), 40), ip("10.0.0.1")), "a length longer than the address matches nothing");
 }
 
 #[test]
@@ -125,8 +134,9 @@ fn who_sees_what_is_saved_and_changes_without_a_restart() {
 #[test]
 fn signing_in_drops_the_sessions_that_have_expired() {
     let mut a = AuthState::default();
-    let ago = |secs: u64| Instant::now() - Duration::from_secs(secs);
-    let sess = |created: Instant, last: Instant| Sess { user: "u".into(), created, last };
+    // the Instants say "just now", as they do after a night asleep on macOS/Linux; the wall clock knows better
+    let ago = |secs: u64| SystemTime::now() - Duration::from_secs(secs);
+    let sess = |created: SystemTime, last: SystemTime| Sess { wall: (created, last), ..Sess::new("u".into()) };
     a.sessions.insert("idle".into(), sess(ago(3600 * 3), ago(3600 * 3)));             // not used for longer than IDLE
     a.sessions.insert("old".into(), sess(ago(3600 * 13), ago(5)));                    // older than LIFETIME, even though in use
     a.sessions.insert("live".into(), sess(ago(60), ago(5)));
@@ -162,7 +172,9 @@ fn users_are_managed_with_a_last_admin_guard_and_survive_a_restart() {
     assert!(w.users_delete("root").is_err(), "cannot delete the last admin");
     w.users_add("root2", "second admin password", Role::Admin).unwrap();
     w.users_set("root", Some(Role::Operator), None, None).unwrap();
+    w.sh.cfg.lock().unwrap().users.iter_mut().find(|u| u.name == "op").unwrap().created = "2000-01-01 00:00".into();
     w.users_set("op", None, Some(true), Some("a brand new password")).unwrap();
+    assert_eq!(w.sh.cfg.lock().unwrap().users.iter().find(|u| u.name == "op").unwrap().created, "2000-01-01 00:00", "a new password keeps the date the user was made");
     w.users_delete("root").unwrap();
     let list = w.users_list();
     assert_eq!(list.as_array().unwrap().len(), 2);
@@ -334,6 +346,60 @@ fn the_server_signs_users_in_checks_roles_and_closes_everything_else() {
     w.stop();
     std::thread::sleep(Duration::from_millis(300));
     assert!(std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err(), "still listening after stop");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_event_stream_checks_where_it_was_opened_from_and_ends_at_once_when_the_user_is_disabled() {
+    use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, Message as M};
+    let (w, d) = web("ws");
+    w.users_add("root", "a long admin password", Role::Admin).unwrap();
+    w.users_add("op", "operator password 1", Role::Operator).unwrap();
+    let addr = tauri::async_runtime::block_on(w.start_on("127.0.0.1:0".parse().unwrap())).unwrap();
+    let (base, a) = (format!("https://127.0.0.1:{}", addr.port()), client());
+    let op = sid(&http(&a, &base, "POST", "/api/login", None, true, Some(json!({"user": "op", "password": "operator password 1"}))).2);
+    let open = |origin: &str| {
+        let tcp = std::net::TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let tls = native_tls::TlsConnector::builder().danger_accept_invalid_certs(true).danger_accept_invalid_hostnames(true).build().unwrap().connect("127.0.0.1", tcp).unwrap();
+        let mut req = format!("wss://127.0.0.1:{}/ws", addr.port()).into_client_request().unwrap();
+        req.headers_mut().insert("Cookie", format!("{COOKIE}={op}").parse().unwrap());
+        req.headers_mut().insert("Origin", origin.parse().unwrap());
+        tungstenite::client(req, tls)
+    };
+    assert!(open("https://evil.example").is_err() && open(&format!("https://127.0.0.1:{}", addr.port() as u32 + 1)).is_err(), "another site, or another port of this host");
+    let (mut ws, _) = open(&format!("https://127.0.0.1:{}", addr.port())).unwrap();
+    // events arrive (other tests publish on the same bus, so look for this one)
+    let mut got = false;
+    for _ in 0..50 {
+        publish("ssh-renamed", &json!({"id": 4242, "mark": "before"}));
+        if let Ok(M::Text(t)) = ws.read() { if t.contains("\"before\"") { got = true; break; } }
+    }
+    assert!(got, "the stream works");
+    std::thread::sleep(Duration::from_millis(300)); // let the stream's first (immediate) 30 s tick pass, so it is not what ends the stream below
+    w.users_set("op", None, Some(true), None).unwrap();
+    publish("ssh-renamed", &json!({"id": 4242, "mark": "after"}));
+    let start = Instant::now();
+    loop {
+        match ws.read() {
+            Ok(M::Text(t)) => assert!(!t.contains("\"after\""), "a disabled user still got an event"),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => panic!("the stream is still open"),
+            Err(_) => break, // closed: what we want
+        }
+        assert!(start.elapsed() < Duration::from_secs(4), "the stream did not end at once");
+    }
+    w.stop();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_audit_log_keeps_one_line_per_entry_whatever_a_stranger_types() {
+    let (w, d) = web("audit");
+    w.sh.audit("10.0.0.1", "a\u{1b}[2Jb\u{202e}c|d\ne\u{2028}f\u{200b}", "sign-in failed");
+    let lines = w.audit_tail(10);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].ends_with("| 10.0.0.1 | a [2Jb c d e f  | sign-in failed"), "{lines:?}");
     let _ = std::fs::remove_dir_all(&d);
 }
 

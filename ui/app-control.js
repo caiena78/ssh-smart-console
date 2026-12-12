@@ -249,12 +249,15 @@
           if (typeof t !== "string") fail(`${f} must be text.`);
           if (t.length > MAX_PLUGIN_FILE) fail(`${f} is too long (limit ${MAX_PLUGIN_FILE} characters).`);
           if (/\u0000/.test(t)) fail(`${f} may not contain NUL characters.`);
+          // bidi and invisible characters make the code the user reads differ from the code that runs
+          if (/[\u2028\u2029\p{Cf}]/u.test(t)) fail(`${f} may not contain invisible or text-direction characters.`);
           files[f] = t;
         }
         if (!("plugin.json" in files)) fail("plugin.json is required.");
         let manifest;
         try { manifest = JSON.parse(files["plugin.json"]); } catch (e) { fail("plugin.json is not valid JSON."); }
         if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) fail("plugin.json must be a JSON object.");
+        if (/[\u2028\u2029\p{Cf}]/u.test(JSON.stringify(manifest))) fail("plugin.json may not contain invisible or text-direction characters, written out or as \\u escapes."); // its title and description are shown above
         const exists = (await env.plugins()).some(p => p.name === name);
         const script = manifest.script || "main.py";
         if (!(script in files) && !exists) fail(`plugin.json names the script ${script}, but it is not among the files.`);

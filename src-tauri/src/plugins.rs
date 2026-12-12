@@ -284,12 +284,18 @@ pub fn run(dir: &Path, name: &str, request: &Value) -> Result<Value, String> {
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000); // no console window
         match cmd.spawn() {
-            Ok(child) => return finish(name, child, request),
+            Ok(child) => match finish(name, child, request) {
+                Err(e) if e == STORE_STUB => last = e, // try the next name: `py` is often there when `python` is only the stub
+                r => return r,
+            },
             Err(e) => last = e.to_string(),
         }
     }
     Err(format!("Could not start Python ({last}). Plugins need Python installed and on the PATH."))
 }
+
+/// Windows' Microsoft Store shortcut `python.exe` starts but only says Python is not installed, with exit code 9009.
+const STORE_STUB: &str = "found only the Microsoft Store shortcut";
 
 fn finish(name: &str, mut child: std::process::Child, request: &Value) -> Result<Value, String> {
     // stdin is written on its own thread, so a plugin that never reads it cannot hang the app
@@ -297,21 +303,30 @@ fn finish(name: &str, mut child: std::process::Child, request: &Value) -> Result
     let body = request.to_string();
     std::thread::spawn(move || { let _ = stdin.write_all(body.as_bytes()); });
     let (mut so, mut se) = (child.stdout.take().ok_or("no stdout")?, child.stderr.take().ok_or("no stderr")?);
-    let out = std::thread::spawn(move || { let mut s = String::new(); let _ = (&mut so).take(MAX_OUT).read_to_string(&mut s); s });
-    let err = std::thread::spawn(move || { let mut s = String::new(); let _ = (&mut se).take(MAX_OUT).read_to_string(&mut s); s });
+    // keep only MAX_OUT, but read on to the end: a plugin blocked on a full pipe would otherwise look like a timeout
+    let out = std::thread::spawn(move || { let mut s = String::new(); let _ = (&mut so).take(MAX_OUT).read_to_string(&mut s); let _ = std::io::copy(&mut so, &mut std::io::sink()); s });
+    let err = std::thread::spawn(move || { let mut s = String::new(); let _ = (&mut se).take(MAX_OUT).read_to_string(&mut s); let _ = std::io::copy(&mut se, &mut std::io::sink()); s });
     let start = Instant::now();
+    let mut exited = None;
     let status = loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(s) => break s,
-            None if start.elapsed() > TIMEOUT => {
+        if exited.is_none() {
+            exited = child.try_wait().map_err(|e| e.to_string())?;
+        }
+        match exited {
+            // done once it exited and its output closed: a process it started can keep the output open, and must not hang the app
+            Some(s) if out.is_finished() && err.is_finished() => break s,
+            _ if start.elapsed() > TIMEOUT => {
                 let _ = child.kill();
                 let _ = child.wait(); // reap it: otherwise it stays a zombie process on macOS and Linux
                 return Err(format!("Plugin {name} took longer than {} seconds and was stopped.", TIMEOUT.as_secs()));
             }
-            None => std::thread::sleep(Duration::from_millis(20)),
+            _ => std::thread::sleep(Duration::from_millis(20)),
         }
     };
     let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+    if status.code() == Some(9009) && out.trim().is_empty() {
+        return Err(STORE_STUB.into());
+    }
     if !status.success() {
         let tail: Vec<&str> = err.lines().rev().take(6).collect();
         return Err(format!("Plugin {name} failed:\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n")));
@@ -381,6 +396,13 @@ pub fn write(dir: &Path, name: &str, files: &Map<String, Value>) -> Result<Strin
             return Err(format!("{f:?} is not allowed: use a plain file name ending in .py, .json, .md, .txt or .csv, under {MAX_FILE} characters."));
         }
     }
+    let mut lower: Vec<String> = files.keys().map(|f| f.to_ascii_lowercase()).collect();
+    lower.sort();
+    lower.dedup();
+    if lower.len() != files.len() {
+        // on Windows and macOS they are one file, and which text it ends up with is not the one the user may have read
+        return Err("Two file names differ only in upper and lower case. Use one name per file.".into());
+    }
     let m: Value = serde_json::from_str(files.get("plugin.json").and_then(|t| t.as_str()).ok_or("plugin.json is required.")?)
         .map_err(|e| format!("plugin.json is not valid JSON: {e}"))?;
     check(&m)?;
@@ -390,6 +412,7 @@ pub fn write(dir: &Path, name: &str, files: &Map<String, Value>) -> Result<Strin
         return Err(format!("The manifest names the script {script:?}, but it is not among the files."));
     }
     let existed = folder.join("plugin.json").exists();
+    forget_synced(dir, name)?;
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     for (f, t) in files {
         let path = folder.join(f);
@@ -405,6 +428,7 @@ pub fn remove(dir: &Path, name: &str) -> Result<String, String> {
     if !valid_name(name) || !dir.join(name).join("plugin.json").is_file() {
         return Err(format!("No plugin named {name:?}."));
     }
+    forget_synced(dir, name)?;
     std::fs::remove_dir_all(dir.join(name)).map_err(|e| e.to_string())?;
     Ok(format!("Deleted the plugin {name}."))
 }
@@ -413,6 +437,17 @@ pub fn remove(dir: &Path, name: &str) -> Result<String, String> {
 
 /// Plugins that came from the repo, so a sync updates only those and never a plugin the user wrote.
 const SYNCED: &str = ".synced.json";
+
+/// A plugin saved or deleted through the app is the user's from then on, so a sync never replaces it (or one made later with its name).
+fn forget_synced(dir: &Path, name: &str) -> Result<(), String> {
+    let marker = dir.join(SYNCED);
+    let Some(mut ours) = std::fs::read_to_string(&marker).ok().and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok()) else { return Ok(()) };
+    if !ours.iter().any(|n| n == name) {
+        return Ok(());
+    }
+    ours.retain(|n| n != name);
+    std::fs::write(&marker, serde_json::to_string(&ours).unwrap_or_default()).map_err(|e| e.to_string())
+}
 
 /// Copy every valid plugin folder of `src` (a checkout of the shared repo) into `dir`. A folder is replaced only if an earlier sync put it
 /// there; a plugin with the same name that the user made is skipped. A plugin's config.json is never overwritten (it holds the user's settings).
@@ -437,6 +472,10 @@ pub fn sync_from(src: &Path, dir: &Path) -> Result<Value, String> {
             continue;
         }
         let existed = to.exists();
+        if !ours.contains(&name) { // recorded before copying: a sync that fails halfway must not leave it looking like the user's own
+            ours.push(name.clone());
+            std::fs::write(&marker, serde_json::to_string(&ours).unwrap_or_default()).map_err(|e| e.to_string())?;
+        }
         std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
         let mut changed = false;
         for e in std::fs::read_dir(&from).map_err(|e| e.to_string())?.flatten() {
@@ -451,9 +490,6 @@ pub fn sync_from(src: &Path, dir: &Path) -> Result<Value, String> {
                 changed = true;
             }
         }
-        if !ours.contains(&name) {
-            ours.push(name.clone());
-        }
         match (existed, changed) { (false, _) => added.push(name), (true, true) => updated.push(name), _ => unchanged.push(name) }
     }
     ours.sort();
@@ -466,7 +502,9 @@ pub fn sync_from(src: &Path, dir: &Path) -> Result<Value, String> {
 pub fn sync_repo(url: &str, cache: &Path, dir: &Path) -> Result<Value, String> {
     let git = |args: &[&str], cwd: &Path| -> Result<(), String> {
         let mut cmd = Command::new("git");
-        cmd.args(args).current_dir(cwd).env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        cmd.args(args).current_dir(cwd).env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000").env("GIT_HTTP_LOW_SPEED_TIME", "30") // a stalled download gives up instead of hanging the sync
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
         let out = cmd.output().map_err(|e| format!("Could not run git ({e}). Install Git and make sure it is on the PATH."))?;
@@ -539,6 +577,34 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("clash/main.py")).unwrap(), "mine", "same-name user plugin untouched");
         assert_eq!(std::fs::read_to_string(dir.join("custom/main.py")).unwrap(), "mine");
         assert_eq!(sync_from(&src, &dir).unwrap()["unchanged"], json!(["shared"]));
+        // a synced plugin changed through the app (the user, or Claude with approval) is the user's now: the next sync leaves it alone
+        let files: Map<String, Value> = serde_json::from_value(json!({"plugin.json": "{}", "main.py": "edited"})).unwrap();
+        write(&dir, "shared", &files).unwrap();
+        mk(&src, "shared", "v3");
+        assert_eq!(sync_from(&src, &dir).unwrap()["skipped"].as_array().unwrap().len(), 2);
+        assert_eq!(std::fs::read_to_string(dir.join("shared/main.py")).unwrap(), "edited");
+        let _ = (std::fs::remove_dir_all(&src), std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn output_past_the_limit_is_read_on_so_the_plugin_is_not_stuck_on_a_full_pipe() {
+        let d = tmp("chatty");
+        std::fs::create_dir_all(d.join("chatty")).unwrap();
+        std::fs::write(d.join("chatty/plugin.json"), "{}").unwrap();
+        std::fs::write(d.join("chatty/main.py"), "import sys, json\nsys.stdin.read()\nsys.stderr.write('x' * 3000000)\nprint(json.dumps({'commands': ['show clock']}))\n").unwrap();
+        let start = Instant::now();
+        with_python(run(&d, "chatty", &json!({"args": {}, "session": {"name": "a", "host": "b"}})), |r| {
+            assert_eq!(r.unwrap()["commands"], "show clock");
+            assert!(start.elapsed() < TIMEOUT);
+        });
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_store_shortcut_exit_code_means_try_the_next_python() {
+        let child = Command::new("cmd").args(["/c", "exit 9009"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        assert_eq!(finish("p", child, &json!({})).unwrap_err(), STORE_STUB);
     }
 
     #[test]
@@ -864,6 +930,7 @@ snmp-server community {{secret:ask/ab12#v2c_rw}} group network-admin\nsnmp-serve
             ("p6", serde_json::from_value(json!({"plugin.json": r#"{"script": "other.py"}"#})).unwrap()),       // script missing
             ("p7", serde_json::from_value(json!({"plugin.json": r#"{"data": [{"name": "args", "source": "netbox"}]}"#, "main.py": "x"})).unwrap()),
             ("p8", Map::new()),
+            ("p9", serde_json::from_value(json!({"plugin.json": "{}", "main.py": "x", "MAIN.py": "y"})).unwrap()), // one file on Windows and macOS
         ] {
             assert!(write(&d, name, &f).is_err(), "{name} should be refused");
             assert!(!d.join(name).exists() || name == "mine", "{name} must leave nothing behind");

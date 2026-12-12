@@ -815,7 +815,7 @@ The AI can use them too: `app_control` actions `plugin_list` and `plugin_run {pl
 
 ### Where plugins are
 
-`%APPDATA%\dev.smartsshconsole.poc\plugins\<name>\` (the app creates the folder but ships no plugins: the examples `dns`, `example`, `site_baseline` and `snmp` are in the repo's `plugins/` folder, so copy the ones you want here). Each plugin is a folder:
+`%APPDATA%\dev.smartsshconsole.poc\plugins\<name>\` (the app creates the folder but ships no plugins: the examples `dns`, `example`, `site_baseline` and `snmp` are in the repo's `plugins/` folder, so copy the ones you want here, or use **View → Sync shared plugins** to download the shared ones). A sync updates only plugins an earlier sync brought; once you save one of those through the app (or Claude does, with your approval), it is yours and later syncs leave it alone. A shared plugin you delete comes back at the next sync, unless you have made your own with that name. Each plugin is a folder:
 
 | File | |
 |---|---|
@@ -849,7 +849,7 @@ The app runs `python script` and sends one JSON object on **stdin**:
  "data": { ...the answers to the "data" requests, by name... }}
 ```
 
-It prints one JSON object on **stdout**: `{"commands": ["conf t", "..."], "notes": "shown above the box"}`, or `{"error": "why"}` to say it cannot (the reason is shown). `commands` may also be one text with line breaks. A non-zero exit, no JSON, or more than 30 seconds is an error. The plugin's environment does not contain the app's tokens.
+It prints one JSON object on **stdout**: `{"commands": ["conf t", "..."], "notes": "shown above the box"}`, or `{"error": "why"}` to say it cannot (the reason is shown). `commands` may also be one text with line breaks. A non-zero exit, no JSON, or more than 30 seconds is an error (the 30 seconds also count while a process the script started keeps its output open). The plugin's environment does not contain the app's tokens.
 
 Everything else is up to you. The script can read files, call other APIs, compute; it is ordinary Python. The simplest plugin:
 
@@ -863,7 +863,7 @@ print(json.dumps({"commands": [f"show interfaces {req['args']['interface']} stat
 
 Each entry of `"data"` is asked **by the app**, in the order written, **before** the script starts; the answers arrive as `data.<name>`. The script never sees the NetBox address or token, and a request can only read: GET, under `/api/` of your configured NetBox, with every value encoded, paged and limited to 25,000 items. NetBox must be set up (Vault → NetBox settings) and the vault unlocked, or the plugin reports that it needs it. A plugin without `data` does not need NetBox at all.
 
-A request has a `name` (letters, digits, `_`; not `session`, `args`, `config`, `data`), a `source` (`"netbox"` or `"vault"`, below; the field is there so other sources can be added), and, for NetBox, either:
+A request has a `name` (letters, digits, `_`; not `session`, `args`, `answers`, `config`, `data`, `netbox`), a `source` (`"netbox"` or `"vault"`, below; the field is there so other sources can be added), and, for NetBox, either:
 
 - **`path` and `query`**: any NetBox list or detail endpoint. A list comes back as a list, a detail path (`/api/dcim/sites/7/`) as one object. In `query`, a list repeats the parameter (`"platform": ["ios", "iosxe", "nxos"]` → `platform=ios&platform=iosxe&platform=nxos`); use NetBox's own filter names (`tag`, `has_primary_ip`, `cf_<name>`, `name__ic`, ...). `limit`, `offset`, `fields`, `brief` are set by the app.
 - **`"lookup": "device"` and `by`**: finds one device by IP address or name. `by` is a list tried in order, for example `["{session.host}", "{session.name}"]`; entries that are empty for this session (a serial console has no host) are skipped.
@@ -949,11 +949,11 @@ Other secrets (an API key for another system) are not covered by `config.json`, 
 
 ### Letting Claude write plugins
 
-Ask the Claude in the app for a plugin ("make a plugin that sets NTP servers from the site's `ntp` field"). It reads the examples with `plugin_read`, then calls `plugin_save`. The app shows you **every file in full** and asks you to approve; replacing a plugin that exists is marked as a removal and keeps `.bak` copies, and `plugin_delete` also asks. Nothing is written before you approve, and a plugin is Python that runs with your permissions, so **read the code before you approve it**. Claude can then test it with `plugin_run` and fix it with another `plugin_save` (which asks again). Plugins are not sandboxed: only keep plugins you trust.
+Ask the Claude in the app for a plugin ("make a plugin that sets NTP servers from the site's `ntp` field"). It reads the examples with `plugin_read`, then calls `plugin_save`. The app shows you **every file in full** and asks you to approve; replacing a plugin that exists is marked as a removal and keeps `.bak` copies, and `plugin_delete` also asks. Nothing is written before you approve; a file with invisible or text-direction (bidi) characters, which can make code read differently from how it runs, is refused, as are two file names that differ only in case. A plugin is Python that runs with your permissions, so **read the code before you approve it**. Claude can then test it with `plugin_run` and fix it with another `plugin_save` (which asks again). Plugins are not sandboxed: only keep plugins you trust.
 
 ### Good to know
 
-- The script runs with the plugin folder as its working directory. Python is started as `python`, then `py`, then `python3`.
+- The script runs with the plugin folder as its working directory. Python is started as `python`, then `py`, then `python3` (the Windows Microsoft Store shortcut, which only says Python is not installed, counts as not found).
 - The commands are only suggestions: the paste box and the AI review box are the decisions. The pager and `%` stop-on-error rules of `ssh_send_commands` apply when the AI sends them; pasting from the plugin box is a plain paste into the terminal.
 - Syntax in the shipped example (`logging host ... transport udp port ...` for IOS, `logging server ... port ...` for NX-OS, `ip name-server`, `snmp-server location`) has not been tried on real devices; check it in the box, which is why it is a box.
 - The commands only **add** lines. A plugin that should replace existing settings needs to emit the `no ...` lines itself.
@@ -1318,7 +1318,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 
 ### Version
 
-The version is **0.4.27** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
+The version is **0.4.28** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
 
 ### Installers for each platform
 

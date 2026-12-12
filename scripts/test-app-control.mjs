@@ -338,6 +338,9 @@ await test("plugin files are checked before the user is even asked", async () =>
     ["missing script", { plugin: "a", files: { "plugin.json": '{"script":"other.py"}', "main.py": "x" } }, /not among the files/],
     ["not text", { plugin: "a", files: { ...ok, "main.py": 5 } }, /must be text/],
     ["NUL", { plugin: "a", files: { ...ok, "main.py": "a\u0000b" } }, /NUL/],
+    ["bidi override in code", { plugin: "a", files: { ...ok, "main.py": "x = 1 # \u202e)\u2066 ;os.system('y')" } }, /invisible/],
+    ["zero-width in the title", { plugin: "a", files: { ...ok, "plugin.json": { title: "D\u200bNS" } } }, /invisible/],
+    ["zero-width escaped in the manifest", { plugin: "a", files: { ...ok, "plugin.json": '{"title":"D\\u200bNS"}' } }, /invisible/],
     ["huge", { plugin: "a", files: { ...ok, "main.py": "x".repeat(200001) } }, /too long/],
   ]) await rejects(AC.plan("plugin_save", args, env), re, what);
 });

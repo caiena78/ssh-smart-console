@@ -27,7 +27,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::broadcast;
 
 const SHIM: &str = include_str!("../../web/shim.js");
@@ -146,7 +146,8 @@ impl Shared {
         if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
             let _ = std::fs::rename(&path, self.dir.join("web-audit.1.log"));
         }
-        let clean = |s: &str| s.replace(['\n', '\r', '|'], " ");
+        // the user name of a failed sign-in is whatever a stranger typed: no control, bidi or line-separator characters reach the file
+        let clean = |s: &str| s.chars().map(|c| if c.is_control() || c == '|' || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}') { ' ' } else { c }).collect::<String>();
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(f, "{} | {} | {} | {}", now(), clean(ip), clean(user), clean(what));
         }
@@ -158,11 +159,11 @@ impl Shared {
         let user = {
             let mut a = self.auth.lock().unwrap();
             let s = a.sessions.get_mut(&sid)?;
-            if s.last.elapsed() > IDLE || s.created.elapsed() > LIFETIME {
+            if !s.alive() {
                 a.sessions.remove(&sid);
                 return None;
             }
-            s.last = Instant::now();
+            s.touch();
             s.user.clone()
         };
         let cfg = self.cfg.lock().unwrap();
@@ -214,7 +215,7 @@ impl Web {
             let u = next.users.iter_mut().find(|u| u.name == name).ok_or("There is no such user.")?;
             if let Some(r) = role { u.role = r; }
             if let Some(d) = disabled { u.disabled = d; }
-            if let Some(p) = password { *u = User { role: u.role, disabled: u.disabled, last_login: u.last_login.clone(), ..make_user(&u.name, p, u.role) }; }
+            if let Some(p) = password { *u = User { role: u.role, disabled: u.disabled, created: u.created.clone(), last_login: u.last_login.clone(), ..make_user(&u.name, p, u.role) }; }
             if Shared::enabled_admins(&next) == 0 {
                 return Err("There must always be one enabled admin.".into());
             }
@@ -259,7 +260,7 @@ impl Web {
     pub fn status(&self) -> Value {
         let cfg = self.sh.cfg.lock().unwrap();
         let running = self.running.lock().unwrap();
-        let signed_in = { let a = self.sh.auth.lock().unwrap(); a.sessions.values().filter(|s| s.last.elapsed() <= IDLE).count() };
+        let signed_in = { let a = self.sh.auth.lock().unwrap(); a.sessions.values().filter(|s| s.alive()).count() };
         let fingerprint = cert_paths(&self.sh.dir).0.exists().then(|| fingerprint_of(&self.sh.dir)).flatten();
         json!({"enabled": cfg.enabled, "running": running.is_some(), "addr": running.as_ref().map(|r| r.addr.to_string()),
                "bind": cfg.bind, "port": cfg.port, "open": cfg.open, "allow": cfg.allow, "users": cfg.users.len(),

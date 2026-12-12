@@ -1,5 +1,5 @@
 # A plugin reads one JSON request on stdin and writes one JSON answer on stdout.
-#   in:  {"args": {...}, "session": {"name", "host"}, "config": {...from config.json...}, "netbox": {"device", "site"} or null}
+#   in:  {"args": {...}, "session": {"name", "host"}, "config": {...from config.json...}, "data": {...}}
 #   out: {"commands": ["line", ...], "notes": "optional text"}   or   {"error": "why"}
 # Anything else is up to you: read files, call an API, compute. Whatever you return goes to a review box, never straight to a device.
 import json
