@@ -131,9 +131,9 @@ impl Write for Writer {
 }
 
 impl Console for Writer {
-    fn set_break(&mut self, _on: bool) -> Result<(), Err> {
+    fn set_break(&mut self, on: bool) -> Result<(), Err> {
         if !self.telnet { return Err("A break can only be sent on telnet or serial sessions.".into()); }
-        self.sock.write_all(&[IAC, BRK])?; // telnet's own break; held and released are the same event, so send it once
+        if on { self.sock.write_all(&[IAC, BRK])?; } // telnet's own break; held and released are the same event, so send it once
         Ok(())
     }
     fn resize(&mut self, rows: u16, cols: u16) -> Result<(), Err> {
@@ -151,6 +151,7 @@ pub fn open(
     let sock = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| format!("Cannot connect to {host}:{port}: {e}."))?;
     sock.set_nodelay(true)?;
     sock.set_read_timeout(Some(Duration::from_millis(100)))?; // lets the reader thread notice a closed tab
+    sock.set_write_timeout(Some(Duration::from_secs(10)))?; // a device that stops reading must not hang typing (which holds a lock) or the reader's replies
     let naws = Arc::new(AtomicBool::new(false));
     let reader = Reader { sock: sock.try_clone()?, reply: sock.try_clone()?, telnet: telnet.then(|| Telnet::new(term, rows, cols, naws.clone())) };
     let probe = crate::netstat::Probe::owned(sock.try_clone()?, format!("{host}:{port}"));
@@ -212,6 +213,20 @@ mod tests {
         assert_eq!(run(&mut t, &long), (vec![], vec![]));
         // TTYPE SEND before the device asked for TTYPE is ignored
         assert!(run(&mut Telnet::default(), &[IAC, SB, OPT_TTYPE, 1, IAC, SE]).1.is_empty());
+    }
+
+    #[test]
+    fn a_break_is_sent_once_for_hold_and_release() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sock = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mut far, _) = l.accept().unwrap();
+        let mut w = Writer { sock, telnet: true, naws: Default::default() };
+        w.set_break(true).unwrap();
+        w.set_break(false).unwrap();
+        drop(w);
+        let mut got = vec![];
+        far.read_to_end(&mut got).unwrap();
+        assert_eq!(got, [IAC, BRK]);
     }
 
     #[test]

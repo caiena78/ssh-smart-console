@@ -66,10 +66,15 @@ async fn forward_all(handle: &Arc<client::Handle<Handler>>, list: Vec<Forward>, 
                 while conns.try_join_next().is_some() {}
                 tokio::select! {
                     r = listener.accept() => {
-                        let Ok((mut sock, peer)) = r else { continue };
-                        let Ok(ch) = h.channel_open_direct_tcpip(f.host.clone(), f.port.into(), "127.0.0.1", peer.port().into()).await else { continue };
-                        let mut stream = ch.into_stream();
-                        conns.spawn(async move { let _ = tokio::io::copy_bidirectional(&mut sock, &mut stream).await; });
+                        // a failed accept (out of file handles) would otherwise spin
+                        let Ok((mut sock, peer)) = r else { tokio::time::sleep(Duration::from_millis(100)).await; continue };
+                        // opened in the connection's own task, so one slow open does not hold up the others
+                        let (h, host, port) = (h.clone(), f.host.clone(), f.port);
+                        conns.spawn(async move {
+                            let Ok(ch) = h.channel_open_direct_tcpip(host, port.into(), "127.0.0.1", peer.port().into()).await else { return };
+                            let mut stream = ch.into_stream();
+                            let _ = tokio::io::copy_bidirectional(&mut sock, &mut stream).await;
+                        });
                     }
                     _ = tokio::time::sleep(Duration::from_secs(1)) => if closed.load(Ordering::SeqCst) { break },
                 }
@@ -105,6 +110,7 @@ struct State {
     total: u64,     // bytes received so far
     prompt: bool,   // last line looks like a CLI prompt
     pager: bool,    // last line is a pager waiting for a key
+    last: String,   // that last line, trailing spaces removed
 }
 
 /// How long the device may stay silent before a command counts as finished even though no prompt came back. A read-only command is
@@ -294,6 +300,15 @@ async fn agent_try<S: keys::agent::client::AgentStream + Unpin + Send + 'static>
     Err("authentication failed: the server accepted none of the SSH agent's keys".into())
 }
 
+/// The largest screen side: more than any window shows, and small enough that a size sent by a web page cannot make the screen
+/// (allocated up front, with 2,000 rows of scrollback) exhaust memory.
+const SIZE_MAX: u16 = 500;
+
+/// The screen size to use, or None if a side is zero.
+fn dims(rows: u16, cols: u16) -> Option<(NonZeroU16, NonZeroU16)> {
+    Some((NonZeroU16::new(rows.min(SIZE_MAX))?, NonZeroU16::new(cols.min(SIZE_MAX))?))
+}
+
 fn new_screen(rows: NonZeroU16, cols: NonZeroU16) -> (Arc<Mutex<Screen>>, Arc<AtomicBool>) {
     let screen = Screen { parser: vt100::Parser::new(rows, cols, 2000), last_output: Instant::now(), capture: None, total: 0 };
     (Arc::new(Mutex::new(screen)), Arc::new(AtomicBool::new(false)))
@@ -368,10 +383,10 @@ impl Session {
         on_data: impl Fn(&[u8]) + Send + 'static,
         on_close: impl FnOnce() + Send + 'static,
     ) -> Result<Self, Err> {
-        let (Some(r), Some(c)) = (NonZeroU16::new(rows), NonZeroU16::new(cols)) else {
+        let Some((r, c)) = dims(rows, cols) else {
             return Err("terminal size must be non-zero".into());
         };
-        let config = Arc::new(client::Config { preferred: preferred_with_legacy(), keepalive_interval: net.keepalive, ..Default::default() });
+        let config =Arc::new(client::Config { preferred: preferred_with_legacy(), keepalive_interval: net.keepalive, ..Default::default() });
         // the socket goes to the proxy if there is one, else the jump host if there is one, else the device
         let (via_proxy, via_jump) = (net.proxy.as_ref().map(|x| format!("{}:{}", x.host, x.port)), net.jump.is_some());
         let first = |h: &str, p: u16| match &via_proxy {
@@ -385,15 +400,19 @@ impl Session {
                 let what = format!("the jump host {}", j.host);
                 let (mut jh, probe) = open_hop(config.clone(), &j.host, j.port, j.keys, &net.proxy, first(&j.host, j.port)).await.map_err(|e| -> Err { format!("{what}: {e}").into() })?;
                 login(&mut jh, &j.user, j.auth).await.map_err(|e| -> Err { format!("{what}: {e}").into() })?;
-                let ch = jh.channel_open_direct_tcpip(host, port.into(), "127.0.0.1", 0).await
+                let ch = within(&what, async { Ok(jh.channel_open_direct_tcpip(host, port.into(), "127.0.0.1", 0).await?) }).await
                     .map_err(|e| -> Err { format!("{what} could not reach {host}:{port}: {e}").into() })?;
                 ((within(&format!("{host}:{port}"), open_over(config, ch.into_stream(), keys)).await?, probe), Some(jh))
             }
         };
+        // shortcut: the login itself has no time limit, since an agent key may wait for a touch; a server that stalls there hangs the tab
         login(&mut h, user, auth).await?;
-        let ch = h.channel_open_session().await?;
-        ch.request_pty(true, net.term.as_deref().unwrap_or("xterm-256color"), cols.into(), rows.into(), 0, 0, &[]).await?;
-        ch.request_shell(true).await?;
+        let ch = within(&format!("{host}:{port}"), async {
+            let ch = h.channel_open_session().await?;
+            ch.request_pty(true, net.term.as_deref().unwrap_or("xterm-256color"), c.get().into(), r.get().into(), 0, 0, &[]).await?;
+            ch.request_shell(true).await?;
+            Ok(ch)
+        }).await?;
         let (mut rd, write) = ch.split();
 
         let (screen, closed) = new_screen(r, c);
@@ -425,7 +444,7 @@ impl Session {
         on_data: impl Fn(&[u8]) + Send + 'static,
         on_close: impl FnOnce() + Send + 'static,
     ) -> Result<Self, Err> {
-        let (Some(r), Some(c)) = (NonZeroU16::new(rows), NonZeroU16::new(cols)) else {
+        let Some((r, c)) = dims(rows, cols) else {
             return Err("terminal size must be non-zero".into());
         };
         let (screen, closed) = new_screen(r, c);
@@ -520,11 +539,11 @@ impl Session {
     }
 
     pub async fn resize(&self, rows: u16, cols: u16) -> Result<(), Err> {
-        let (Some(r), Some(c)) = (NonZeroU16::new(rows), NonZeroU16::new(cols)) else { return Ok(()) };
+        let Some((r, c)) = dims(rows, cols) else { return Ok(()) };
         if let Link::Ssh { write, .. } = &self.link {
-            write.window_change(cols.into(), rows.into(), 0, 0).await?;
-        } else if let Link::Console(c) = &self.link {
-            c.lock().unwrap().resize(rows, cols).ok();
+            write.window_change(c.get().into(), r.get().into(), 0, 0).await?;
+        } else if let Link::Console(con) = &self.link {
+            con.lock().unwrap().resize(r.get(), c.get()).ok();
         }
         self.screen.lock().unwrap().parser.screen_mut().set_size(r, c);
         Ok(())
@@ -546,8 +565,11 @@ impl Session {
     /// Type a command + Enter and wait until it is done (see `wait_done`). Caller must hold run_lock.
     async fn exec(&self, cmd: &str, max: Duration, quiet: Duration) -> Result<(), Err> {
         // Don't type ahead into a busy shell: msys bash (and some devices) drop input typed before the prompt.
+        if self.is_closed() {
+            return Err("The session is disconnected.".into());
+        }
         let ready = Instant::now();
-        while ready.elapsed() < Duration::from_secs(10) {
+        while ready.elapsed() < Duration::from_secs(10) && !self.is_closed() {
             let s = self.state();
             if s.pager && s.idle >= Duration::from_millis(500) {
                 // An earlier command was left sitting at --More--: quit it, or our command would be eaten as a keypress.
@@ -564,7 +586,7 @@ impl Session {
             g.total
         };
         self.send(&format!("{cmd}\r")).await?;
-        self.wait_done(before, max, quiet).await;
+        self.wait_done(before, cmd, max, quiet).await;
         Ok(())
     }
 
@@ -572,7 +594,7 @@ impl Session {
         let g = self.screen.lock().unwrap();
         let screen = g.parser.screen().contents();
         let last = screen.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
-        State { idle: g.last_output.elapsed(), total: g.total, prompt: looks_like_prompt(last), pager: is_pager_prompt(last) }
+        State { idle: g.last_output.elapsed(), total: g.total, prompt: looks_like_prompt(last), pager: is_pager_prompt(last), last: last.trim_end().to_string() }
     }
 
     /// Restart the idle clock (after we type something, so the same --More-- is not answered twice).
@@ -583,15 +605,16 @@ impl Session {
     /// Done = the device has replied (bytes arrived since `before`), the last screen line looks like a prompt,
     /// and output paused 250 ms. Fallback: `quiet` of total silence, or `max`.
     /// If output stops at a pager prompt (--More--) press space and keep going, whether or not the pager
-    /// was turned off beforehand.
-    async fn wait_done(&self, before: u64, max: Duration, quiet: Duration) {
-        let start = Instant::now();
-        while start.elapsed() < max {
+    /// was turned off beforehand. The echo of a command that itself ends in a prompt character (`show run | i #`) is not the prompt.
+    async fn wait_done(&self, before: u64, cmd: &str, max: Duration, quiet: Duration) {
+        let (start, cmd) = (Instant::now(), cmd.trim());
+        while start.elapsed() < max && !self.is_closed() {
             let s = self.state();
+            let echo = !cmd.is_empty() && (s.last.ends_with(cmd) || cmd.ends_with(&s.last)); // the whole line, or the tail of a wrapped one
             if s.pager && s.idle >= Duration::from_millis(500) {
                 let _ = self.send(" ").await;
                 self.touch();
-            } else if (s.total > before && s.prompt && s.idle >= Duration::from_millis(250)) || s.idle >= quiet {
+            } else if (s.total > before && s.prompt && !echo && s.idle >= Duration::from_millis(250)) || s.idle >= quiet {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -910,6 +933,10 @@ mod console_tests {
                     let _ = out.send(b"\n".to_vec());
                     match line.as_str() {
                         "show version" => { let _ = out.send(b"Fake IOS 1.0\r\nuptime 3 days\r\n".to_vec()); }
+                        "show run | include #" => { // the echo ends in a prompt character, and the answer takes a moment
+                            std::thread::sleep(Duration::from_secs(1));
+                            let _ = out.send(b"hostname router#1\r\n".to_vec());
+                        }
                         "write memory" => { // silent while it works, for longer than the short wait
                             std::thread::sleep(Duration::from_secs(4));
                             let _ = out.send(b"[OK]\r\n".to_vec());
@@ -981,6 +1008,30 @@ mod console_tests {
         assert!(out.contains("[OK]"), "returned before the device finished:\n{out}");
         let after = s.run("show version", "", "", Duration::from_secs(5)).await.unwrap();
         assert!(after.contains("Fake IOS 1.0") && !after.contains("[OK]"), "the next command starts clean:\n{after}");
+    }
+
+    #[tokio::test]
+    async fn the_echo_of_a_command_ending_in_a_prompt_character_is_not_the_prompt() {
+        let (s, _, _) = session();
+        assert!(s.wait_for("router#", Duration::from_secs(3)).await);
+        let out = s.run("show run | include #", "", "", Duration::from_secs(5)).await.unwrap();
+        assert!(out.contains("hostname router#1"), "returned on the echo:\n{out}");
+    }
+
+    #[tokio::test]
+    async fn a_run_on_a_closed_session_fails_at_once() {
+        let (s, _, _) = session();
+        s.closed.store(true, Ordering::SeqCst);
+        let t = Instant::now();
+        assert!(s.run("show version", "", "", Duration::from_secs(5)).await.is_err());
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_huge_screen_size_is_capped() {
+        let (r, c) = dims(65535, 65535).unwrap();
+        assert_eq!((r.get(), c.get()), (SIZE_MAX, SIZE_MAX));
+        assert!(dims(0, 80).is_none());
     }
 
     #[tokio::test]

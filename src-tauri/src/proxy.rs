@@ -54,6 +54,8 @@ async fn socks5<S: AsyncReadExt + AsyncWriteExt + Unpin>(s: &mut S, host: &str, 
 
 async fn http_connect<S: AsyncReadExt + AsyncWriteExt + Unpin>(s: &mut S, host: &str, port: u16) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
+    // a host name from an import or NetBox must not add lines to the request
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) { return Err("the host name is not valid".into()); }
     let target = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
     s.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes()).await.map_err(io)?;
     let mut head = Vec::new();
@@ -124,5 +126,12 @@ mod tests {
         tokio::spawn(async move { loop { let (mut c, _) = l.accept().await.unwrap(); let mut b = [0u8; 64]; let _ = c.read(&mut b).await; let _ = c.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await; } });
         let e = connect(&Proxy { socks: false, host: "127.0.0.1".into(), port }, "h", 22).await.unwrap_err();
         assert!(e.contains("403"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_host_name_cannot_add_lines_to_a_connect_request() {
+        let (mut s, _far) = tokio::io::duplex(1024);
+        let e = http_connect(&mut s, "h\r\nX-Evil: 1", 22).await.unwrap_err();
+        assert!(e.contains("not valid"), "{e}");
     }
 }
