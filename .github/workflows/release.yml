@@ -16,12 +16,18 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
+# Read-only token for every job (they run npm and cargo build scripts); only the release job below asks for more.
+permissions:
+  contents: read
+
 jobs:
   # The tests (Rust unit tests, and the UI logic scripts) run before anything ships; the release needs them to pass.
   test:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false # nothing here pushes, so the token is not left in .git/config for the build scripts
 
       - uses: actions/setup-node@v4
         with:
@@ -50,6 +56,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false # nothing here pushes, so the token is not left in .git/config for the build scripts
 
       - uses: actions/setup-node@v4
         with:

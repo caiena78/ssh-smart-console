@@ -20,7 +20,9 @@ const dev = net.createServer(c => {
 }).listen(0, "127.0.0.1");
 await new Promise(r => dev.once("listening", r));
 
-const app = spawn(EXE, [], { env: { ...process.env, WEBVIEW2_USER_DATA_FOLDER: mkdtempSync(join(tmpdir(), "smoke-ui-")), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${PORT}` }, stdio: "inherit" });
+// a throwaway settings folder too, so your sessions, vault and web/AI servers are not loaded and nothing of yours is saved over
+const tmp = p => mkdtempSync(join(tmpdir(), p));
+const app = spawn(EXE, [], { env: { ...process.env, SSH_CLAUDE_CONFIG_DIR: tmp("smoke-ui-config-"), WEBVIEW2_USER_DATA_FOLDER: tmp("smoke-ui-"), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${PORT}` }, stdio: "inherit" });
 const done = code => { app.kill(); dev.close(); process.exit(code); };
 try {
   let page;

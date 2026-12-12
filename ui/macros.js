@@ -4,7 +4,8 @@
   // ================= output tap =================
   // Every chunk a session sends passes through tapOutput() (before it is written to the terminal) and, once the tab exists, through tapReady().
   const decoders = new Map(), tapPending = {};
-  const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]/g;
+  // an OSC ends at the first BEL or ESC: [^\x07]* ran on to the last terminator (eating the text between two OSCs) and was quadratic on unterminated ones
+  const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]/g;
   const pause = ms => new Promise(r => setTimeout(r, ms));
 
   // ---- keyword colours. settings.highlights = [{ color, re }]. One pass over the text, so a match is never matched again inside the colour codes.
@@ -31,7 +32,7 @@
     if (!c.re) return bytes;
     let d = decoders.get(id);
     if (!d) decoders.set(id, d = new TextDecoder());
-    const parts = d.decode(bytes, { stream: true }).split(/(\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\))/); // odd parts are escape sequences, left alone
+    const parts = d.decode(bytes, { stream: true }).split(/(\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))/); // odd parts are escape sequences, left alone
     const out = parts.map((p, i) => i % 2 ? p : p.replace(c.re, (...a) => {
       const g = a[a.length - 1], k = Object.keys(g).find(n => n.startsWith("hl") && g[n] !== undefined);
       return `\x1b[${c.sgr[+k.slice(2)]}m${a[0]}\x1b[22;39m`;
@@ -47,10 +48,10 @@
     if (!s) { const p = (tapPending[id] ??= []); if (p.push(bytes) > 2000) p.shift(); return; } // the tab is not registered yet: kept for tapReady (bounded, as route() in core.js)
     feedTap(s, bytes);
   }
-  function tapReady(id) { // called once the tab exists, so the first lines of output (a login prompt) are not missed
+  function tapReady(id, rules = true) { // called once the tab exists, so the first lines of output (a login prompt) are not missed
     const s = ssh.get(id);
     if (!s) return;
-    s.rules = s.attached ? [] : parseRules(s.cfg.expect); s.rulesUntil = Date.now() + 60000; s.out = ""; s.outTotal = 0; s.waiters = [];
+    s.rules = s.attached || !rules ? [] : parseRules(s.cfg.expect); s.rulesUntil = Date.now() + 60000; s.out = ""; s.outTotal = 0; s.waiters = [];
     for (const b of tapPending[id] || []) feedTap(s, b);
     delete tapPending[id];
   }
@@ -92,13 +93,13 @@
     }
   }
   async function runScript(s, script) {
-    if (!s.waiters) { toast(`${s.name} cannot run scripts from this window.`, "error"); return false; }
+    if (!s.waiters || s.attached) { toast(`${s.name} cannot run scripts from this window.`, "error"); return false; }
     const run = { mark: s.outTotal }; // output from before the script started is not waited for
     try {
       for (const raw of String(script).split("\n")) {
         const t = raw.trim();
         if (!t || t.startsWith("#")) continue;
-        if (s.closed) throw new Error(`${s.name} disconnected.`);
+        if (s.closed || ssh.get(s.id) !== s) throw new Error(`${s.name} disconnected.`); // or its tab was closed or moved to another window
         let m;
         if ((m = /^@wait\s+(.+?)(?:\s+(\d+)s)?$/i.exec(t))) {
           if (!(await waitFor(s, m[1], (+m[2] || 30) * 1000, run))) throw new Error(`Gave up waiting for "${m[1]}" in ${s.name}.`);

@@ -54,6 +54,7 @@
     $("sshwrap").append(el);
     const t = mkTerm(el, true); styleArea(t.term, "ssh");
     let snap;
+    delete sshPending[info.id]; // already on the screen the snapshot sends (the app updates it before it sends the output)
     try { snap = await invoke("ssh_snapshot", { id: info.id }); } catch { t.term.dispose(); el.remove(); return; }
     if (ssh.has(info.id)) { t.term.dispose(); el.remove(); return; }
     t.term.resize(snap.cols, snap.rows);
@@ -73,12 +74,13 @@
     const t = mkTerm(el);
     styleTerm(t.term, cfg);
     let snap;
+    delete sshPending[info.id]; // as in attach(): already in the snapshot
     try { snap = await invoke("ssh_snapshot", { id: info.id }); } catch { t.term.dispose(); el.remove(); return; }
     if (ssh.has(info.id)) { t.term.dispose(); el.remove(); return; }
     t.term.resize(snap.cols, snap.rows);
     t.term.write(new Uint8Array(snap.data));
     ssh.set(info.id, { id: info.id, name: info.name, orig: info.name, logging: false, logPath: "", el, ...t, cfg: { ...cfg }, closed: !!info.closed, health: info.health || null });
-    tapReady(info.id);
+    tapReady(info.id, false); // the auto-login rules already ran in the window that opened it: re-armed here they would type the password into the next prompt (an ssh hop to another device)
     t.term.onData(d => quiet(invoke("ssh_write", { id: info.id, data: backspaceKey(cfg, d) })));
     watchPaste(el, info.id, t.term);
     t.term.onResize(({ rows, cols }) => quiet(invoke("ssh_resize", { id: info.id, rows, cols })));

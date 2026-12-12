@@ -87,6 +87,7 @@
     $("terms").append(el);
     const t = mkTerm(el, true); styleArea(t.term, "panel");
     let snap;
+    delete termPending[info.id]; // already on the screen the snapshot sends (the app updates it before it sends the output)
     try { snap = await invoke("pty_snapshot", { id: info.id }); } catch { t.term.dispose(); el.remove(); delete termPending[info.id]; return; }
     if (terms.has(info.id)) { t.term.dispose(); el.remove(); return; }
     t.term.resize(snap.cols, snap.rows);
@@ -196,13 +197,14 @@
   // Help -> About
   async function about() {
     const info = await invoke("app_info");
-    const open = () => WEB ? /^https:\/\//.test(info.repo) && window.open(info.repo, "_blank", "noopener") : quiet(invoke("open_repo")); // in a remote window the URL comes from that server
+    // in a remote window the URL comes from that server; the link has no href, so a middle-click cannot open it unchecked
+    const open = () => WEB ? /^https:\/\//.test(info.repo) && window.open(info.repo, "_blank", "noopener") : quiet(invoke("open_repo"));
     await modal({
       title: "About " + info.name,
       body: h("div", { class: "form" },
         h("p", {}, h("b", {}, `Version ${info.version}`)),
         h("p", {}, "A desktop SSH and serial console client where you and an AI work in the same live sessions."),
-        h("p", {}, "Source and releases: ", h("a", { href: info.repo, onclick: e => { e.preventDefault(); open(); }, style: "user-select:text;cursor:pointer" }, info.repo))),
+        h("p", {}, "Source and releases: ", h("a", { onclick: e => { e.preventDefault(); open(); }, style: "user-select:text;cursor:pointer" }, info.repo))),
       actions: [{ label: "Close" }, { label: "Open on GitHub", kind: "primary", onClick: () => { open(); return false; } }],
     });
   }

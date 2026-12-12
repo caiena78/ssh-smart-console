@@ -155,7 +155,7 @@ The sessions are shown in folders, and you can make your own. A folder can be in
 - **Sessions that came from NetBox.** Moving one marks it as **moved** (its tag reads **NetBox · moved**), and the NetBox sync then treats it as you have chosen. See [Sessions you moved out of the NetBox tree](#sessions-you-moved-out-of-the-netbox-tree).
 - Only admins can change folders in the web interface.
 
-Not included, because the app has no such thing yet: SFTP, new windows, tab groups, desktop shortcuts, Refresh and Arrange Tree.
+Not included, because the app has no such thing yet: tab groups and Arrange Tree. SFTP and a new window are on a tab's right-click menu; Refresh and **Create a desktop shortcut for the selected session** are buttons above the list (desktop window only).
 
 ### Right-click menu on a session tab
 
@@ -168,11 +168,13 @@ Not included, because the app has no such thing yet: SFTP, new windows, tab grou
 | **Session options...** | Edits the saved session this tab came from. Grey if the tab is not saved. |
 | **Font...** | Terminal font size for this tab, or for all new tabs and terminals. |
 | **Show beside the active tab** / **Close the split** | Shows two tabs side by side. Click into either pane to type there; clicking another tab replaces the pane you were in. |
+| **Files (SFTP)...** | The file browser on this SSH tab. See [File browser](#file-browser-sftp). |
 | **Send commands...** | Opens *Send to sessions* with this tab ticked. |
+| **Move to a new window** | See [Moving a tab to its own window](#moving-a-tab-to-its-own-window). |
 | **Start logging...** / **Stop logging** | Saves this tab to a file while it is open. See [Saving a session to a file](#saving-a-session-to-a-file-logging). |
 | **Save session...** | Adds this tab's connection to your saved sessions. Grey if it is already saved. |
 
-SecureCRT items that are not here, because the app has no such thing yet: Lock, tab groups, new windows, SFTP and SecureFX.
+SecureCRT items that are not here, because the app has no such thing yet: Lock, tab groups and SecureFX.
 
 ### Menus
 
@@ -304,7 +306,7 @@ It opens a second channel on the same connection, so it needs no new login. Much
 
 ### Moving a tab to its own window
 
-Right-click a tab → **Move to a new window**. A second window opens with that tab, with no sidebar or terminal panel, and the tab leaves the first window. The session keeps running and the new window owns it: rules, scripts, reconnect and resizing work there. Closing the window gives its tabs back to the main window as joined tabs (they keep running, but they no longer run rules or reconnect on their own). A typed password is never handed over, so a moved tab that is set to reconnect only reconnects when it logs in with a vault login, a key or the agent. Only the main window answers the AI's requests.
+Right-click a tab → **Move to a new window**. A second window opens with that tab, with no sidebar or terminal panel, and the tab leaves the first window. The session keeps running and the new window owns it: scripts, reconnect and resizing work there, and the auto-login rules run again when it reconnects (not on the move itself: they already ran, and would type the password into the next prompt). Closing the window gives its tabs back to the main window as joined tabs (they keep running, but they no longer run rules or reconnect on their own). A typed password is never handed over, so a moved tab that is set to reconnect only reconnects when it logs in with a vault login, a key or the agent. Only the main window answers the AI's requests.
 
 ### Automating sessions
 
@@ -345,11 +347,11 @@ Export writes a JSON file; import reads one. Both use the same shape (a bare lis
 }
 ```
 
-- Only those fields are read. Anything else in the file is ignored.
+- Only those fields are read, plus `type` (`serial`, `telnet`, `tcp`), a serial console's line settings, and `jump` (kept only if it names one of your saved SSH sessions, whose login is then used for the hop). Anything else in the file is ignored.
 - A file can come from anyone, so the pager commands are kept only when they are one of the built-in presets (Cisco IOS, Aruba / HP, Juniper, Huawei); other pager commands are left empty, since the app types them around the AI's commands. Set them again in the session's options.
 - A key file on a network share (`\\server\share\...` or `//server/...`) is dropped, so opening an imported session never makes this computer contact a server named in the file. Hidden characters (control, zero-width, text-direction) in names and folders become spaces. Files over 64 MB are refused. The same rules apply to a SecureCRT import.
 - A session with the same folder, host, port, and username as an existing one is skipped.
-- Exported files contain **no passwords** and no vault references.
+- Exported files contain **no vault passwords** and no vault references. Every other field of a session is written as it is, including its auto-login rules, proxy, key file path and port forwards, so a password typed into an auto-login rule (rather than `{{password}}`) is in the file.
 
 ---
 
@@ -386,8 +388,10 @@ The terminal menu's **Other command…** runs any program in a new terminal, the
 
 - It starts in your home folder.
 - `TERM` is `xterm-256color`.
-- `SSH_CLAUDE_PORT` holds the AI server's port (8765), used by `sshctl`.
+- `SSH_CLAUDE_PORT` holds the AI server's port (8765, or the one it got if 8765 was taken), used by `sshctl`.
+- `SSH_CLAUDE_TOKEN` holds the AI server's access token, used by `sshctl` (see [The access token](#the-access-token)).
 - `SSH_CLAUDE_MCP` holds the path of the MCP configuration file.
+- `SSH_CLAUDE_PROMPT` holds the path of Claude's instructions file.
 - The folder containing `sshctl` is added to the front of `PATH`.
 
 ---
@@ -396,7 +400,7 @@ The terminal menu's **Other command…** runs any program in a new terminal, the
 
 ### How it connects
 
-When the app starts, it runs a small server on **`http://127.0.0.1:8765`**, reachable only from your own machine. That server speaks MCP (the Model Context Protocol) at `/mcp`. The **Claude** entry in the terminal menu starts:
+When the app starts, it runs a small server on **`http://127.0.0.1:8765`** (or the next free port, if 8765 is taken), reachable only from your own machine. That server speaks MCP (the Model Context Protocol) at `/mcp`. The **Claude** entry in the terminal menu starts:
 
 ```
 claude --mcp-config <generated config> --append-system-prompt-file <instructions>
@@ -539,6 +543,7 @@ The local AI server needs a random token, new at every launch. The app's own ter
 sshctl sessions
 sshctl send [--session NAME] "<command>"
 sshctl screen [--session NAME]
+sshctl app <action> ['<json>']
 ```
 
 | Command | What it does |
@@ -546,6 +551,7 @@ sshctl screen [--session NAME]
 | `sshctl sessions` | Lists the open sessions, one per line |
 | `sshctl send "<command>"` | Runs the command and prints what it printed |
 | `sshctl screen` | Prints the session's current screen without typing anything |
+| `sshctl app` | An `app_control` action; see [Letting the AI use the app itself](#letting-the-ai-use-the-app-itself) |
 
 - `--session NAME` (or `-s NAME`) picks the session by name or id. Without it, the active tab is used. **Always pass it when more than one session is open.** Put it before the command: a `--session` or `-s` after the command's first word is refused (exit code 2), since it could be part of the command (`ping 10.0.0.1 -s 1500`).
 - Words after `send` are joined with spaces, but quote the command anyway, especially if it contains `|`, `>` or other characters your shell would act on.
@@ -601,7 +607,7 @@ A device error such as `% Invalid input detected` is ordinary output and does **
 ### Where it works
 
 - **Inside the app's terminals**, `sshctl` is already on your PATH.
-- **In a terminal outside the app**, run it by its full path (it sits next to the app binary, for example `src-tauri/target/debug/sshctl`), or add that folder to your PATH. It finds the app on port 8765, or on the port in `SSH_CLAUDE_PORT` if that variable is set.
+- **In a terminal outside the app**, run it by its full path (it sits next to the app binary, for example `src-tauri/target/debug/sshctl`), or add that folder to your PATH. It finds the app on port 8765, or on the port in `SSH_CLAUDE_PORT` if that variable is set, and it needs the app's token in `SSH_CLAUDE_TOKEN` (new at every launch; copy it from one of the app's terminals).
 
 ### The underlying HTTP interface
 
@@ -612,9 +618,10 @@ A device error such as `% Invalid input detected` is ordinary output and does **
 | `GET /sessions` | | | The session list |
 | `POST /send` | The command, as plain text | `X-Session: NAME` (optional) | The output; status 403 with a reason if refused |
 | `GET /screen` | | `X-Session: NAME` (optional) | The current screen |
+| `POST /app` | `{"action": ..., "args": {...}}` | | An `app_control` action |
 | `POST /mcp` | JSON-RPC | | The MCP endpoint |
 
-There is **no authentication** on this interface yet. See [Security notes](#security-notes-and-limits).
+Every request needs `Authorization: Bearer <token>` (the token in `SSH_CLAUDE_TOKEN`), or it gets 401. See [The access token](#the-access-token).
 
 ---
 
@@ -689,7 +696,7 @@ Two housekeeping rules keep things consistent: editing a login's **username** up
 - **Everything** is encrypted, including names and the NetBox address. Any edit to the file, however small, is detected and the vault refuses to open.
 - Saves are crash-safe (write, then rename) and keep one backup copy.
 - The cryptography comes from the audited RustCrypto libraries. Nothing is home-made.
-- **Auto-lock:** after the idle time you choose (15 minutes by default; **Never** keeps it unlocked until you lock it or quit, so you unlock it once per run), the vault locks and its secrets are wiped from memory. Open connections keep working. Clicking or typing in the app counts as activity (checked every 30 seconds).
+- **Auto-lock:** after the idle time you choose (15 minutes by default; **Never** keeps it unlocked until you lock it or quit, so you unlock it once per run), the vault locks and its secrets are wiped from memory. Open connections keep working. Clicking or typing in the app counts as activity (checked every 30 seconds), and so does every use of a saved login (a connection with one (also one the AI opens with your approval, or a web user opens), a `{{password}}` auto-login rule, a remote server's sign-in), so a vault kept busy that way does not lock.
 - The app's window never receives passwords, except briefly while you type one in a dialog or copy one. Secrets are looked up inside the app when you connect.
 - No AI tool or `sshctl` command can read the vault.
 
@@ -813,7 +820,7 @@ A plugin is a small Python program that **builds a set of commands** for a sessi
 
 **View → Plugins...** Pick a plugin, fill in its arguments, and choose *The active session* or *All open sessions*. For all sessions the plugin runs once per session, so every device gets its own result (for example the settings of its own site). The review box has one editable section per session with a checkbox; **Paste into the checked sessions** sends each section to its session (optionally one line at a time with a delay). A session where the plugin failed shows the reason instead.
 
-The AI can use them too: `app_control` actions `plugin_list` and `plugin_run {plugin, session?, args?}` run a plugin and return the commands **to the AI** (not to your screen). The AI reads them, then uses `propose_commands` to open the review box for you. `plugin_run` runs code you already approved, so it needs no extra approval.
+The AI can use them too: `app_control` actions `plugin_list` and `plugin_run {plugin, session?, args?}` run a plugin and return the commands **to the AI** (not to your screen). The AI reads them, then uses `propose_commands` to open the review box for you. `plugin_run` runs a plugin that is already in the plugins folder (one you put there, approved, or brought in with **Sync shared plugins**), so it needs no extra approval.
 
 ### Where plugins are
 
@@ -941,9 +948,9 @@ Passwords (SNMPv3 keys, communities) must end up in commands, but **a plugin nev
 - The app checks what the plugin returns: it may only contain placeholders for fields its own manifest lists under `secret` (so a plugin Claude wrote cannot reach for another field). The approval prompt for a new plugin lists what it reads.
 - A value containing a line break or other control character is refused: it could run extra commands on the device.
 
-**Sign-in (Vault → HashiCorp Vault...).** Set the address, namespace, KV mount, OIDC mount and role (the address and mount start from `VAULT_ADDR` and `VAULT_MOUNT`), pick a browser, and press *Sign in*. The app runs `vault login -method=oidc -no-store` (the HashiCorp Vault CLI must be installed) and opens the sign-in link in a **private window** of Edge, Chrome or Firefox. The token is kept **in memory only**, for the lifetime Vault gives it but at most 8 hours, is sent only to the address you signed in to (a redirect to another address is refused, not followed), and is never shown to the window, the AI or a plugin. If you already signed in with `vault login -method=oidc` in a terminal, press *Use my vault CLI login* instead: the app asks the CLI for that token (`vault print token`), checks it, and keeps a copy in memory only. *Sign out* revokes it, and so does signing in again with a different token. **Allowed paths** (one per line, for example `network/snmp`) are the only paths the app will fill secrets from; only you can edit that list, the AI cannot.
+**Sign-in (Vault → HashiCorp Vault...).** Set the address, namespace, KV mount, OIDC mount and role (the address and mount start from `VAULT_ADDR` and `VAULT_MOUNT`), pick a browser, and press *Sign in*. The app runs `vault login -method=oidc -no-store` (the HashiCorp Vault CLI must be installed) and opens the sign-in link in a **private window** of Edge, Chrome or Firefox. The token is kept **in memory only**, for the lifetime Vault gives it but at most 8 hours, is sent only to the address you signed in to (a redirect to another address is refused, not followed), and is never shown to the window, the AI or a plugin. If you already signed in with `vault login -method=oidc` in a terminal, press *Use my vault CLI login* instead: the app asks the CLI for that token (`vault print token`), checks it, and keeps a copy in memory only. *Sign out* revokes it, and so does signing in again with a different token (after *Use my vault CLI login* that is the terminal's own token, so its `vault` login stops working too). **Allowed paths** (one per line, for example `network/snmp`) are the only paths the app will fill secrets from; only you can edit that list, the AI cannot.
 
-**Offline copies (Vault → Offline copies of secrets...).** For when HashiCorp Vault cannot be reached, the local (encrypted) vault can hold copies of the same secrets at the same paths: type one in as a JSON object, or press *Copy the allowed paths from HashiCorp Vault* while the network is up. If you are not signed in (or Vault is unreachable), the app uses the local copy, and the review box says so (`the local copy, copied 2026-11-28 10:15`). A copy can be out of date if a password was rotated since: the date is the clue. The values are never displayed in the window; replace a copy by saving a new one at the same path. The app only ever **reads** HashiCorp Vault; it never writes to it.
+**Offline copies (Vault → Offline copies of secrets...).** For when HashiCorp Vault cannot be reached, the local (encrypted) vault can hold copies of the same secrets at the same paths: type one in as a JSON object, or press *Copy the allowed paths from HashiCorp Vault* while the network is up. If you are not signed in, or HashiCorp Vault does not give the secret (unreachable, or it refuses or lacks the path), the app uses the local copy, and the review box says so (`the local copy, copied 2026-11-28 10:15`). A copy can be out of date if a password was rotated since: the date is the clue. A copy you typed in yourself is used for its path even while you are signed in. Helper programs in `providers/<name>/provider.json` in the settings folder, if you add any, are asked after HashiCorp Vault and before the local copy. The values are never displayed in the window; replace a copy by saving a new one at the same path. The app only ever **reads** HashiCorp Vault; it never writes to it.
 
 **What the AI sees.** `plugin_run` returns commands with placeholders only. When the AI sends them with `propose_commands`, the app fills them in before showing you the box, and the AI is told only what you did. `ssh_send` and `ssh_send_commands` refuse commands containing placeholders. Values the app has filled in are also blanked out (`[secret]`) of what the AI reads from a session's screen or command output. **Not covered:** a device echoes what is typed, so a secret appears in the terminal window and in a **session log file** if logging is on for that session; the log is not scrubbed. To let the AI learn what fields a secret has (so it can write a plugin), it uses `vault_layout`, which asks you first and then shows only field names and types, never values, and only for your allowed paths.
 
@@ -1014,13 +1021,15 @@ Users are kept in `web.json` in the settings folder, with **passwords only as ar
 | Watch the open sessions and the saved session list | yes | yes | yes |
 | Type in sessions, paste, rename or close them | | yes | yes |
 | Open a session | | **only sessions an admin saved** | any |
-| Run plugins and fill in their forms | | yes | yes |
+| Run plugins, read their files, and fill in their forms | | yes | yes |
 | Add, edit or delete saved sessions; settings; logging | | | yes |
 | Vault, saved logins, NetBox, HashiCorp Vault, plugin code (including syncing the shared plugins) | | | yes |
 | Change the policy; AI approval prompts | | | yes |
 | See the policy and try commands against it | yes | yes | yes |
 | The terminal panel (a shell on this computer, Claude's terminal) | | | yes, opened by hand |
 | Web users | | | yes |
+
+The saved session list a viewer watches is the whole of `config.json` (every session's fields, including auto-login rules, and the settings). An operator also sees the saved logins' names, usernames and notes (never a password), to connect with them.
 
 Never available in the browser, whatever the role: **Exit**, **Import/Export sessions**, **Back up vault**, choosing or opening Claude's instructions file (they open dialogs or editors on this computer), and the web interface's own settings. A command added to the app later is closed to the web until it is given a role.
 
@@ -1170,8 +1179,8 @@ The macOS and Linux locations are the standard ones Tauri uses; only the Windows
 | Item | Location |
 |---|---|
 | Panel sizes, panel and sidebar visibility, window size | The app's browser storage (per user) |
-| `mcp-PORT.json` | The settings folder (private to you), rewritten each time the app starts; PORT is the AI server port of that copy |
-| `ssh-claude-prompt.txt` | The system temp folder, rewritten each time the app starts |
+| `mcp-PORT.json` | The settings folder (private to you), rewritten each time the app starts; PORT is the AI server port of that copy. A terminal a web user starts gets its own `mcp-PORT-ID.json`, deleted when it closes |
+| `prompt.md` | The settings folder, unless you chose another file: Claude's instructions, created once and never overwritten (see [Claude's instructions](#claudes-instructions-the-prompt-file)) |
 
 On first run with config files, any sessions saved by earlier versions in the browser storage are copied into `config.json` once.
 
@@ -1184,7 +1193,7 @@ Read these before using it on real equipment.
 - **Old SSH algorithms are allowed as a last resort.** Older switches that only offer `diffie-hellman-group14-sha1` (or `group1-sha1`), AES-CBC ciphers or `hmac-sha1` would fail with "No common Kex algorithm". The app lists these after the modern ones, so a current device still negotiates the strong choices and only an old device falls back. It applies to every host. Devices that only speak 3DES or `ssh-dss` still will not connect.
 - **SSH host keys are checked, by default.** The first time you connect to a device, the app saves its key's fingerprint in `known_hosts.json` (next to `config.json`). Every later connection must present the same key, or it is refused before any password is sent. If a device was replaced or reset, the app shows the old and new fingerprints and asks before it forgets the old key. The very first connection to a device is trusted on sight (like OpenSSH's `accept-new`), so it cannot tell a fake from the real device that one time. You can turn the check off under **Terminal shell → Check SSH host keys**, which goes back to accepting any key.
 - **A plugin is trusted code, not a sandbox.** It is a Python script that runs as you. The app keeps secrets out of everything it hands the plugin: the request carries placeholders instead of passwords, and the plugin starts with an almost empty environment (only `PATH`, the temp and home folder variables and the few others Python needs), so `VAULT_TOKEN`, cloud keys and similar variables are not passed on. It cannot stop a plugin from reading files you can read, such as a `~/.vault-token` left by the `vault` command. Read a plugin's code before you approve it, especially one the AI wrote.
-- **The local AI server requires a token**, but any program that can read your user's files or environment can get it (it is in the generated MCP config in your temp folder). It listens on your own machine only.
+- **The local AI server requires a token**, but any program that can read your user's files or environment can get it (it is in the generated MCP config in the settings folder). It listens on your own machine only.
 - **A confirmation shows you what it was asked to run, not what it will do.** A command you confirm runs on the device with your login. The AI cannot send anything the policy does not allow or you did not confirm, but it can ask for something harmful, so read the box.
 - **A policy is a guardrail, not a wall.** It matches the text of a line. A device's own abbreviations (`conf t`, `sh run`, `rel`) are different text, so a list of things to block can be walked around; prefer rules that allow what you want and a default that confirms or blocks the rest. Treat "allow everything" as access to the device.
 - **The AI sees what your devices print.** Output from `show run` and similar commands goes to the AI tool you've connected, which may send it to its provider. Check that this fits your organization's policy for configuration and PHI-adjacent data.
@@ -1196,7 +1205,7 @@ Read these before using it on real equipment.
 - **Legacy devices.** Older switches that only offer old key-exchange or cipher algorithms may fail to connect. This has not been tested against real switches.
 - **Prompt detection is a heuristic.** A command is "finished" when the last line ends in `#`, `>`, `$` or `%` and output has paused (or after silence, or the time limit). For read-only commands (`show`, `display`, `ping`) the silence limit is 3 seconds, so a read-only command that stays silent that long can return early. A command that changes something (such as `copy run start` or `write memory`) waits for the prompt instead, up to 30 seconds of silence and at least a minute in total, so the next line of a set is not typed while the device is still busy. An unusual prompt that does not end in one of those characters makes such a command wait for the full 30 seconds of silence.
 - **Output over 4 MB** from a single command is truncated.
-- **The AI server port is fixed at 8765.** Only one copy of the app can run at a time.
+- **The AI server tries port 8765 first.** If it is taken (by a second copy of the app, say), it uses the next free one up to 8784, then any free port. The app's own terminals are told the port it got; a terminal elsewhere must set `SSH_CLAUDE_PORT` to reach a copy not on 8765.
 - **Only Windows has been tested.** Serial consoles have **not been tried on real hardware at all**. The session logic is tested against a simulated device, but opening a real port, a real break, and your adapter's driver are untested.
 
 ---
@@ -1220,7 +1229,7 @@ Read these before using it on real equipment.
 | **"Cannot open /dev/ttyUSB0… permission"** (Linux) | Add yourself to the `dialout` group (or `uucp` on some distributions), then sign out and in again. |
 | **Garbled text on a console** | The baud rate is wrong. Try 9600 first, then 115200. Check data bits, parity and stop bits too. |
 | **A console shows nothing** | Press Enter in the tab; many devices only show a prompt once they see a keystroke. Check the cable type and flow control (try None). |
-| **Backspace misbehaves on a console** | Some devices expect a different erase character than the one the terminal sends. This isn't adjustable yet. |
+| **Backspace misbehaves on a console** | Some devices expect a different erase character than the one the terminal sends. Set **Backspace sends** to Ctrl+H in the session's options. |
 
 ---
 
@@ -1320,7 +1329,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 
 ### Version
 
-The version is **0.4.30** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
+The version is **0.4.31** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
 
 ### Installers for each platform
 
@@ -1343,13 +1352,13 @@ npm run bundle     # builds the app and makes the installers for this computer
 - **`sshctl` is not on your PATH after installing.** Run it from the app's own terminals, or add the install folder to PATH. It stays a separate program on purpose: the Windows app is a GUI program, and a GUI program cannot reliably send its output to a pipe or file the way `sshctl send "show run" > run.txt` needs.
 - **Only the Windows installers have been built and checked.** The macOS and Linux ones have never been run; expect to fix build problems on the first try. Also, I confirmed the Windows installers are produced, but have not installed one to confirm `sshctl.exe` lands beside the app.
 - **Unsigned.** See the warning below about code signing.
-- **Building all platforms on GitHub.** `.github/workflows/release.yml` builds Windows and macOS (Apple Silicon only) on their own runners (Linux is not built), after a Windows test job. A push to `main` also runs it, to keep the build cache warm for tag builds. A pull request or a manual run (Actions tab → Build and release → Run workflow) builds and keeps the installers as run artifacts for 7 days. Pushing a tag such as `git tag v0.3.0 && git push origin v0.3.0` also creates a **draft** GitHub release with every installer and a standalone `sshctl` per platform; review it and publish it yourself. Keep the tag the same as the version (see [Version](#version)).
+- **Building all platforms on GitHub.** `.github/workflows/release.yml` builds Windows and macOS (Apple Silicon only) on their own runners (Linux is not built), beside a Windows test job (the Rust tests and `node scripts/test-*.mjs`) that the release waits for. Its jobs get a read-only token; only the release job may write, to make the draft release. A push to `main` also runs it, to keep the build cache warm for tag builds. A pull request or a manual run (Actions tab → Build and release → Run workflow) builds and keeps the installers as run artifacts for 7 days. Pushing a tag such as `git tag v0.3.0 && git push origin v0.3.0` also creates a **draft** GitHub release with every installer and a standalone `sshctl` per platform; review it and publish it yourself. Keep the tag the same as the version (see [Version](#version)).
 
 Before you give it to other people, know that:
 
 - **The computer needs the WebView2 runtime.** It's built into Windows 11. Older Windows 10 machines may need it installed, and a machine on an isolated network can't download it.
 - **Unsigned programs raise warnings.** Windows SmartScreen and macOS Gatekeeper flag programs without a code-signing certificate, and some organizations block them outright.
-- **There's no installer yet.** Tauri can produce a Windows installer, a Linux AppImage, and a macOS `.dmg`, but none have been tried, and only the Windows release build has been run.
+- **The installers are barely tried.** `npm run bundle` and the release workflow make them (see above), but no installer has been installed and tried yet, and only the Windows release build has been run.
 
 ### Tests
 
@@ -1358,10 +1367,15 @@ cd src-tauri
 cargo test --bin smart-ssh-console          # the Rust tests
 cd ..
 node scripts/test-netbox-sync.mjs    # the NetBox sync logic
-node scripts/test-session-tools.mjs  # applying one login to many sessions
+node scripts/test-session-tools.mjs  # applying one login to many sessions, folders, imports
+node scripts/test-app-control.mjs    # what the AI may ask the app to do
+node scripts/test-modal.mjs          # dialogs, and dialogs opened from dialogs
+node scripts/test-output-tap.mjs     # stripping and coloring device output
 ```
 
-There are **246 Rust tests** (the vault's cryptography, shell handling, the policy engine, pager and prompt detection, output capture, serial consoles, the NetBox client, plugins and secrets, the web interface and its roles, remote servers, the command line), plus the Node tests: **34** of the NetBox sync logic, **21** of the bulk login tools and folders, **26** of the AI app-control rules, and **5** of the dialogs (`node scripts/test-*.mjs`). The console tests run the real session code against a **simulated router**. The NetBox client tests run against a small **fake NetBox server**.
+Two more need a running app and are not run in CI: `node scripts/smoke-ui.mjs` clicks through the real window of a Windows release build, or the program you name (close any running copy first; it uses a throwaway settings folder, so your own sessions and vault are not touched), and `scripts/smoke-web.py` checks the web interface of a running server over HTTPS (`SMOKE_PORT`, `SMOKE_USER`, `SMOKE_PW`; use a throwaway admin and settings folder).
+
+There are **246 Rust tests** in the app (one of them, a live capture, needs Npcap or libpcap and runs only with `--ignored`; CI runs `cargo test --bins`, which also runs `sshctl`'s one test) (the vault's cryptography, shell handling, the policy engine, pager and prompt detection, output capture, serial consoles, the NetBox client, plugins and secrets, the web interface and its roles, remote servers, the command line), plus the Node tests: **34** of the NetBox sync logic, **21** of the bulk login tools and folders, **26** of the AI app-control rules, **5** of the dialogs, and **4** of how device output is stripped and colored (`node scripts/test-*.mjs`). The console tests run the real session code against a **simulated router**. The NetBox client tests run against a small **fake NetBox server**.
 
 ### How it fits together
 
@@ -1399,13 +1413,15 @@ There are **246 Rust tests** (the vault's cryptography, shell handling, the poli
 | `src-tauri/src/shell.rs` | Default shell per OS and how to run a command in each kind of shell |
 | `src-tauri/src/bin/sshctl.rs` | The command-line tool |
 | `src-tauri/examples/ssh_cli.rs` | End-to-end check of SSH, pager and paging fallback against a test server |
-| `ui/index.html` | The whole interface: markup, styles and script in one file |
+| `ui/index.html` | The page, and the order in which it loads the interface's scripts (`ui/*.js`, sharing one scope) and styles (`ui/app.css`) |
 | `ui/netbox-sync.js` | The NetBox sync rules: filters, templates, overrides, and the comparison with saved sessions. Plain functions, tested in Node. |
 | `scripts/test-netbox-sync.mjs` | Tests for `ui/netbox-sync.js` |
 | `ui/session-tools.js` | Bulk login changes: which sessions a login applies to, and keeping usernames in step. Plain functions, tested in Node. |
 | `scripts/test-session-tools.mjs` | Tests for `ui/session-tools.js` |
+| `ui/app-control.js` | What the AI may ask the app to do, and the text of the approval prompts. Plain functions, tested in Node (`scripts/test-app-control.mjs`). |
+| `scripts/test-modal.mjs`, `scripts/test-output-tap.mjs` | Tests for the dialogs in `ui/core.js` and the output stripping in `ui/macros.js` |
+| `scripts/smoke-ui.mjs`, `scripts/smoke-web.py` | Checks against a running app: the real window, and the web interface |
 | `scripts/vendor.mjs` | Copies the xterm.js files next to the page, so there is no bundler |
-| `PLAN.md` | An early build plan, now out of date |
 
 ### Main dependencies
 
@@ -1447,12 +1463,12 @@ cargo run --example ssh_cli -- 127.0.0.1 2222 <user> <path-to-client_key>
 - **Terminals:** Xmodem, Ymodem and Zmodem file transfer on serial, custom key mappings, remote and dynamic port forwards, X11 forwarding, SFTP of whole folders, and SCP
 - **Connections:** proxy logins (user and password), and flow control when importing SecureCRT serial sessions
 - **NetBox extras:** automatic periodic sync, and running a sync from the command line
-- **Serial extras:** logging a console to a file, signing in automatically at the login prompt, DTR/RTS control, and choosing what the Backspace key sends
+- **Serial extras:** DTR/RTS control
 - **A discovery file** so `sshctl` works from a terminal that was not started by the app (today it needs `SSH_CLAUDE_TOKEN`)
 - **`sshctl` improvements:** output without the echoed command and prompt, `--timeout`, a command file as input, running one command on several devices, a PowerShell module with tab completion, and an `attach` mode
 - **Split terminals** in the terminal panel (the SSH tabs do split)
 - **Scripting:** loops, variables and branches in scripts, and running scripts from the command line or without a window
-- **Testing on macOS and Linux**, and an installer
+- **Testing on macOS and Linux**, and their installers
 - **Locking the vault when the computer sleeps**
 
 ---

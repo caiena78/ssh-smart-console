@@ -1,4 +1,4 @@
-# End-to-end check of the web interface over HTTPS against a RUNNING server (desktop app or `ssh-claude --headless`).
+# End-to-end check of the web interface over HTTPS against a RUNNING server (desktop app or `smart-ssh-console --headless`).
 # Signs in, fetches the UI files, calls real commands, checks that closed commands stay closed, and tries the WebSocket.
 #   SMOKE_PORT=8443 SMOKE_USER=<an admin> SMOKE_PW=<its password> python scripts/smoke-web.py
 # Use a throwaway admin and a throwaway settings folder (SSH_CLAUDE_CONFIG_DIR) so nothing of yours is touched.
@@ -45,8 +45,11 @@ st, raw, _ = req("POST", "/api/login", body={"user": USER, "password": "wrong wr
 check(st == 401, "wrong password refused", st)
 st, raw, r = req("POST", "/api/login", body={"user": USER, "password": PW})
 check(st == 200 and json.loads(raw)["role"] == "admin", "sign-in works", st)
-cookie = re.match(r"sshc_sid=([0-9a-f]+)", r.getheader("set-cookie") or "").group(1)
-flags = r.getheader("set-cookie")
+flags = r.getheader("set-cookie") or ""
+m = re.match(r"sshc_sid=([0-9a-f]+)", flags)
+if not m:
+    sys.exit("FAIL sign-in gave no session cookie: check SMOKE_USER and SMOKE_PW")
+cookie = m.group(1)
 check("HttpOnly" in flags and "Secure" in flags and "SameSite=Strict" in flags, "cookie is HttpOnly, Secure, SameSite=Strict")
 
 # the real UI, served from the app's embedded files
@@ -105,7 +108,10 @@ s.sendall((f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nOrigin: https://127.0
            f"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nCookie: sshc_sid={cookie}\r\n\r\n").encode())
 buf = b""
 while b"\r\n\r\n" not in buf:
-    buf += s.recv(4096)
+    d = s.recv(4096)
+    if not d:  # the server closed the connection: stop waiting and let the check below fail
+        break
+    buf += d
 check(buf.startswith(b"HTTP/1.1 101"), "WebSocket upgrade accepted with the cookie", buf[:40])
 s.close()
 s = socket.create_connection(("127.0.0.1", PORT), timeout=10)

@@ -141,7 +141,7 @@
       return [
         ["copy", "Copy", "", () => quiet(navigator.clipboard.writeText(s.term.getSelection())), "Ctrl+Shift+C", !sel],
         ["paste", "Paste", "", paste(t => t), "Ctrl+Shift+V", noWrite],
-        ["", "Copy and Paste", "", async () => { await navigator.clipboard.writeText(s.term.getSelection()); paste(t => t)(); }, "", !sel || noWrite],
+        ["", "Copy and Paste", "", async () => { try { await navigator.clipboard.writeText(s.term.getSelection()); } catch (e) { toast(String(e), "error"); return; } paste(t => t)(); }, "", !sel || noWrite],
         ["", "Paste as Quotation", "Each line starts with >", paste(t => t.replace(/^/gm, "> ")), "", noWrite],
         ["", "Select All", "", () => s.term.selectAll(), "", none],
         ["search", "Find...", "", () => findBar(s.el, s.term, s.search), "Ctrl+Shift+F", none],
