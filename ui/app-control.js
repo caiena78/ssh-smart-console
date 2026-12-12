@@ -26,7 +26,7 @@
     if (typeof v !== "string" && typeof v !== "number") fail(`${what} must be text.`);
     const s = String(v).trim();
     if (s.length > MAX_TEXT) fail(`${what} is too long.`);
-    if (/[\u0000-\u001f\u007f]/.test(s)) fail(`${what} may not contain control characters.`);
+    if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029\p{Cf}]/u.test(s)) fail(`${what} may not contain control characters.`); // nor invisible or bidi ones: the prompt could not show them
     return s;
   }
 
@@ -79,9 +79,12 @@
       }
 
       case "open": {
-        const s = find(sessions, args);
-        return { kind: "change", title: "Open a session", lines: [`Connect to ${s.name}`, where(s) + (s.credential ? " using its saved login" : "")],
-          commit: async e => e.openSession(s) };
+        const s = find(sessions, args), shown = where(s), cred = s.credential;
+        return { kind: "change", title: "Open a session", lines: [`Connect to ${s.name}`, shown + (s.credential ? " using its saved login" : "")],
+          commit: async e => { // an edit approved while this waited in the queue must not send the saved login to a host the prompt did not show
+            if (!e.sessions().includes(s) || where(s) !== shown || s.credential !== cred) fail("That session was changed or deleted while waiting. Ask again.");
+            return e.openSession(s);
+          } };
       }
 
       case "close": {
@@ -133,7 +136,7 @@
         const nm = text(args.credential, "credential", { required: true }).toLowerCase();
         const cred = nm === "none" ? { id: "", name: "none", username: "" } : creds.find(c => String(c.name).toLowerCase() === nm);
         if (!cred) fail(`No saved login is named ${JSON.stringify(args.credential)}. Saved logins: ${creds.map(c => c.name).join(", ") || "(none)"}.`);
-        const sc = String(args.scope ?? "").trim(), i = sc.indexOf(":");
+        const sc = text(args.scope, "scope"), i = sc.indexOf(":");
         const kind = i < 0 ? sc : sc.slice(0, i), value = i < 0 ? "" : sc.slice(i + 1);
         if (!["all", "netbox", "folder", "text"].includes(kind)) fail('scope must be "all", "netbox", "folder:<path>" or "text:<match>".');
         if ((kind === "folder" || kind === "text") && !value.trim()) fail(`scope "${kind}" needs a value after the colon.`);
@@ -146,6 +149,7 @@
         if (p.netbox) lines.push(`${p.netbox} are managed by the NetBox sync, which can set their login back.`);
         return { kind: "change", title: "Apply a saved login to many sessions", lines, commit: async e => {
           const p2 = env.tools.planLogin(e.sessions(), o); // recheck: sessions may have changed while the user decided
+          if (p2.change.length !== p.change.length) fail("The sessions changed while waiting, so this would now change a different number of them. Nothing was changed; ask again.");
           e.snapshot("login", p2.change.length);
           env.tools.applyLogin(e.sessions(), p2, o, cred.username);
           e.changed();
@@ -169,6 +173,8 @@
         return { kind: "change", title: "Sync sessions from NetBox", danger: remove && p.remove.length > 0, lines, commit: async e => {
           const p2 = (await e.netbox(false)).plan; // re-plan on the sessions as they are now, from the records already fetched
           if (p2.duplicates.length) fail("Several sessions would now share a name, so nothing was changed.");
+          if (p2.add.length !== p.add.length || p2.update.length !== p.update.length || (remove && p2.remove.length !== p.remove.length))
+            fail("The sessions changed while waiting, so the sync would now differ from what was approved. Nothing was changed; ask again.");
           e.snapshot("netbox", p2.add.length + p2.update.length + (remove ? p2.remove.length : 0));
           e.setSessions(env.netboxApply(p2, e.sessions(), remove)); e.changed();
           return `NetBox sync: added ${p2.add.length}, updated ${p2.update.length}${remove ? `, removed ${p2.remove.length}` : ""}.`;
@@ -181,7 +187,8 @@
         const text = list.join("\n").replace(/\r\n?/g, "\n");
         if (!text.trim()) fail("commands is empty.");
         if (text.length > MAX_PROPOSAL) fail("That is too much text for one box (limit " + MAX_PROPOSAL + " characters).");
-        if (/\u0000/.test(text)) fail("commands may not contain NUL characters.");
+        // the box cannot show these, and Copy hands them on with no policy check
+        if (/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029\p{Cf}]/u.test(text)) fail("commands may not contain control or invisible characters (a tab and line breaks are fine).");
         const tabs = env.open();
         let target = { id: null, name: "" };
         if (args.session != null && args.session !== "") {
@@ -303,7 +310,11 @@
         for (const l of gone.slice(0, 8)) lines.push("− " + clip(l));
         if (gone.length > 8) lines.push(`− …and ${gone.length - 8} more removed lines`);
         lines.push("The old text is kept as a .bak file. It takes effect the next time Claude is started.");
-        return { kind: "change", title: "Change Claude's instructions", lines, commit: async e => { await e.setPrompt(args.text); return "Instructions updated. The old text was kept as a .bak file."; } };
+        // the whole new text is shown as well: the summary above skips reordered and repeated lines
+        return { kind: "change", title: "Change Claude's instructions", lines, code: [{ name: "The new instructions, in full", text: args.text }], commit: async e => {
+          if ((await e.prompt()).text !== old.text) fail("The instructions were changed while waiting, so the change shown is out of date. Nothing was changed; ask again.");
+          await e.setPrompt(args.text); return "Instructions updated. The old text was kept as a .bak file.";
+        } };
       }
 
       case "settings_set": {

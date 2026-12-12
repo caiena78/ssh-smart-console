@@ -48,9 +48,11 @@
   }
 
   async function approve(id, p, t0) {
+    // the desktop and an admin's browser can both show this prompt: only the window that answers first may change anything or reply
+    const claim = () => invoke("app_claim", { id }).catch(() => false);
     while (!$("modal").hidden && Date.now() - t0 < STALE_MS) await sleep(250); // wait for the user's own dialog to close first
     const left = Math.min(APPROVE_MS, t0 + STALE_MS - Date.now());
-    if (left < 10000) return appReply(id, false, "The user did not respond in time, so nothing was changed.");
+    if (left < 10000) return (await claim()) && appReply(id, false, "The user did not respond in time, so nothing was changed.");
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); }, left);
     const shown = modal({
@@ -69,6 +71,7 @@
     $("modal").querySelector(".actions button")?.focus(); // Deny, so a reflex Enter cannot approve
     const ok = await shown;
     clearTimeout(timer);
+    if (!(await claim())) { if (ok === true) toast("This AI request was already answered in another window, or it expired. Nothing was changed here.", "info"); return; }
     if (ok !== true) return appReply(id, false, timedOut ? "The user did not respond in time, so nothing was changed." : "The user denied this change. Do not ask again unless the user says so.");
     try { const msg = await p.commit(appEnv()); toast("AI: " + msg, "ok"); appReply(id, true, msg); }
     catch (err) { toast("AI request failed: " + (err.message || err), "error"); appReply(id, false, String(err.message || err)); }

@@ -107,6 +107,39 @@ await test("an edit or delete is refused if the session vanished while the user 
   await rejects(del.commit(env), /already deleted/);
 });
 
+await test("what was approved is what is done: a change made while a prompt waited in the queue refuses the commit", async () => {
+  // an approved edit of the host ahead in the queue must not send the saved login to a host the open prompt did not show
+  const env = mkEnv([ssh("a", { credential: "c1" })]);
+  const open = await AC.plan("open", { name: "a" }, env);
+  await (await AC.plan("edit", { name: "a", set: { host: "6.6.6.6" } }, env)).commit(env);
+  await rejects(open.commit(env), /changed or deleted while waiting/);
+  assert.deepEqual(env.log.filter(l => l.startsWith("open")), [], "nothing was opened");
+  // apply_login: a different number of sessions than the prompt said
+  const env2 = mkEnv([ssh("a"), ssh("b")]);
+  const login = await AC.plan("apply_login", { credential: "netadmin", scope: "all" }, env2);
+  env2.list.push(ssh("c"));
+  await rejects(login.commit(env2), /different number/);
+  assert.deepEqual(env2.list.map(s => s.credential), ["", "", ""]);
+  // prompt_set: the file was changed meanwhile, so the diff shown is out of date; and the whole new text is shown
+  let now = "one\ntwo";
+  const env3 = mkEnv([], { prompt: async () => ({ path: "p.md", text: now }), setPrompt: async t => { now = t; } });
+  const ps = await AC.plan("prompt_set", { text: "one\ntwo\nthree" }, env3);
+  assert.deepEqual(ps.code, [{ name: "The new instructions, in full", text: "one\ntwo\nthree" }]);
+  now = "one\ntwo\nuser's own line";
+  await rejects(ps.commit(env3), /changed while waiting/);
+  assert.equal(now, "one\ntwo\nuser's own line");
+});
+
+await test("text the prompt or the box cannot show is refused: control, C1, bidi and zero-width characters", async () => {
+  const env = mkEnv([ssh("a")], { open: () => OPEN, activeTab: () => OPEN[0], propose: async () => "shown" });
+  for (const bad of ["evil\u202e.com", "x\u200by", "x\u0085y", "x\u2028y"])
+    await rejects(AC.plan("edit", { name: "a", set: { host: bad } }, env), /control characters/, JSON.stringify(bad));
+  for (const bad of ["show run\u001b[2K", "conf t\u202e", "reload\u200b", "a\u000bb", "a\u2029b"])
+    await rejects(AC.plan("propose_commands", { commands: bad }, env), /commands may not contain/, JSON.stringify(bad));
+  assert.equal((await AC.plan("propose_commands", { commands: "interface x\n\tdescription y\r\nend" }, env)).kind, "ask", "tabs and line breaks are fine");
+  await rejects(AC.plan("apply_login", { credential: "netadmin", scope: "text:\u202ex" }, env), /control characters/);
+});
+
 await test("opening and closing go through the page, after the plan", async () => {
   const env = mkEnv([ssh("a")], { open: () => OPEN });
   const o = await AC.plan("open", { name: "a" }, env);

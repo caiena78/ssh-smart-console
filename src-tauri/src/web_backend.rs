@@ -96,6 +96,7 @@ pub async fn web_dispatch(app: tauri::AppHandle, cmd: &str, a: Value, role: web:
         "policy_preset" => policy_preset(arg!(a, "name")),
         "set_app_control" => { set_app_control(st, arg!(a, "on")); Ok(Value::Null) }
         "app_reply" => { app_reply(st, arg!(a, "id"), arg!(a, "ok"), arg!(a, "value")); Ok(Value::Null) }
+        "app_claim" => jv(app_claim(st, arg!(a, "id"))),
         "config_load" => config_load(app.clone()),
         "config_save" => jv(config_save(app.clone(), arg!(a, "config"))?),
         "vault_status" => vault_status(app.clone(), st),

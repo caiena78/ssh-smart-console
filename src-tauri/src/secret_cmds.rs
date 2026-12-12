@@ -60,19 +60,27 @@ pub fn hc_status(st: State<App>) -> Value {
     hc_state(&st)
 }
 
+/// Keep the new sign-in; the one it replaces is revoked, as Sign out would (unless it is the same token).
+fn signed_in(hc: &Mutex<Option<hashicorp::HcSession>>, s: hashicorp::HcSession) {
+    let old = hc.lock().unwrap().replace(s.clone());
+    if let Some(o) = old.filter(|o| !o.same_token(&s)) {
+        hashicorp::revoke(&o);
+    }
+}
+
 /// Sign in with the vault CLI (OIDC) in a private browser window. Waits for the user to finish.
 #[tauri::command]
 pub async fn hc_login(st: State<'_, App>, addr: String, namespace: String, mount: String, role: String, browser: String) -> Result<Value, String> {
-    let s = tauri::async_runtime::spawn_blocking(move || hashicorp::login(&addr, &namespace, &mount, &role, &browser)).await.map_err(|e| e.to_string())??;
-    *st.hc.lock().unwrap() = Some(s);
+    let hc = st.hc.clone();
+    tauri::async_runtime::spawn_blocking(move || hashicorp::login(&addr, &namespace, &mount, &role, &browser).map(|s| signed_in(&hc, s))).await.map_err(|e| e.to_string())??;
     Ok(hc_state(&st))
 }
 
 /// Use the login the user made with `vault login` in a terminal.
 #[tauri::command]
 pub async fn hc_use_cli(st: State<'_, App>, addr: String, namespace: String) -> Result<Value, String> {
-    let s = tauri::async_runtime::spawn_blocking(move || hashicorp::use_cli_login(&addr, &namespace)).await.map_err(|e| e.to_string())??;
-    *st.hc.lock().unwrap() = Some(s);
+    let hc = st.hc.clone();
+    tauri::async_runtime::spawn_blocking(move || hashicorp::use_cli_login(&addr, &namespace).map(|s| signed_in(&hc, s))).await.map_err(|e| e.to_string())??;
     Ok(hc_state(&st))
 }
 

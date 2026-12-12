@@ -1,6 +1,6 @@
 [package]
 name = "smart-ssh-console"
-version = "0.4.26"
+version = "0.4.27"
 repository = "https://github.com/caiena78/ssh-smart-console"
 edition = "2021"
 license = "MIT"
@@ -39,7 +39,7 @@ serialport = { version = "4", default-features = false }
 ureq = { version = "2", default-features = false, features = ["json", "native-tls", "tls"] } # "tls" = rustls, used only to pin a remote server's certificate
 native-tls = "0.2"
 # vault: audited RustCrypto implementations, no home-grown crypto
-argon2 = "0.5"
+argon2 = { version = "0.5", features = ["zeroize"] } # wipes its working memory (derived from the password) when done
 chacha20poly1305 = "0.10"
 zeroize = { version = "1", features = ["derive"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

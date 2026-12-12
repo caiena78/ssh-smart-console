@@ -11,7 +11,7 @@
       return { text: r.text, sources: r.sources };
     } catch (e) { return { error: String(e) }; }
   }
-  const sourceNote = sources => "Secrets filled in from " + sources.map(s => s.from === "typed" ? "what you typed in the form" : `${s.path} (${s.from === "local" ? "the local copy, " + (s.synced === "manual" ? "typed in" : "copied " + s.synced) : "HashiCorp Vault"})`).join("; ") + ".";
+  const sourceNote = sources => "Secrets filled in from " + sources.map(s => s.from === "typed" ? "what you typed in the form" : `${s.path} (${s.from === "local" ? "the local copy, " + (s.synced === "manual" ? "typed in" : "copied " + s.synced) : s.from === "hashicorp" ? "HashiCorp Vault" : "the " + s.from + " provider"})`).join("; ") + ".";
 
   async function hcWindow() {
     const def = await invoke("hc_defaults").catch(() => ({})), c = hcCfg();

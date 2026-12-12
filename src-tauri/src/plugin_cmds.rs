@@ -25,6 +25,8 @@ pub async fn plugin_run(app: tauri::AppHandle, st: State<'_, App>, name: String,
     let conn = if spec.iter().any(|e| e["source"] == "netbox") {
         Some(netbox_conn(&st).map_err(|e| format!("Plugin {name} reads NetBox: {e}"))?)
     } else { None };
+    // a vault request's path can come from the arguments (which the AI picks): only the user's allowed paths are read
+    let allowed = if spec.iter().any(|e| e["source"] == "vault") { hc_from_config(&config_load(app.clone())?).0 } else { vec![] };
     let (hc, vault, kv, typed, hub) = (st.hc.clone(), st.vault.clone(), kv.unwrap_or_else(|| "secret".into()), st.typed.clone(), st.hub.clone());
     tauri::async_runtime::spawn_blocking(move || {
         // What the user typed into password fields never reaches the plugin: it gets a placeholder and the app keeps the text.
@@ -41,6 +43,9 @@ pub async fn plugin_run(app: tauri::AppHandle, st: State<'_, App>, name: String,
             (Some("netbox"), Some(c)) => netbox::fetch_entry(c, e),
             (Some("vault"), _) => {
                 let path = e["path"].as_str().unwrap_or("");
+                if !secrets::under(&allowed, path) {
+                    return Err(format!("{path} is not in the allowed paths (HashiCorp Vault settings), so it was not read."));
+                }
                 Ok(secrets::shape(&secret_doc(&hc, &vault, &kv, path)?.0, path, e, &secret_cmds::vault_secret_fields(&vault, path)))
             }
             (Some(other), _) => Err(format!("unknown source {other:?}. The ones that exist are \"netbox\" and \"vault\".")),

@@ -37,7 +37,7 @@ fn roles_are_ordered_and_unknown_commands_are_closed() {
         assert!(required_role(c).unwrap() > Role::Viewer, "{c}");
     }
     // what an operator may not do: change the app, the vault, the code that runs, the host's shell
-    for c in ["config_save", "plugin_write", "vault_reveal", "pty_start", "pty_write", "policy_set", "app_reply", "hc_login", "secret_set", "web_users_add", "log_start", "shells"] {
+    for c in ["config_save", "plugin_write", "vault_reveal", "pty_start", "pty_write", "policy_set", "app_reply", "app_claim", "hc_login", "secret_set", "web_users_add", "log_start", "shells"] {
         assert_eq!(required_role(c), Some(Role::Admin), "{c}");
     }
 }

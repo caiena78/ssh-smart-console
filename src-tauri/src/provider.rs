@@ -40,10 +40,14 @@ fn load_one(dir: &Path) -> Result<Provider, String> {
     if command.is_empty() {
         return Err("provider.json needs a \"command\" list".into());
     }
+    // the name is shown as where a secret came from: it may not pass for the built-in sources
+    if !crate::plugins::valid_name(&name) || ["hashicorp", "local", "typed"].contains(&name.to_ascii_lowercase().as_str()) {
+        return Err(format!("provider.json: {name:?} is not a usable name"));
+    }
     Ok(Provider { name, kind: Kind::Exec { dir: dir.to_path_buf(), command }, paths: list("paths") })
 }
 
-/// The providers in `<config>/providers`, in name order. A broken one is skipped (it is reported when listed by `problems`).
+/// The providers in `<config>/providers`, in name order. A broken one is skipped.
 pub fn load(config: &Path) -> Vec<Provider> {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(config.join("providers")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
     dirs.sort();
@@ -97,7 +101,8 @@ impl Provider {
         let (o, e) = (o.unwrap_or_default(), e.unwrap_or_default());
         let ok = child.wait().map(|s| s.success()).unwrap_or(false);
         if !ok {
-            return Err(format!("Provider {name} failed: {}", e.lines().next().unwrap_or("no message").trim()));
+            let first: String = e.lines().next().unwrap_or("no message").chars().filter(|c| !c.is_control()).collect();
+            return Err(format!("Provider {name} failed: {}", first.trim()));
         }
         if o.len() as u64 > MAX_OUT {
             return Err(format!("Provider {name} returned more than {MAX_OUT} bytes."));
@@ -145,6 +150,9 @@ mod tests {
         let chain = [hashicorp(None, "secret"), load(&dir).remove(0)];
         assert_eq!(read_any(&chain, "team/x").unwrap().unwrap().1, "echo"); // signed out: falls through to the helper
         assert!(read_any(&chain[..1], "team/x").unwrap().unwrap_err().contains("not signed in"));
+        // a helper may not call itself one of the built-in sources (the review box would say "the local copy")
+        std::fs::write(prov.join("provider.json"), format!(r#"{{"name":"Local","command":{cmd}}}"#)).unwrap();
+        assert!(load(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

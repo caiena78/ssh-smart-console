@@ -358,7 +358,9 @@ Files are plain names in that one folder (no sub-folders). A file the device wri
             if after.is_empty() {
                 return Err("The user cleared the commands, so nothing was sent.".into());
             }
-            // what the user typed in the box is checked again: a block is a block, whoever edits
+            // what the user typed in the box is checked again: a block is a block, whoever edits. Against the policy as it is now: the box
+            // can stay open for minutes, and the user may have tightened it meanwhile.
+            let engine = self.policy();
             let again = engine.evaluate_set(&after, Source::Ai);
             if again.action == Action::Block {
                 return Err(self.blocked(&engine, &again, &name));
@@ -395,12 +397,15 @@ Files are plain names in that one folder (no sub-folders). A file the device wri
         let reasons: Vec<Value> = verdict.items.iter().filter(|i| i.verdict.action == Action::Confirm)
             .map(|i| json!({"line": i.line, "why": engine.describe(&i.verdict), "rule": i.verdict.rule})).collect();
         let reply = self.bridge.ask("review_command", json!({"session": all_names.join(", "), "sessions": all_names, "command": joined, "count": cmds.len(), "skipped": skipped, "reasons": reasons}), Duration::from_secs(200)).await;
-        let chosen: Vec<String> = reply.as_ref().ok().and_then(|v| v["sessions"].as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+        // the box has ticks only for more than one session; for one it sends no list, and the user's Send is for that one
+        let chosen: Vec<String> = reply.as_ref().ok().and_then(|v| v["sessions"].as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_else(|| if all_names.len() == 1 { all_names.clone() } else { vec![] });
         let (text, edited) = review_outcome(reply, &joined)?;
         let (after, _) = clean_batch(&text);
         if after.is_empty() {
             return Err("The user cleared the commands, so nothing was sent.".into());
         }
+        let engine = self.policy(); // as it is now, after the box (see run_batch_inner)
         let again = engine.evaluate_set(&after, Source::Ai);
         if again.action == Action::Block {
             return Err(self.scrub(self.blocked(&engine, &again, &all_names.join(", "))));
@@ -999,6 +1004,29 @@ mod tests {
             assert_eq!(h.resolve(None).unwrap().1, (String::new(), "terminal no length".to_string()));
             assert_eq!(h.targets(&["all".into()]).unwrap()[0].1, (String::new(), "terminal no length".to_string()));
         });
+    }
+
+    #[tokio::test]
+    async fn the_box_decides_for_one_named_session_and_an_edit_meets_the_policy_as_it_is_now() {
+        let h = Arc::new(Hub::new("t".into()));
+        open_as(&h, Viewer::desktop(), "core");
+        let b = h.clone();
+        h.bridge.set_emitter(move |id, _, args| {
+            let (b, cmd) = (b.clone(), args["command"].as_str().unwrap_or("").to_string());
+            tokio::spawn(async move {
+                if cmd == "conf t" { // while the box is open the user blocks reload, then types it into the box
+                    let rule = policy::Rule { id: "no-reload".into(), enabled: true, action: Action::Block, kind: policy::Kind::Regex, pattern: "^reload".into(), source: policy::Applies::Any, note: String::new() };
+                    b.set_policy(policy::Policy { rules: vec![rule], default: Action::Confirm, default_note: String::new(), rev: 1 }.compile().unwrap());
+                    b.bridge.reply(id, true, json!({"send": true, "text": "reload"}));
+                } else {
+                    b.bridge.reply(id, true, json!({"send": true, "text": cmd})); // one session: the box sends no list of ticks
+                }
+            });
+        });
+        let out = scope::VIEWER.scope(Viewer::desktop(), h.run_many(vec!["core".into()], vec!["show version".into()], 200)).await.unwrap();
+        assert!(out.contains("[Sent to 1 of 1"), "{out}");
+        let e = scope::VIEWER.scope(Viewer::desktop(), h.run_batch(Some("core"), vec!["conf t".into()], 200)).await.unwrap_err();
+        assert!(e.contains("Blocked") && e.contains("reload"), "{e}");
     }
 
     #[test]

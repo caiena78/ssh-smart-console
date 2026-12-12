@@ -56,7 +56,8 @@ pub fn policy_set(app: tauri::AppHandle, st: State<App>, policy: Value) -> Resul
 #[tauri::command]
 pub fn policy_test(st: State<App>, text: String, source: String, policy: Option<Value>) -> Result<Value, String> {
     let source = policy::Source::parse(&source).ok_or("The source is ai or plugin.")?;
-    let lines: Vec<String> = text.replace('\r', "\n").split('\n').map(|l| l.trim().to_string()).collect();
+    // not trimmed: a paste sends the text as it is, so a control character at the end of a line must reach the rules
+    let lines: Vec<String> = text.replace('\r', "\n").split('\n').map(String::from).collect();
     // a draft being edited can be tried before it is saved
     let engine = match policy {
         Some(v) if v.is_object() => Arc::new(serde_json::from_value::<policy::Policy>(v).map_err(|e| format!("That is not a policy: {e}"))?.compile()?),

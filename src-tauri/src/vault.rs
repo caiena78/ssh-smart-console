@@ -4,7 +4,7 @@
 //   data key   = 32 random bytes                  stored only encrypted ("wrapped") under the master key
 //   content    = XChaCha20-Poly1305(data key)     the credentials and the NetBox entry, fresh nonce on every save
 //
-// Changing the password re-wraps the data key and leaves the content alone. Every header field is bound into the
+// Changing the password makes a new data key and re-encrypts the content under it. Every header field is bound into the
 // authentication tag, so editing the file in any way makes it fail to open instead of opening wrongly.
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -167,6 +167,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp); // a leftover temp file keeps its old permissions; the mode below applies only to a new one
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -218,7 +219,7 @@ pub fn unlock(path: &Path, password: &str) -> Result<Unlocked, String> {
     Ok(Unlocked { path: path.to_path_buf(), kdf: f.kdf, wrap: f.wrap, bio: f.bio, data_key, content })
 }
 
-fn bio_aad() -> Vec<u8> { // not tied to the password's salt, so changing the password leaves the biometric unlock working
+fn bio_aad() -> Vec<u8> { // not tied to the password's salt (kept as it was, so existing files open; a password change turns bio off anyway)
     format!("ssh-claude-vault|{VERSION}|bio").into_bytes()
 }
 
@@ -261,13 +262,20 @@ impl Unlocked {
         self.save()
     }
 
-    /// New password and new salt; the data key (and so the content's encryption) is unchanged.
+    /// New password, new salt and a new data key, so the old password with an old copy of the file (a synced folder's history, a
+    /// backup) cannot open anything saved from now on. The biometric copy seals the old data key and cannot be resealed without
+    /// asking the person, so it is turned off. If the file cannot be written, nothing changes.
     pub fn change_password(&mut self, new_password: &str) -> Result<(), String> {
         let kdf = Kdf { salt: new_salt(), ..self.kdf.clone() };
         let master = derive(new_password, &kdf)?;
-        self.wrap = seal(&master, &aad(&kdf, "wrap"), &self.data_key[..])?;
-        self.kdf = kdf;
-        self.save()?;
+        let mut data_key = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut data_key[..]);
+        let wrap = seal(&master, &aad(&kdf, "wrap"), &data_key[..])?;
+        let old = (std::mem::replace(&mut self.kdf, kdf), std::mem::replace(&mut self.wrap, wrap), std::mem::replace(&mut self.data_key, data_key), self.bio.take());
+        if let Err(e) = self.save() {
+            (self.kdf, self.wrap, self.data_key, self.bio) = old; // else the next save would quietly switch to the new password
+            return Err(e);
+        }
         // save() kept the file as it was as vault.bak, and the OLD password still opens that: remove it, or the change protects nothing
         let bak = self.path.with_extension("bak");
         match std::fs::remove_file(&bak) {
@@ -390,12 +398,29 @@ mod tests {
         v.content.credentials.push(cred("a1"));
         v.save().unwrap();
         assert!(path.with_extension("bak").exists(), "saving keeps a backup, locked with the current password");
+        let old_key = *v.data_key;
         v.change_password("a brand new passphrase").unwrap();
+        assert_ne!(old_key, *v.data_key, "a new data key, so the old password and an old copy cannot open what is saved from now on");
         drop(v);
         assert!(!path.with_extension("bak").exists(), "the backup is locked with the OLD password, so it must go");
         assert!(unlock(&path, PW).is_err(), "old password must stop working");
         let v = unlock(&path, "a brand new passphrase").unwrap();
         assert_eq!(v.content.credentials[0].password, "hunter2-secret");
+    }
+
+    #[test]
+    fn a_password_change_that_cannot_be_written_changes_nothing() {
+        let path = temp("chpw-fail");
+        let mut v = create(&path, PW, FAST).unwrap();
+        v.content.credentials.push(cred("a1"));
+        v.save().unwrap();
+        std::fs::create_dir(path.with_extension("tmp")).unwrap(); // the temp file cannot be written
+        assert!(v.change_password("a brand new passphrase").is_err());
+        std::fs::remove_dir(path.with_extension("tmp")).unwrap();
+        v.save().unwrap(); // a later save must not quietly switch to the new password
+        drop(v);
+        assert!(unlock(&path, "a brand new passphrase").is_err());
+        assert_eq!(unlock(&path, PW).unwrap().content.credentials[0].id, "a1");
     }
 
     #[test]
@@ -430,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn the_biometric_key_opens_the_vault_and_survives_a_password_change() {
+    fn the_biometric_key_opens_the_vault_and_a_password_change_turns_it_off() {
         let path = temp("bio");
         let mut v = create(&path, PW, FAST).unwrap();
         v.content.credentials.push(cred("a"));
@@ -441,10 +466,11 @@ mod tests {
         assert!(has_bio(&path));
         assert_eq!(unlock_with_key(&path, &key).unwrap().content.credentials[0].id, "a");
         assert!(unlock_with_key(&path, &[8u8; 32]).is_err(), "another key must not open it");
-        v.change_password("a different password entirely").unwrap();
-        assert_eq!(unlock_with_key(&path, &key).unwrap().content.credentials[0].id, "a", "a new password leaves the biometric key working");
-        assert!(unlock(&path, "a different password entirely").is_ok());
         v.set_bio(None).unwrap();
         assert!(!has_bio(&path) && unlock_with_key(&path, &key).is_err());
+        v.set_bio(Some(&key)).unwrap();
+        v.change_password("a different password entirely").unwrap();
+        assert!(!has_bio(&path) && unlock_with_key(&path, &key).is_err(), "the biometric copy holds the old data key, so it goes");
+        assert!(unlock(&path, "a different password entirely").is_ok());
     }
 }

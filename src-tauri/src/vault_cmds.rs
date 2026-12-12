@@ -129,8 +129,8 @@ pub async fn vault_create(app: tauri::AppHandle, st: State<'_, App>, password: S
         return Err(SHORT_PASSWORD.into());
     }
     let v = vault::create(&config_dir(&app)?.join("vault.json"), &password, vault::DEFAULT_COST)?;
+    touch(&st); // before storing it, so the auto-lock cannot take it in between
     *st.vault.lock().unwrap() = Some(v);
-    touch(&st);
     Ok(())
 }
 
@@ -138,8 +138,8 @@ pub async fn vault_create(app: tauri::AppHandle, st: State<'_, App>, password: S
 pub async fn vault_unlock(app: tauri::AppHandle, st: State<'_, App>, password: String) -> Result<(), String> {
     let password = Zeroizing::new(password);
     let v = vault::unlock(&config_dir(&app)?.join("vault.json"), &password)?;
-    *st.vault.lock().unwrap() = Some(v);
     touch(&st);
+    st.vault.lock().unwrap().get_or_insert(v); // already open (another window): keep that one, this copy may predate its last save
     Ok(())
 }
 
@@ -176,8 +176,8 @@ pub fn vault_bio_disable(st: State<App>) -> Result<(), String> {
 pub async fn vault_unlock_bio(app: tauri::AppHandle, st: State<'_, App>) -> Result<(), String> {
     let key = tokio::task::spawn_blocking(biometric::fetch).await.map_err(|e| e.to_string())??;
     let v = vault::unlock_with_key(&config_dir(&app)?.join("vault.json"), &key)?;
-    *st.vault.lock().unwrap() = Some(v);
     touch(&st);
+    st.vault.lock().unwrap().get_or_insert(v); // as in vault_unlock
     Ok(())
 }
 
@@ -192,8 +192,14 @@ pub async fn vault_change_password(app: tauri::AppHandle, st: State<'_, App>, ol
     if new.chars().count() < 10 {
         return Err(SHORT_PASSWORD.into());
     }
-    vault::unlock(&config_dir(&app)?.join("vault.json"), &old).map_err(|_| "The current password is wrong.".to_string())?;
-    with_vault(&st, |v| v.change_password(&new))
+    let path = config_dir(&app)?.join("vault.json");
+    vault::unlock(&path, &old).map_err(|_| "The current password is wrong.".to_string())?;
+    let had_bio = vault::has_bio(&path);
+    with_vault(&st, |v| v.change_password(&new))?;
+    if had_bio {
+        biometric::forget(); // change_password turned the biometric copy off; drop the OS key too
+    }
+    Ok(())
 }
 
 /// The UI only ever sees names and usernames, never a password.
@@ -229,8 +235,8 @@ pub fn vault_save_credential(st: State<App>, cred: CredIn) -> Result<String, Str
             Some(c) => {
                 c.name = cred.name.trim().into();
                 c.username = cred.username.trim().into();
-                if let Some(p) = cred.password { c.password = p; }
-                if let Some(p) = cred.passphrase { c.passphrase = p; }
+                if let Some(p) = cred.password { zeroize::Zeroize::zeroize(&mut c.password); c.password = p; } // wipe the old one first
+                if let Some(p) = cred.passphrase { zeroize::Zeroize::zeroize(&mut c.passphrase); c.passphrase = p; }
                 c.notes = cred.notes;
             }
             None => v.content.credentials.push(vault::Credential {

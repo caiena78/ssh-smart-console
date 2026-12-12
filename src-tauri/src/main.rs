@@ -51,7 +51,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use zeroize::Zeroizing;
@@ -137,7 +137,7 @@ struct App {
     mcp_cfg: String,     // path of the generated MCP config json, substituted for {mcp} in a terminal command
     prompt_path: Mutex<Option<String>>, // the prompt file the user chose (None = prompt.md in the config folder), substituted for {prompt}
     vault: Arc<Mutex<Option<vault::Unlocked>>>, // Some = unlocked; dropping it wipes the secrets from memory
-    last_touch: Arc<Mutex<Instant>>,            // last vault use or user activity, for auto-lock
+    last_touch: Arc<Mutex<(Instant, SystemTime)>>, // last vault use or user activity, for auto-lock (the wall clock too: on macOS/Linux an Instant stops while asleep)
     idle_mins: Arc<AtomicU64>,                  // auto-lock after this many idle minutes; 0 = never
     hc: Arc<Mutex<Option<hashicorp::HcSession>>>, // the HashiCorp Vault sign-in (memory only)
     typed: Arc<Mutex<secrets::Typed>>,          // what the user typed into plugin password fields (memory only)
@@ -187,7 +187,7 @@ fn drop_user_token(hub: &mcp::Hub, pty: u32) {
 }
 
 fn touch(st: &App) {
-    *st.last_touch.lock().unwrap() = Instant::now();
+    *st.last_touch.lock().unwrap_or_else(|e| e.into_inner()) = (Instant::now(), SystemTime::now());
 }
 
 /// One rule for the settings folder, shared with the lock and the command-line setup (SSH_CLAUDE_CONFIG_DIR overrides it for all of them).
@@ -274,6 +274,12 @@ async fn netbox_fetch(st: State<'_, App>, query: String, include_vms: bool, vm_q
 #[tauri::command]
 fn app_reply(st: State<App>, id: u64, ok: bool, value: Value) {
     st.hub.bridge.reply(id, ok, value);
+}
+
+/// Before an approval prompt changes anything: whether this window is the one answering (see Bridge::claim).
+#[tauri::command]
+fn app_claim(st: State<App>, id: u64) -> bool {
+    st.hub.bridge.claim(id)
 }
 
 /// Help → About: the version (from Cargo.toml, the one place it is kept) and where the project lives.
@@ -399,7 +405,7 @@ fn main() {
     });
 
     let vault = Arc::new(Mutex::new(None::<vault::Unlocked>));
-    let last_touch = Arc::new(Mutex::new(Instant::now()));
+    let last_touch = Arc::new(Mutex::new((Instant::now(), SystemTime::now())));
     let idle_mins = Arc::new(AtomicU64::new(15));
     let (v, t, m) = (vault.clone(), last_touch.clone(), idle_mins.clone());
 
@@ -460,8 +466,11 @@ fn main() {
             std::thread::spawn(move || loop {
                 std::thread::sleep(Duration::from_secs(5));
                 let limit = Duration::from_secs(m.load(Ordering::Relaxed) * 60);
-                let idle = t.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
-                if m.load(Ordering::Relaxed) != 0 && idle >= limit && v.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
+                let mut vault = v.lock().unwrap_or_else(|e| e.into_inner()); // held while idle is read, as with_vault does, so a use cannot slip in between
+                let (since, wall) = *t.lock().unwrap_or_else(|e| e.into_inner());
+                let idle = since.elapsed().max(wall.elapsed().unwrap_or_default()); // time asleep counts as idle on every OS
+                if m.load(Ordering::Relaxed) != 0 && idle >= limit && vault.take().is_some() {
+                    drop(vault);
                     emit_all(&handle, "vault-locked", Value::Null);
                 }
             });
@@ -489,7 +498,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             session_cmds::ssh_connect, session_cmds::tcp_connect, session_cmds::window_open, sftp_cmds::sftp_list, sftp_cmds::sftp_download, sftp_cmds::sftp_upload, sftp_cmds::sftp_mkdir, sftp_cmds::sftp_rename, sftp_cmds::sftp_remove, session_cmds::ssh_send_login, config_cmds::import_securecrt, session_cmds::ssh_forget_host_key, session_cmds::ssh_write, session_cmds::ssh_resize, session_cmds::ssh_close, session_cmds::ssh_rename, session_cmds::log_start, session_cmds::log_stop, session_cmds::set_active, session_cmds::set_pager, session_cmds::mcp_status,
-            session_cmds::serial_ports, serial_connect, session_cmds::serial_break, app_reply, set_app_control, tftp_status, tftp_set, tftp_set_log, app_info, open_repo, discovery_interfaces, discovery_status, discovery_start, discovery_stop,
+            session_cmds::serial_ports, serial_connect, session_cmds::serial_break, app_reply, app_claim, set_app_control, tftp_status, tftp_set, tftp_set_log, app_info, open_repo, discovery_interfaces, discovery_status, discovery_start, discovery_stop,
             prompt_cmds::prompt_info, prompt_cmds::prompt_choose, prompt_cmds::prompt_use_default, prompt_cmds::prompt_reset, prompt_cmds::prompt_open, prompt_cmds::prompt_read, prompt_cmds::prompt_write,
             pty_cmds::pty_start, pty_cmds::pty_write, pty_cmds::pty_resize, pty_cmds::pty_kill, pty_cmds::pty_list, pty_cmds::pty_snapshot, pty_cmds::shells,
             config_cmds::config_load, config_cmds::config_save, config_cmds::export_sessions, config_cmds::import_sessions, config_cmds::quit, config_cmds::startup_session, config_cmds::session_shortcut,

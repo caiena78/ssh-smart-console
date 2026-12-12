@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use zeroize::Zeroizing;
 
 const MAX_HOURS: u64 = 8;
@@ -19,14 +19,23 @@ pub struct HcSession {
     token: Zeroizing<String>,
     pub who: String,
     pub expires: Instant,
+    wall: SystemTime, // the same moment by the wall clock: on macOS/Linux an Instant stops while the computer sleeps
 }
 
 impl HcSession {
     pub fn valid(&self) -> bool {
-        Instant::now() < self.expires
+        Instant::now() < self.expires && SystemTime::now() < self.wall
     }
     pub fn minutes_left(&self) -> u64 {
-        self.expires.saturating_duration_since(Instant::now()).as_secs() / 60
+        let wall = self.wall.duration_since(SystemTime::now()).unwrap_or_default();
+        self.expires.saturating_duration_since(Instant::now()).min(wall).as_secs() / 60
+    }
+    /// The same token (signing in again with the CLI's login gives the token already held).
+    pub fn same_token(&self, o: &HcSession) -> bool {
+        self.addr == o.addr && *self.token == *o.token
+    }
+    fn set_expiry(&mut self, d: Duration) {
+        (self.expires, self.wall) = (Instant::now() + d, SystemTime::now() + d);
     }
 }
 
@@ -52,12 +61,15 @@ pub fn valid_addr(a: &str) -> bool {
 // ---------- talking to HashiCorp Vault ----------
 
 fn call(s: &HcSession, method: &str, path: &str) -> Result<Value, String> {
-    let agent = crate::netbox::agent()?;
+    // the OS certificate store, as for NetBox, but no redirects: ureq would carry X-Vault-Token to wherever one points, even http://
+    let tls = native_tls::TlsConnector::new().map_err(|e| format!("Could not set up TLS: {e}"))?;
+    let agent = ureq::AgentBuilder::new().tls_connector(std::sync::Arc::new(tls)).timeout_connect(Duration::from_secs(10)).timeout(Duration::from_secs(120)).redirects(0).build();
     let mut req = agent.request(method, &format!("{}{}", s.addr, path)).set("X-Vault-Token", &s.token).set("Accept", "application/json");
     if !s.ns.is_empty() {
         req = req.set("X-Vault-Namespace", &s.ns);
     }
     match req.call() {
+        Ok(r) if (300..400).contains(&r.status()) => Err(format!("HashiCorp Vault at {} sent {path} on to another address, so the token was not sent there. Use the address it points to (the active node).", s.addr)),
         Ok(r) => r.into_json::<Value>().or_else(|_| Ok(json!({}))),
         Err(ureq::Error::Status(401, _)) => Err("HashiCorp Vault refused the login (it may have expired). Sign in again.".into()),
         Err(ureq::Error::Status(403, _)) => Err(format!("HashiCorp Vault denied {path}: your policy does not allow it.")),
@@ -69,7 +81,7 @@ fn call(s: &HcSession, method: &str, path: &str) -> Result<Value, String> {
 
 /// The data of a KV version 2 secret, as JSON.
 pub fn kv_read(s: &HcSession, kv: &str, path: &str) -> Result<Value, String> {
-    if !valid_word(kv) || kv.is_empty() || !valid_path(path) {
+    if !valid_word(kv) || !valid_path(kv) || !valid_path(path) { // valid_path on the mount too: no . or .. segment that the URL would rewrite
         return Err(format!("{kv:?}/{path:?} is not a valid secret location."));
     }
     let v = call(s, "GET", &format!("/v1/{kv}/data/{path}"))?;
@@ -149,6 +161,7 @@ pub fn login(addr: &str, ns: &str, mount: &str, role: &str, browser: &str) -> Re
                 if let Some(url) = first_https(&line) {
                     if let Err(e) = open_private(browser, &url) {
                         let _ = child.kill();
+                        let _ = child.wait(); // reap it, so no zombie is left behind
                         return Err(e);
                     }
                     opened = true;
@@ -162,6 +175,7 @@ pub fn login(addr: &str, ns: &str, mount: &str, role: &str, browser: &str) -> Re
         }
         if start.elapsed() > LOGIN_WAIT {
             let _ = child.kill();
+            let _ = child.wait();
             return Err("The sign-in was not finished within 5 minutes.".into());
         }
     };
@@ -175,11 +189,12 @@ pub fn login(addr: &str, ns: &str, mount: &str, role: &str, browser: &str) -> Re
 
 /// A token, checked with Vault (who it is, how long it lasts). Kept for at most MAX_HOURS whatever Vault says.
 fn open_session(addr: String, ns: &str, token: String) -> Result<HcSession, String> {
-    let mut s = HcSession { addr, ns: ns.to_string(), token: Zeroizing::new(token), who: String::new(), expires: Instant::now() + Duration::from_secs(MAX_HOURS * 3600) };
+    let mut s = HcSession { addr, ns: ns.to_string(), token: Zeroizing::new(token), who: String::new(), expires: Instant::now(), wall: SystemTime::now() };
+    s.set_expiry(Duration::from_secs(MAX_HOURS * 3600));
     let me = call(&s, "GET", "/v1/auth/token/lookup-self")?;
     s.who = me["data"]["display_name"].as_str().unwrap_or("").to_string();
     if let Some(ttl) = me["data"]["ttl"].as_u64().filter(|t| *t > 0) {
-        s.expires = Instant::now() + Duration::from_secs(ttl.min(MAX_HOURS * 3600));
+        s.set_expiry(Duration::from_secs(ttl.min(MAX_HOURS * 3600)));
     }
     Ok(s)
 }
@@ -224,6 +239,11 @@ mod tests {
         let addr = format!("http://{}", listener.local_addr().unwrap());
         let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let log = seen.clone();
+        let elsewhere = TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = format!("http://{}", elsewhere.local_addr().unwrap());
+        let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r2 = reached.clone();
+        std::thread::spawn(move || { if elsewhere.accept().is_ok() { r2.store(true, std::sync::atomic::Ordering::SeqCst); } });
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut st) = stream else { break };
@@ -233,17 +253,23 @@ mod tests {
                 let first = req.lines().next().unwrap_or("").to_string();
                 *log.lock().unwrap() += &format!("{first}|{}\n", req.to_lowercase());
                 let (code, body) = if first.contains("/v1/secret/data/team/service") { (200, r#"{"data":{"data":{"k":"v"},"metadata":{}}}"#) }
-                    else if first.contains("/v1/secret/data/denied") { (403, "{}") } else { (404, "{}") };
-                let _ = write!(st, "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    else if first.contains("/v1/secret/data/denied") { (403, "{}") } else if first.contains("/v1/secret/data/moved") { (307, "{}") } else { (404, "{}") };
+                // a redirect to another address, which must never get the token
+                let _ = write!(st, "HTTP/1.1 {code} X\r\nLocation: {other}/v1/secret/data/team/service\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             }
         });
-        let sess = HcSession { addr, ns: "team".into(), token: Zeroizing::new("tok123".into()), who: "me".into(), expires: Instant::now() + Duration::from_secs(60) };
+        let mut sess = HcSession { addr, ns: "team".into(), token: Zeroizing::new("tok123".into()), who: "me".into(), expires: Instant::now(), wall: SystemTime::now() };
+        sess.set_expiry(Duration::from_secs(60));
         assert_eq!(kv_read(&sess, "secret", "team/service").unwrap(), json!({"k": "v"}));
         let log = seen.lock().unwrap().clone();
         assert!(log.contains("get /v1/secret/data/team/service") && log.contains("x-vault-token: tok123") && log.contains("x-vault-namespace: team"), "{log}");
         assert!(kv_read(&sess, "secret", "denied").unwrap_err().contains("does not allow"));
         assert!(kv_read(&sess, "secret", "missing").unwrap_err().contains("nothing at"));
-        assert!(kv_read(&sess, "secret", "../x").is_err(), "refused before any request");
+        assert!(kv_read(&sess, "secret", "../x").is_err() && kv_read(&sess, "../sys", "x").is_err() && kv_read(&sess, "", "x").is_err(), "refused before any request");
+        assert!(kv_read(&sess, "secret", "moved").unwrap_err().contains("another address"));
+        assert!(!reached.load(std::sync::atomic::Ordering::SeqCst), "a redirect is not followed, so the token stays with the address signed in to");
         assert!(sess.valid() && sess.minutes_left() <= 1);
+        sess.wall = SystemTime::now() - Duration::from_secs(1);
+        assert!(!sess.valid(), "past its time by the wall clock (after a sleep) is over too");
     }
 }

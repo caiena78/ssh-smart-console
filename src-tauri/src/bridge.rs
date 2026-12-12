@@ -23,7 +23,8 @@ type Reply = Result<Value, String>;
 
 pub struct Bridge {
     next: AtomicU64,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
+    /// Each request waiting for its answer, and whether a window has claimed it (see `claim`).
+    pending: Mutex<HashMap<u64, (oneshot::Sender<Reply>, bool)>>,
     emit: Mutex<Option<Box<dyn Fn(u64, &str, &Value) + Send + Sync>>>,
     /// The "AI app control" switch in the View menu. Off means every request is refused.
     pub enabled: AtomicBool,
@@ -62,7 +63,7 @@ impl Bridge {
     pub async fn ask(&self, action: &str, args: Value, wait: Duration) -> Result<Value, String> {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        self.pending.lock().unwrap().insert(id, (tx, false));
         {
             let guard = self.emit.lock().unwrap();
             let Some(emit) = guard.as_ref() else {
@@ -81,9 +82,19 @@ impl Bridge {
         }
     }
 
+    /// Several windows can show the same approval prompt (the desktop and an admin's browser). The window whose user answers first
+    /// claims the request before it changes anything; the others get false and change nothing, so a Deny in one window and a late
+    /// Approve in another cannot both happen. False too once the request was answered or timed out.
+    pub fn claim(&self, id: u64) -> bool {
+        match self.pending.lock().unwrap().get_mut(&id) {
+            Some(p) if !p.1 => { p.1 = true; true }
+            _ => false,
+        }
+    }
+
     /// The window's answer to request `id`. `ok == false` carries the reason as text (denied, invalid, and so on).
     pub fn reply(&self, id: u64, ok: bool, value: Value) {
-        if let Some(tx) = self.pending.lock().unwrap().remove(&id) {
+        if let Some((tx, _)) = self.pending.lock().unwrap().remove(&id) {
             let _ = tx.send(if ok { Ok(value) } else { Err(value.as_str().map(String::from).unwrap_or_else(|| value.to_string())) });
         }
     }
@@ -183,6 +194,23 @@ mod tests {
         );
         assert_eq!(slow.unwrap()["tag"], "slow");
         assert_eq!(fast.unwrap()["tag"], "fast");
+    }
+
+    #[tokio::test]
+    async fn only_one_window_may_claim_a_request_and_not_after_it_is_answered() {
+        let b = Arc::new(Bridge::new());
+        let ids = Arc::new(Mutex::new(vec![]));
+        let seen = ids.clone();
+        b.set_emitter(move |id, _, _| seen.lock().unwrap().push(id));
+        let b2 = b.clone();
+        let call = tokio::spawn(async move { b2.call("delete", json!({}), Duration::from_secs(2)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let id = ids.lock().unwrap()[0];
+        assert!(b.claim(id), "the first window to answer");
+        assert!(!b.claim(id), "a second window changes nothing");
+        b.reply(id, true, json!("Deleted x."));
+        assert_eq!(call.await.unwrap().unwrap(), json!("Deleted x."));
+        assert!(!b.claim(id) && !b.claim(9999), "answered, or never asked");
     }
 
     #[test]

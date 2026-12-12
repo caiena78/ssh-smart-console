@@ -99,11 +99,15 @@ const MAX_TEXT: usize = 500;
 
 // ---------- the built-in rules: what the old three modes did ----------
 
-/// Control characters (except tab) would hide what is really sent: the review box cannot show them.
-const CONTROL: &str = r"[\x00-\x08\x0B-\x1F\x7F-\x9F]";
-/// The old read-only gate: show, display or ping, with nothing that chains, redirects or substitutes, and no control characters. A pipe is
-/// allowed only into a word that filters output (an allow-list: on a Unix shell `| sh` or `| rm` would run), so `| include a|b` asks.
-const READ_ONLY: &str = r"^(show|display|ping)\b[^;&`$<>|\x00-\x1F\x7F-\x9F]*(\|\s*(include|inc|exclude|exc|begin|beg|section|sec|count|grep|egrep)\b[^;&`$<>|\x00-\x1F\x7F-\x9F]*)*$";
+/// Control characters (except tab) would hide what is really sent: the review box cannot show them. Nor can it show invisible format
+/// characters (bidi overrides that reorder what the box displays, zero-width spaces) or the Unicode line and paragraph separators.
+const CONTROL: &str = r"[\x00-\x08\x0B-\x1F\x7F-\x9F\p{Cf}\x{2028}\x{2029}]";
+/// The old read-only gate: show, display or ping, with nothing that chains, redirects or substitutes, and nothing but printable ASCII (a
+/// 7-bit serial line drops the high bit, so `Í` arrives as `C` and a carriage return). A pipe is allowed only into a word that filters
+/// output (an allow-list: on a Unix shell `| sh` or `| rm` would run), so `| include a|b` asks. Ignoring case, Unicode folds `ſ` to `s`
+/// and the Kelvin sign to `k`: so the words fold ASCII only (`?-u`), and the classes are case-sensitive (`?-i`), or excluding non-ASCII
+/// would exclude `s` and `k` too.
+const READ_ONLY: &str = r"^(?-u:show|display|ping)\b(?-i:[^;&`$<>|\x00-\x1F\x7F-\x{10FFFF}])*(\| *(?-u:include|inc|exclude|exc|begin|beg|section|sec|count|grep|egrep)\b(?-i:[^;&`$<>|\x00-\x1F\x7F-\x{10FFFF}])*)*$";
 
 /// A pipe into a command that writes the output to a file or a URL: Cisco `| redirect tftp://host/x`, `| append flash:x`, `| tee x`,
 /// Junos `| save x`. These start with `show`, so the read-only rule below would otherwise let them run unasked and copy a config to
@@ -198,12 +202,13 @@ fn glob_to_regex(p: &str) -> String {
     out
 }
 
-/// The line as rules see it: trimmed, with runs of spaces made one space. Everything else is left alone, so a control character is still
-/// there for a rule to find. A TAB is not a space: sent to a device it asks for command completion, so it stays visible to the rules.
+/// The line as rules see it: spaces trimmed, with runs of spaces made one space. Everything else is left alone, so a control character is
+/// still there for a rule to find (`trim()` would drop a trailing VT, FF or U+2028 that a paste still sends). A TAB is not a space: sent to
+/// a device it asks for command completion, so it stays visible to the rules.
 fn normalize(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut space = false;
-    for c in line.trim().chars() {
+    for c in line.trim_matches(' ').chars() {
         if c == ' ' {
             if !space { out.push(' '); }
             space = true;
@@ -288,7 +293,7 @@ impl Engine {
     }
 
     pub fn evaluate_set(&self, lines: &[String], source: Source) -> SetVerdict {
-        let items: Vec<Item> = lines.iter().filter(|l| !l.trim().is_empty()).map(|l| Item { line: l.clone(), verdict: self.evaluate(l, source) }).collect();
+        let items: Vec<Item> = lines.iter().filter(|l| !l.trim_matches(' ').is_empty()).map(|l| Item { line: l.clone(), verdict: self.evaluate(l, source) }).collect();
         let action = items.iter().map(|i| i.verdict.action).max_by_key(|a| a.rank()).unwrap_or(Action::Allow);
         SetVerdict { action, items }
     }
@@ -430,11 +435,11 @@ mod tests {
     #[test]
     fn the_built_in_review_policy_is_the_old_read_only_gate_plus_a_confirm_for_everything_else() {
         let review = Policy::review().compile().unwrap();
-        // the old read-only check, written out in full: what the starting rules must still do
+        // the old read-only check, written out in full: what the starting rules must still do (now printable ASCII only, see READ_ONLY)
         let old_read_only = |cmd: &str| {
             let c = cmd.trim().to_lowercase();
             let first = c.split_whitespace().next().unwrap_or("");
-            ["show", "display", "ping"].contains(&first) && !c.chars().any(|ch| ch.is_control() || ";&`$<>".contains(ch))
+            ["show", "display", "ping"].contains(&first) && c.is_ascii() && !c.chars().any(|ch| ch.is_control() || ";&`$<>".contains(ch))
         };
         let corpus = ["show version", "SHOW run", "display x", "ping 1.1.1.1", "show run | include a", "show x; reload", "show x && y", "show `x`", "show $x", "show x > f",
             "showtech", "show\tversion", "show", "  show  version  ", "conf t", "reload", "sh run", "show x\u{7}", "ping\u{a0}x", "show;reload", "ping -n 3 10.1.1.1", "write memory", "show ip int | begin Vlan"];
@@ -460,6 +465,25 @@ mod tests {
             assert_eq!(e.evaluate("set token {{secret:team/service#a}} RO", Source::Ai).action, Action::Block, "{p}");
         }
         assert_ne!(Policy::review().compile().unwrap().evaluate("set token {{secret:team/service#a}} RO", Source::Plugin).action, Action::Block);
+    }
+
+    #[test]
+    fn what_the_box_cannot_show_is_blocked_and_only_plain_ascii_runs_unasked() {
+        let review = Policy::review().compile().unwrap();
+        // invisible or reordering characters, and control characters at the end of a line that trim() would have dropped
+        for c in ["show run\u{202e}", "conf t\u{200b}", "show x\u{2028}reload", "\u{feff}show run", "show x\u{b}", "show x\u{c}", "show x\u{85}", "\u{b}"] {
+            assert_eq!(act(&review, c), Action::Block, "{c:?}");
+            assert!(!is_read_only(c), "{c:?}");
+        }
+        // a 7-bit line drops the high bit: Í (C3 8D) arrives as C and a carriage return, so non-ASCII is never read-only
+        for c in ["show x\u{cd}reload", "show \u{bb}x", "ping\u{a0}x", "show version\u{a0}", "show run | include \u{212a}", "show run |\tinclude x",
+                  "\u{17f}how version", "di\u{17f}play cur", "show run | \u{17f}ection x"] {
+            assert_eq!(act(&review, c), Action::Confirm, "{c:?}");
+            assert!(!is_read_only(c), "{c:?}");
+        }
+        assert_eq!(act(&review, "  show version  "), Action::Allow, "spaces are still trimmed");
+        assert_eq!(act(&review, "\tshow version"), Action::Confirm, "a tab is not trimmed: on a paste it is typed");
+        assert_eq!(act(&review, "SHOW Version | INCLUDE x"), Action::Allow, "ASCII case is still ignored");
     }
 
     #[test]

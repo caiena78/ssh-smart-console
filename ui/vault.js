@@ -85,10 +85,14 @@
         field("New password", n1, "At least 10 characters.", true), field("Repeat the new password", n2, "", true), err),
       actions: [{ label: "Cancel" }, { label: "Change password", kind: "primary", onClick: async () => {
         if (n1.value !== n2.value) { err.textContent = "The two new passwords do not match."; return false; }
-        try { await invoke("vault_change_password", { old: oldp.value, new: n1.value }); toast("Master password changed.", "ok"); }
-        catch (e) { err.textContent = String(e); return false; }
+        try {
+          await invoke("vault_change_password", { old: oldp.value, new: n1.value });
+          // the vault gets a new key, so a biometric unlock (sealing the old one) is turned off
+          toast(vaultState.bio?.enrolled ? `Master password changed. ${vaultState.bio.kind} unlock was turned off; turn it on again from the Vault menu.` : "Master password changed.", "ok");
+        } catch (e) { err.textContent = String(e); return false; }
       } }],
     });
+    await refreshVault();
   }
 
   // ---- saved logins

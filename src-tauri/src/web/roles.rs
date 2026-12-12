@@ -31,7 +31,7 @@ pub fn required_role(cmd: &str) -> Option<Role> {
         "config_load" | "mcp_status" | "vault_status" | "hc_status" | "plugin_list" | "ssh_list" | "ssh_snapshot" | "policy_get" | "policy_test" | "policy_summary" | "policy_preset" | "web_me" | "app_info" => Viewer,
         "ssh_connect" | "serial_connect" | "tcp_connect" | "serial_ports" | "serial_break" | "ssh_write" | "ssh_resize" | "ssh_close" | "ssh_rename"
         | "set_active" | "set_pager" | "plugin_run" | "plugin_read" | "secret_resolve" | "vault_list" | "vault_touch" => Operator,
-        "config_save" | "ssh_forget_host_key" | "ssh_send_login" | "log_start" | "log_stop" | "policy_set" | "set_app_control" | "app_reply"
+        "config_save" | "ssh_forget_host_key" | "ssh_send_login" | "log_start" | "log_stop" | "policy_set" | "set_app_control" | "app_reply" | "app_claim"
         | "vault_create" | "vault_unlock" | "vault_lock" | "vault_change_password" | "vault_save_credential" | "vault_delete_credential"
         | "vault_reveal" | "vault_netbox_get" | "vault_netbox_set" | "vault_set_idle" | "netbox_test" | "netbox_fetch"
         | "plugin_write" | "plugin_remove" | "plugin_sync" | "hc_defaults" | "hc_login" | "hc_use_cli" | "hc_logout" | "secret_list" | "secret_set"

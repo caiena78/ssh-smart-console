@@ -12,9 +12,11 @@ use std::time::{Duration, Instant};
 
 const OPEN: &str = "{{secret:";
 
-/// A Vault secret path: plain segments joined by /.
+/// A Vault secret path: plain segments joined by /. Not starting with - (a provider helper gets it as an argument, where it would
+/// read as an option), and no . or .. segment (the URL would be rewritten to another path).
 pub fn valid_path(p: &str) -> bool {
-    !p.is_empty() && p.len() <= 200 && p.split('/').all(|s| !s.is_empty() && s != ".." && s.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)))
+    !p.is_empty() && p.len() <= 200 && !p.starts_with('-')
+        && p.split('/').all(|s| !s.is_empty() && s != "." && s != ".." && s.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)))
 }
 
 // ---------- the placeholders ----------
@@ -178,7 +180,7 @@ pub struct Resolved {
     pub values: Vec<String>, // what was filled in, so the app can keep it out of what the AI reads
 }
 
-fn under(allowed: &[String], path: &str) -> bool {
+pub fn under(allowed: &[String], path: &str) -> bool {
     allowed.iter().map(|a| a.trim().trim_matches('/')).any(|a| !a.is_empty() && (path == a || path.starts_with(&format!("{a}/"))))
 }
 
@@ -186,7 +188,7 @@ fn under(allowed: &[String], path: &str) -> bool {
 /// Vault first, then the local copy). All or nothing: a placeholder that cannot be filled stops everything, so a half-filled
 /// command is never pasted. A value with a line break or other control character is refused: it would run extra commands.
 pub fn resolve(text: &str, allowed: &[String], fetch: &mut dyn FnMut(&str) -> Result<(Value, Source), String>) -> Result<Resolved, String> {
-    let (mut out, mut docs, mut sources, mut values) = (text.to_string(), HashMap::<String, Value>::new(), Vec::<Source>::new(), Vec::<String>::new());
+    let (mut filled, mut docs, mut sources, mut values) = (HashMap::<String, String>::new(), HashMap::<String, Value>::new(), Vec::<Source>::new(), Vec::<String>::new());
     for r in find_refs(text)? {
         if !r.path.starts_with("ask/") && !under(allowed, &r.path) { // what the user typed in a form is theirs: no path to allow
             return Err(format!("{} is not in the allowed paths (HashiCorp Vault settings), so it was not filled in.", r.path));
@@ -206,11 +208,21 @@ pub fn resolve(text: &str, allowed: &[String], fetch: &mut dyn FnMut(&str) -> Re
         if value.is_empty() || value.chars().any(|c| c.is_control()) {
             return Err(format!("{}#{} is empty or has a control character (such as a line break), so it was not used.", r.path, r.field));
         }
-        out = out.replace(&r.whole, &value);
         if !values.contains(&value) {
-            values.push(value);
+            values.push(value.clone());
         }
+        filled.insert(r.whole, value);
     }
+    // one pass over the text, so a filled-in value that itself looks like a placeholder is not filled in again
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(i) = rest.find(OPEN) {
+        let Some(k) = rest[i..].find("}}") else { break }; // find_refs above saw every closing }}
+        let j = i + k + 2;
+        out.push_str(&rest[..i]);
+        out.push_str(&filled[&rest[i..j]]);
+        rest = &rest[j..];
+    }
+    out.push_str(rest);
     Ok(Resolved { text: out, sources, values })
 }
 
@@ -307,6 +319,8 @@ mod tests {
         assert_eq!(one(json!({"k": 7}), "n={{secret:p#k}}").unwrap(), "n=7");
         // all or nothing: the second placeholder fails, so no partly filled text comes back
         assert!(one(json!({"a": "x"}), "{{secret:p#a}} {{secret:p#b}}").is_err());
+        // a value that looks like a placeholder is pasted as it is, not filled in again
+        assert_eq!(one(json!({"a": "{{secret:p#b}}", "b": "B"}), "{{secret:p#a}} {{secret:p#b}}").unwrap(), "{{secret:p#b}} B");
     }
 
     #[test]
@@ -347,6 +361,6 @@ mod tests {
     #[test]
     fn paths_and_addresses_are_checked() {
         for ok in ["team/service", "a", "a-b/c_d.e"] { assert!(valid_path(ok), "{ok}"); }
-        for bad in ["", "/a", "a/", "a//b", "../a", "a/../b", "a b", "a?x=1", "a#b"] { assert!(!valid_path(bad), "{bad}"); }
+        for bad in ["", "/a", "a/", "a//b", "../a", "a/../b", "a b", "a?x=1", "a#b", "-x", "--help", "a/./b", "."] { assert!(!valid_path(bad), "{bad}"); }
     }
 }

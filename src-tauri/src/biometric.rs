@@ -1,7 +1,7 @@
 // Unlocking the vault with Windows Hello or Touch ID.
 //
 // The vault's data key is sealed a second time under a 32-byte key that only the operating system can give back, and only after a
-// fingerprint, face or PIN (vault.rs keeps that second copy; the master password still opens the vault, and still changes freely).
+// fingerprint, face or PIN (vault.rs keeps that second copy; the master password still opens the vault; changing it makes a new data key and turns this off).
 //
 //   Windows: the key is made from Windows Hello's signature over a fixed challenge. The TPM holds the signing key and signs only after
 //            Hello, and the signature is the same every time (RSA PKCS#1 v1.5), so nothing secret is stored anywhere.
