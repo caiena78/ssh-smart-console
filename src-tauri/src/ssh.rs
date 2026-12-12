@@ -302,7 +302,7 @@ async fn agent_try<S: keys::agent::client::AgentStream + Unpin + Send + 'static>
 
 /// The largest screen side: more than any window shows, and small enough that a size sent by a web page cannot make the screen
 /// (allocated up front, with 2,000 rows of scrollback) exhaust memory.
-const SIZE_MAX: u16 = 500;
+pub const SIZE_MAX: u16 = 500;
 
 /// The screen size to use, or None if a side is zero.
 fn dims(rows: u16, cols: u16) -> Option<(NonZeroU16, NonZeroU16)> {

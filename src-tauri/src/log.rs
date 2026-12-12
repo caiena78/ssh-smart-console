@@ -37,7 +37,9 @@ fn yes() -> bool {
 /// A name that is safe in a file name: no path separators or characters Windows forbids.
 fn safe(s: &str) -> String {
     let t: String = s.chars().map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
-    t.trim().chars().take(80).collect()
+    let t: String = t.trim().chars().take(80).collect();
+    // `..` (or `.`) alone would be a folder step in a template like `logs/&N/x.log`
+    if t.chars().all(|c| c == '.') { t.replace('.', "_") } else { t }
 }
 
 pub fn expand(template: &str, name: &str, host: &str, now: &DateTime<Local>) -> String {
@@ -81,6 +83,19 @@ pub fn resolve(o: &Opts, name: &str, host: &str, home: Option<&Path>, now: &Date
     }
 }
 
+/// How many bytes of `b` can be shown now: all but a multi-byte character split at the end, held back until the next read.
+/// Bytes that can never be UTF-8 are passed on (shown as �): holding them back stopped a terminal for good, and dropping them lost text.
+pub fn utf8_ready(b: &[u8]) -> usize {
+    let mut ok = 0;
+    while let Err(e) = std::str::from_utf8(&b[ok..]) {
+        match e.error_len() {
+            Some(n) => ok += e.valid_up_to() + n,
+            None => return ok + e.valid_up_to(),
+        }
+    }
+    b.len()
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum St {
     Normal,
@@ -106,16 +121,9 @@ impl Cleaner {
     /// Feed bytes; returns the lines that are complete (without their newline).
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
         self.carry.extend_from_slice(bytes);
-        let ok = match std::str::from_utf8(&self.carry) {
-            Ok(_) => self.carry.len(),
-            Err(e) => e.valid_up_to(),
-        };
+        let ok = utf8_ready(&self.carry);
         let text = String::from_utf8_lossy(&self.carry[..ok]).into_owned();
         self.carry.drain(..ok);
-        // bytes that can never become valid UTF-8 are dropped instead of being held forever
-        if self.carry.len() > 3 {
-            self.carry.clear();
-        }
         let mut lines = vec![];
         for c in text.chars() {
             match self.st {
@@ -125,7 +133,11 @@ impl Cleaner {
                     '\u{8}' => { self.line.pop(); }
                     '\t' => self.line.push('\t'),
                     c if c.is_control() => {}
-                    c => self.line.push(c),
+                    c => {
+                        self.line.push(c);
+                        // output that never sends a newline (a `\r` progress bar) is saved in pieces instead of growing in memory
+                        if self.line.len() >= 64 * 1024 { lines.push(std::mem::take(&mut self.line)); }
+                    }
                 },
                 St::Esc => {
                     self.st = match c {
@@ -158,6 +170,15 @@ impl Cleaner {
     }
 }
 
+/// Create-if-missing; a new log file is readable by its owner only on macOS and Linux (logs can hold device configs and secrets).
+fn owner_only() -> OpenOptions {
+    let mut f = OpenOptions::new();
+    f.create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut f, 0o600);
+    f
+}
+
 pub struct Logger {
     file: File,
     pub path: PathBuf,
@@ -175,8 +196,8 @@ impl Logger {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
-        let mut f = OpenOptions::new();
-        f.create(true).write(true);
+        let mut f = owner_only();
+        f.write(true);
         if o.append { f.append(true); } else { f.truncate(true); }
         let file = f.open(path)?;
         let written = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -190,7 +211,7 @@ impl Logger {
         let stem = self.base.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let ext = self.base.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
         let next = self.base.with_file_name(format!("{stem}.{}{ext}", self.part));
-        self.file = OpenOptions::new().create(true).append(true).open(&next)?;
+        self.file = owner_only().append(true).open(&next)?;
         self.path = next;
         self.written = 0;
         Ok(())
@@ -266,6 +287,15 @@ mod tests {
         assert_eq!(clean(&[b"ab\x1b[3", b"1mcd\r\n"]), "abcd");
         let eur = "€uro".as_bytes(); // the euro sign is three bytes
         assert_eq!(clean(&[&eur[..2], &eur[2..], b"\r\n"]), "€uro");
+        assert_eq!(clean(&[b"caf\xe9 up\r\nnext\r\n"]), "caf\u{fffd} up\nnext", "an invalid byte loses nothing after it");
+    }
+
+    #[test]
+    fn a_bad_byte_is_passed_on_and_a_split_character_waits() {
+        assert_eq!(utf8_ready(b"abc"), 3);
+        assert_eq!(utf8_ready(&"a€".as_bytes()[..3]), 1, "a split euro sign waits");
+        assert_eq!(utf8_ready(b"a\xffb"), 3, "an invalid byte is passed on");
+        assert_eq!(utf8_ready(b"\xff\xe2\x82"), 1, "the invalid byte goes, the split character after it waits");
     }
 
     #[test]
@@ -279,6 +309,8 @@ mod tests {
     fn crlf_tabs_and_stray_controls() {
         assert_eq!(clean(&[b"a\tb\r\nc\x07\x00d\r\n"]), "a\tb\ncd");
         assert_eq!(clean(&[b"prompt#"]), "prompt#", "the unfinished line is kept for finish()");
+        let mut c = Cleaner::new();
+        assert_eq!(c.feed(&vec![b'x'; 70 * 1024]).len(), 1, "a line with no end is cut, not kept in memory");
     }
 
     #[test]
@@ -287,6 +319,8 @@ mod tests {
         assert_eq!(expand("&N-&H_&Y&M&D_&T && done &Q", "core 1", "10.0.0.1", &now), "core 1-10.0.0.1_20261128_090507 & done &Q");
         assert_eq!(expand("&N", "a/b\\c:d*e?", "h", &now), "a_b_c_d_e_", "no path characters from a session name");
         assert_eq!(expand("&N", &"x".repeat(200), "h", &now).len(), 80);
+        assert_eq!(expand("logs/&N/&H.log", "..", " . ", &now), "logs/__/_.log", "a name of dots is not a folder step");
+        assert_eq!(expand("&N", "v1.2..", "h", &now), "v1.2..");
     }
 
     #[test]

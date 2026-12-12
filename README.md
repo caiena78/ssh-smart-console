@@ -294,7 +294,7 @@ Like PuTTY, a session can be saved to a text file as you work, for SSH and seria
 - **Time stamps:** optionally start every line with `[2026-11-28 09:15:00]`, the time the line arrived.
 - **Every session, and big files:** in **View → Terminal shell...** tick *Save every session to a log file automatically* (each session uses its own log settings, or the defaults above), and set *Start a new log file at (MB)*. A log that reaches that size continues in `name.2.log`, `name.3.log` and so on in the same folder. Zero means never.
 
-If a log file cannot be opened, the connection is not made and you are told why. If writing fails part-way (disk full, drive removed), logging stops with a message and the session carries on. The last, unfinished line (a prompt waiting for you) is saved when the next line arrives or logging stops. Logs are plain files with no encryption: they contain whatever the device showed, which can include configuration and secrets, so keep the folder somewhere appropriate. Typed passwords are not echoed by devices, so they do not appear.
+If a log file cannot be opened, the connection is not made and you are told why. If writing fails part-way (disk full, drive removed), logging stops with a message and the session carries on. The last, unfinished line (a prompt waiting for you) is saved when the next line arrives or logging stops. Logs are plain files with no encryption (on macOS and Linux a new log file is readable by you only): they contain whatever the device showed, which can include configuration and secrets, so keep the folder somewhere appropriate. Typed passwords are not echoed by devices, so they do not appear.
 
 ### File browser (SFTP)
 
@@ -523,7 +523,7 @@ Example from a terminal in the app: `sshctl app edit '{"name":"core-1","set":{"h
 
 ### The access token
 
-The local AI server needs a random token, new at every launch. The app's own terminals have it as `SSH_CLAUDE_TOKEN`, and the generated MCP config carries it, so Claude and `sshctl` started from the app just work. A program elsewhere on the machine that does not know the token gets 401. Anything that can read the token (your own user's files and environment) can still use it.
+The local AI server needs a random token, new at every launch. The app's own terminals have it as `SSH_CLAUDE_TOKEN`, and the generated MCP config carries it, so Claude and `sshctl` started from the app just work. A program elsewhere on the machine that does not know the token gets 401. Anything that can read the token (your own user's files and environment) can still use it. A request whose `Host` or `Origin` header is not this computer (`127.0.0.1`, `localhost`, `[::1]`) is refused with 403, a second guard, beside the token, against a web page reaching the server (DNS rebinding).
 
 ---
 
@@ -545,7 +545,7 @@ sshctl screen [--session NAME]
 | `sshctl send "<command>"` | Runs the command and prints what it printed |
 | `sshctl screen` | Prints the session's current screen without typing anything |
 
-- `--session NAME` (or `-s NAME`) picks the session by name or id. Without it, the active tab is used. **Always pass it when more than one session is open.**
+- `--session NAME` (or `-s NAME`) picks the session by name or id. Without it, the active tab is used. **Always pass it when more than one session is open.** Put it before the command: a `--session` or `-s` after the command's first word is refused (exit code 2), since it could be part of the command (`ping 10.0.0.1 -s 1500`).
 - Words after `send` are joined with spaces, but quote the command anyway, especially if it contains `|`, `>` or other characters your shell would act on.
 
 ### Examples
@@ -1318,7 +1318,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 
 ### Version
 
-The version is **0.4.25** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
+The version is **0.4.26** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
 
 ### Installers for each platform
 

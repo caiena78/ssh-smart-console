@@ -27,9 +27,12 @@ pub fn shell_name(path: &str) -> String {
 /// Quote `s` as one literal argument in the given shell's own syntax.
 pub fn quote(shell: &str, s: &str) -> String {
     match shell_name(shell).as_str() {
-        "powershell" | "pwsh" => format!("'{}'", s.replace('\'', "''")),
+        // PowerShell also ends a '...' string at the typographic quotes ‘ ’ ‚ ‛ (a folder like O’Brien), so those are doubled too
+        "powershell" | "pwsh" => format!("'{}'", s.chars().flat_map(|c| if "'‘’‚‛".contains(c) { vec![c, c] } else { vec![c] }).collect::<String>()),
+        // shortcut: a `%NAME%` inside the path is still expanded by cmd; Windows paths with `%` are rare, quote it if one turns up
         "cmd" => format!("\"{s}\""),
-        _ => format!("'{}'", s.replace('\'', "'\\''")), // bash, zsh, fish, sh, ...
+        "fish" => format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'")), // fish reads \\ and \' inside '...'
+        _ => format!("'{}'", s.replace('\'', "'\\''")), // bash, zsh, sh, ...
     }
 }
 
@@ -47,7 +50,10 @@ pub fn build_command(shell: &str, command: &str) -> CommandBuilder {
         }
         "cmd" => {
             if !command.is_empty() {
-                cmd.args(["/k", command]);
+                // portable-pty writes a `"` inside an argument as `\"`, which cmd does not understand. So cmd gets its quotes from a
+                // variable it expands while reading the line; /s strips only the outer quotes portable-pty adds.
+                cmd.env("SSH_CLAUDE_Q", "\"");
+                cmd.args(["/s", "/k", &command.replace('"', "%SSH_CLAUDE_Q%")]);
             }
         }
         _ => {
@@ -59,7 +65,8 @@ pub fn build_command(shell: &str, command: &str) -> CommandBuilder {
                 let again = format!("exec {} {}", quote(shell, shell), login.join(" "));
                 // -i as well: with -c a login shell skips ~/.zshrc, where claude's folder is usually added to PATH.
                 if cfg!(target_os = "macos") { cmd.arg("-i"); }
-                cmd.args(["-c", &format!("{command}; {again}")]);
+                // a new line, not `;`: a command ending in `&` or a `# comment` would otherwise break or swallow the exec
+                cmd.args(["-c", &format!("{command}\n{again}")]);
             }
         }
     }
@@ -127,6 +134,8 @@ mod tests {
         assert_eq!(quote("pwsh", "it's"), "'it''s'");
         assert_eq!(quote("/bin/bash", "it's"), "'it'\\''s'");
         assert_eq!(quote("cmd.exe", "a b"), "\"a b\"");
+        assert_eq!(quote("powershell.exe", "O’Brien‘s"), "'O’’Brien‘‘s'", "typographic quotes also end a PowerShell string");
+        assert_eq!(quote("/usr/bin/fish", r"a\'b\"), r"'a\\\'b\\'");
     }
 
     #[test]
@@ -136,10 +145,11 @@ mod tests {
         };
         assert_eq!(argv("pwsh", ""), ["pwsh", "-NoLogo"]);
         assert_eq!(argv("powershell.exe", "claude x"), ["powershell.exe", "-NoLogo", "-NoExit", "-Command", "claude x"]);
-        assert_eq!(argv("cmd.exe", "dir"), ["cmd.exe", "/k", "dir"]);
-        let z = argv("/bin/zsh", "claude x");
+        assert_eq!(argv("cmd.exe", "dir"), ["cmd.exe", "/s", "/k", "dir"]);
+        assert_eq!(argv("cmd.exe", r#"x "a b""#), ["cmd.exe", "/s", "/k", "x %SSH_CLAUDE_Q%a b%SSH_CLAUDE_Q%"]);
+        let z = argv("/bin/zsh", "claude x &");
         assert!(z.contains(&"-c".to_string()), "{z:?}");
-        assert!(z.last().unwrap().starts_with("claude x; exec '/bin/zsh'"), "{z:?}");
+        assert!(z.last().unwrap().starts_with("claude x &\nexec '/bin/zsh'"), "{z:?}");
         assert_eq!(argv("/bin/zsh", "").len(), if cfg!(target_os = "macos") { 2 } else { 1 });
     }
 
@@ -173,6 +183,37 @@ mod tests {
             assert!(seen.contains("FOUND-"), "{shell} did not find sshctl by name; it printed: {seen:?}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A program started from cmd gets a quoted path with a space as one argument (no `\"`), and `%NAME%` typed by the user still expands.
+    #[cfg(windows)]
+    #[test]
+    fn cmd_passes_a_quoted_path_as_one_argument() {
+        use portable_pty::{native_pty_system, PtySize};
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("ssh-claude-cmdq-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let show = dir.join("show.cmd");
+        std::fs::write(&show, "@echo GOT-[%~1]-[%~2]-END\r\n").unwrap();
+        let pair = native_pty_system().openpty(PtySize { rows: 24, cols: 200, pixel_width: 0, pixel_height: 0 }).unwrap();
+        let line = format!("{} {} %USERNAME%", quote("cmd.exe", &show.display().to_string()), quote("cmd.exe", r"C:\a b\x.json"));
+        let mut cmd = build_command("cmd.exe", &line);
+        cmd.env("USERNAME", "uu");
+        let mut child = pair.slave.spawn_command(cmd).unwrap();
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let mut writer = pair.master.take_writer().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let mut b = [0u8; 4096]; while let Ok(n) = reader.read(&mut b) { if n == 0 || tx.send(String::from_utf8_lossy(&b[..n]).into_owned()).is_err() { break; } } });
+        let (mut seen, end) = (String::new(), std::time::Instant::now() + std::time::Duration::from_secs(20));
+        while !seen.contains("-END") && std::time::Instant::now() < end {
+            if let Ok(c) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                if c.contains("[6n") { let _ = writer.write_all(b"\x1b[1;1R"); }
+                seen.push_str(&c);
+            }
+        }
+        let _ = child.kill();
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(seen.contains(r"GOT-[C:\a b\x.json]-[uu]-END"), "cmd printed: {seen:?}");
     }
 
     #[test]

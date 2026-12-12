@@ -62,6 +62,9 @@ pub struct Hub {
     tokens: Mutex<Vec<(String, Viewer, Option<u32>)>>, // AI tokens: the app's own (the desktop window), and one per terminal a web user started
 }
 
+/// The longest an AI may make one command wait: a command that never stops printing holds the session's run lock until then.
+const MAX_WAIT_MS: u64 = 600_000;
+
 /// Actions that only look. Everything else changes the app and waits for the user to approve it in the window.
 fn is_read(action: &str) -> bool {
     ["status", "sessions", "netbox_preview", "settings_get", "prompt_get", "plugin_list", "plugin_run", "plugin_read", "policy_get", "tftp_status"].contains(&action)
@@ -104,13 +107,13 @@ impl Hub {
 
     /// Ask the app window to do something. A change waits (up to 2 minutes) for the user to approve it.
     pub async fn app(&self, action: &str, args: Value) -> Result<String, String> {
-        if action == "tftp_status" {
-            return Ok(self.tftp_text()); // read-only and answered here, not by the window
+        if action == "tftp_status" && self.bridge.enabled.load(Ordering::SeqCst) {
+            return Ok(self.tftp_text()); // read-only and answered here, not by the window; with AI app control off, bridge.call refuses it
         }
         // A NetBox preview fetches the whole inventory; a change also waits up to 2 minutes for the user (the window gives up at 195 s).
         let wait = Duration::from_secs(match action { "netbox_preview" => 120, "plugin_run" => 200, a if is_read(a) => 30, _ => 200 });
         let v = self.bridge.call(action, args, wait).await?;
-        Ok(v.as_str().map(String::from).unwrap_or_else(|| serde_json::to_string_pretty(&v).unwrap_or_default()))
+        Ok(self.scrub(v.as_str().map(String::from).unwrap_or_else(|| serde_json::to_string_pretty(&v).unwrap_or_default())))
     }
 
     /// What the AI is told about the TFTP server: on or off, and where a device should send files.
@@ -153,7 +156,9 @@ Files are plain names in that one folder (no sub-folders). A file the device wri
     }
 
     fn scrub(&self, s: String) -> String {
-        self.secrets.lock().unwrap().iter().fold(s, |t, v| if v.chars().count() < 4 { replace_word(&t, v) } else { t.replace(v.as_str(), "[secret]") })
+        let mut secrets = self.secrets.lock().unwrap().clone();
+        secrets.sort_by_key(|v| std::cmp::Reverse(v.len())); // longest first, so a secret that starts another does not leave the other's tail
+        secrets.iter().fold(s,|t, v| if v.chars().count() < 4 { replace_word(&t, v) } else { t.replace(v.as_str(), "[secret]") })
     }
 
     /// A new session id. Its owner is the current viewer from this moment on, so what the session prints while it is still connecting
@@ -254,7 +259,14 @@ Files are plain names in that one folder (no sub-folders). A file the device wri
         if e.session.is_closed() {
             return Err(format!("session {:?} is disconnected", e.name));
         }
-        Ok((e.session.clone(), e.pager.clone(), e.name.clone()))
+        Ok((e.session.clone(), self.pager_of(e), e.name.clone()))
+    }
+
+    /// The session's pager commands, typed around the AI's: the AI can set them (app_control edit), so one the policy blocks is left out.
+    fn pager_of(&self, e: &Entry) -> (String, String) {
+        let engine = self.policy();
+        let ok = |c: &String| if c.is_empty() || engine.evaluate(c, Source::Ai).action == Action::Block { String::new() } else { c.clone() };
+        (ok(&e.pager.0), ok(&e.pager.1))
     }
 
     pub fn list(&self) -> String {
@@ -314,7 +326,7 @@ Files are plain names in that one folder (no sub-folders). A file the device wri
         if commands.iter().any(|c| c.contains("{{secret:")) {
             return Err("These commands contain {{secret:...}} placeholders. The app fills those in only when the USER pastes: call app_control propose_commands with the commands so the user reviews them and pastes. Do not try to send them yourself.".into());
         }
-        match self.run_batch_inner(which, commands, max_wait_ms).await {
+        match self.run_batch_inner(which, commands, max_wait_ms.min(MAX_WAIT_MS)).await {
             Ok(o) => Ok(self.scrub(o)),
             Err(e) => Err(self.scrub(e)),
         }
@@ -365,6 +377,7 @@ Files are plain names in that one folder (no sub-folders). A file the device wri
         if commands.iter().any(|c| c.contains("{{secret:")) {
             return Err("These commands contain {{secret:...}} placeholders. Call app_control propose_commands instead.".into());
         }
+        let max_wait_ms = max_wait_ms.min(MAX_WAIT_MS);
         let targets = self.targets(&names)?;
         let (cmds, skipped) = clean_batch(&commands.join("
 "));
@@ -421,7 +434,7 @@ Files are plain names in that one folder (no sub-folders). A file the device wri
         let mut out: Vec<(Arc<Session>, (String, String), String)> = vec![];
         if names.iter().any(|n| n.trim().eq_ignore_ascii_case("all")) {
             let v = self.sessions.lock().unwrap();
-            out = v.iter().filter(|e| self.scope.visible_now(Kind::Ssh, e.id) && !e.session.is_closed()).map(|e| (e.session.clone(), e.pager.clone(), e.name.clone())).collect();
+            out = v.iter().filter(|e| self.scope.visible_now(Kind::Ssh, e.id) && !e.session.is_closed()).map(|e| (e.session.clone(), self.pager_of(e), e.name.clone())).collect();
         } else {
             for n in names {
                 let t = self.resolve(Some(n))?;
@@ -510,7 +523,22 @@ pub async fn serve(hub: Arc<Hub>, listener: std::net::TcpListener, ready: Arc<At
     axum::serve(listener, app).await
 }
 
+/// Only this computer's own names: a web page reaching the port (DNS rebinding, a form posted to localhost) has a foreign Host or Origin.
+/// The token already stops such a page; this is the check the MCP spec asks for on top.
+fn local_request(h: &HeaderMap) -> bool {
+    let loopback = |v: &str| {
+        let v = v.to_ascii_lowercase();
+        let host = v.rsplit_once(':').filter(|(_, p)| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())).map_or(v.as_str(), |(h, _)| h);
+        ["127.0.0.1", "localhost", "[::1]"].contains(&host)
+    };
+    let origin = |v: &str| v.strip_prefix("http://").or_else(|| v.strip_prefix("https://")).is_some_and(|o| loopback(o.trim_end_matches('/')));
+    h.get("host").map_or(true, |v| v.to_str().is_ok_and(loopback)) && h.get("origin").map_or(true, |v| v.to_str().is_ok_and(origin))
+}
+
 async fn auth(State(h): State<Arc<Hub>>, req: Request<axum::body::Body>, next: Next) -> Response {
+    if !local_request(req.headers()) {
+        return (StatusCode::FORBIDDEN, "only programs on this computer may use this server (the Host or Origin header is not local)").into_response();
+    }
     let who = req.headers().get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).and_then(|t| h.viewer_for(t));
     match who {
         Some(v) => scope::VIEWER.scope(v, next.run(req)).await, // the request runs as the owner of the token
@@ -530,14 +558,16 @@ fn reply(r: Result<String, String>) -> (StatusCode, String) {
         Err(e) => (StatusCode::FORBIDDEN, e),
     }
 }
-fn session_header(h: &HeaderMap) -> Option<&str> {
-    h.get("x-session").and_then(|v| v.to_str().ok())
+/// The session named in X-Session. sshctl sends a name like "zürich" as raw UTF-8, which `to_str` refuses: that must still pick
+/// that session (or none), never fall back to the active tab.
+fn session_header(h: &HeaderMap) -> Option<String> {
+    h.get("x-session").map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
 }
 async fn send_h(State(h): State<Arc<Hub>>, headers: HeaderMap, body: String) -> (StatusCode, String) {
-    reply(h.run(session_header(&headers), &body, 10_000).await)
+    reply(h.run(session_header(&headers).as_deref(), &body, 10_000).await)
 }
 async fn screen_h(State(h): State<Arc<Hub>>, headers: HeaderMap) -> (StatusCode, String) {
-    reply(h.screen(session_header(&headers)))
+    reply(h.screen(session_header(&headers).as_deref()))
 }
 async fn sessions_h(State(h): State<Arc<Hub>>) -> (StatusCode, String) {
     (StatusCode::OK, h.list())
@@ -589,7 +619,9 @@ settings_get {} | settings_set {shell?, idleLock?, highlights?} (highlights is t
 
 async fn call(h: &Hub, p: &Value) -> Value {
     let a = &p["arguments"];
-    let which = a["session"].as_str();
+    // a session given as a number (an id) or anything else names that, never "the active tab"
+    let named = match &a["session"] { Value::Null => None, Value::String(s) => Some(s.clone()), v => Some(v.to_string()) };
+    let which = named.as_deref();
     let out = match p["name"].as_str() {
         Some("ssh_list_sessions") => Ok(h.list()),
         Some("ssh_send") => match a["text"].as_str() {
@@ -613,10 +645,19 @@ async fn call(h: &Hub, p: &Value) -> Value {
     }
 }
 
-async fn rpc(State(h): State<Arc<Hub>>, Json(req): Json<Value>) -> Response {
+async fn rpc(State(h): State<Arc<Hub>>, body: String) -> Response {
+    let error = |id: Value, code: i32, message: String| Json(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})).into_response();
+    let req = match serde_json::from_str::<Value>(&body) {
+        Ok(v) if v.is_object() => v,
+        Ok(_) => return error(Value::Null, -32600, "one JSON-RPC request object per POST (batches are not supported)".into()),
+        Err(e) => return error(Value::Null, -32700, format!("parse error: {e}")),
+    };
     let Some(id) = req.get("id").cloned() else {
         return StatusCode::ACCEPTED.into_response(); // notification, no reply
     };
+    if req.get("method").is_none() {
+        return StatusCode::ACCEPTED.into_response(); // a response from the client: this server never asks, so nothing to match
+    }
     let result = match req["method"].as_str().unwrap_or("") {
         "initialize" => json!({
             "protocolVersion": req["params"]["protocolVersion"],
@@ -625,10 +666,7 @@ async fn rpc(State(h): State<Arc<Hub>>, Json(req): Json<Value>) -> Response {
         "tools/list" => json!({"tools": tools()}),
         "tools/call" => call(&h, &req["params"]).await,
         "ping" => json!({}),
-        m => {
-            let err = json!({"code": -32601, "message": format!("unknown method {m}")});
-            return Json(json!({"jsonrpc": "2.0", "id": id, "error": err})).into_response();
-        }
+        m => return error(id, -32601, format!("unknown method {m}")),
     };
     Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
 }
@@ -639,11 +677,17 @@ mod tests {
 
     /// Raw HTTP so the test needs no client crate. Returns (status, body).
     async fn http(port: u16, method: &str, path: &str, token: Option<&str>, body: &str) -> (u16, String) {
+        http_with(port, method, path, token, "Host: 127.0.0.1\r\n".as_bytes(), body).await
+    }
+    /// `head`: raw header lines (bytes, so a test can send what sshctl sends: UTF-8 in a header).
+    async fn http_with(port: u16, method: &str, path: &str, token: Option<&str>, head: &[u8], body: &str) -> (u16, String) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
-        let req = format!("{method} {path} HTTP/1.1\r\nHost: x\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-        s.write_all(req.as_bytes()).await.unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\n").into_bytes();
+        req.extend_from_slice(head);
+        req.extend_from_slice(format!("{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+        s.write_all(&req).await.unwrap();
         let mut raw = String::new();
         s.read_to_string(&mut raw).await.unwrap();
         let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
@@ -889,7 +933,72 @@ mod tests {
         assert!(h.app("tftp_on", json!({})).await.is_err());
         h.tftp.start(std::env::temp_dir().join(format!("ssh-claude-tftp-hub-{}", std::process::id())), 0, crate::tftp::anyone()).await.unwrap();
         assert!(h.app("tftp_status", json!({})).await.unwrap().starts_with("TFTP server: ON"));
+        h.bridge.enabled.store(false, Ordering::SeqCst);
+        assert!(h.app("tftp_status", json!({})).await.unwrap_err().contains("turned off"), "AI app control off refuses every app request");
         h.tftp.stop();
+    }
+
+    #[tokio::test]
+    async fn a_page_on_another_site_is_refused_even_with_the_token() {
+        let (_hub, port) = start().await;
+        let get = |head: &'static str| http_with(port, "GET", "/sessions", Some("secret-token"), head.as_bytes(), "");
+        for bad in ["Host: evil.example\r\n", "Host: 127.0.0.1.evil.example:80\r\n", "Host: 127.0.0.1\r\nOrigin: http://evil.example\r\n",
+                    "Host: localhost\r\nOrigin: null\r\n", "Host: localhost\r\nOrigin: http://localhost.evil.example\r\n"] {
+            assert_eq!(get(bad).await.0, 403, "{bad:?}");
+        }
+        for ok in ["Host: 127.0.0.1:8765\r\n", "Host: localhost\r\n", "Host: [::1]:9\r\n", "Host: LOCALHOST:1\r\nOrigin: http://localhost:3000\r\n"] {
+            assert_eq!(get(ok).await.0, 200, "{ok:?}");
+        }
+        assert_eq!(http(port, "POST", "/mcp", Some("wrong"), "{}").await.0, 401, "a local caller still needs the token");
+    }
+
+    #[tokio::test]
+    async fn a_named_session_is_used_or_refused_never_swapped_for_the_active_tab() {
+        let (hub, port) = start().await;
+        open_as(&hub, Viewer::desktop(), "core"); // the active tab
+        let z = open_as(&hub, Viewer::desktop(), "zürich");
+        let screen = |name: &str| http_with(port, "GET", "/screen", Some("secret-token"), format!("Host: 127.0.0.1\r\nX-Session: {name}\r\n").into_bytes().leak(), "");
+        assert_eq!(screen("zürich").await.0, 200, "UTF-8 in the header, as sshctl sends it");
+        assert_eq!(screen("zürich-x").await.0, 403, "an unknown name is an error, not the active tab");
+        let read = |session: Value| json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "ssh_read_screen", "arguments": {"session": session}}}).to_string();
+        let (_, out) = http(port, "POST", "/mcp", Some("secret-token"), &read(json!(z))).await;
+        assert!(!out.contains("isError"), "an id given as a number: {out}");
+        let (_, out) = http(port, "POST", "/mcp", Some("secret-token"), &read(json!(999))).await;
+        assert!(out.contains("isError") && out.contains("no session named"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn bad_json_rpc_gets_an_error_not_silence() {
+        let (_hub, port) = start().await;
+        let post = |body: &'static str| http(port, "POST", "/mcp", Some("secret-token"), body);
+        let (code, out) = post("{not json").await;
+        assert!(code == 200 && out.contains("-32700"), "{code} {out}");
+        let (code, out) = post(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#).await;
+        assert!(code == 200 && out.contains("-32600"), "{code} {out}");
+        assert_eq!(post(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).await.0, 202);
+        assert_eq!(post(r#"{"jsonrpc":"2.0","id":7,"result":{}}"#).await.0, 202, "a response from the client is not an unknown method");
+        let (code, out) = post(r#"{"jsonrpc":"2.0","id":2,"method":"nope"}"#).await;
+        assert!(code == 200 && out.contains("-32601") && out.contains(r#""id":2"#), "{out}");
+    }
+
+    #[test]
+    fn a_secret_that_starts_a_longer_one_does_not_leave_its_tail() {
+        let h = Hub::new("t".into());
+        h.add_secrets(vec!["abcd1".into(), "abcd1234".into()]);
+        assert_eq!(h.scrub("pw abcd1234 and abcd1".into()), "pw [secret] and [secret]");
+    }
+
+    #[test]
+    fn a_pager_command_the_policy_blocks_is_not_typed() {
+        let h = Hub::new("t".into());
+        let rule = policy::Rule { id: "no-reload".into(), enabled: true, action: Action::Block, kind: policy::Kind::Regex, pattern: "^reload".into(), source: policy::Applies::Any, note: String::new() };
+        h.set_policy(policy::Policy { rules: vec![rule], default: Action::Confirm, default_note: String::new(), rev: 1 }.compile().unwrap());
+        let id = open_as(&h, Viewer::desktop(), "core");
+        scope::VIEWER.sync_scope(Viewer::desktop(), || {
+            h.set_pager(id, "reload".into(), "terminal no length".into()); // as an approved app_control edit could set it
+            assert_eq!(h.resolve(None).unwrap().1, (String::new(), "terminal no length".to_string()));
+            assert_eq!(h.targets(&["all".into()]).unwrap()[0].1, (String::new(), "terminal no length".to_string()));
+        });
     }
 
     #[test]

@@ -22,15 +22,34 @@ fn http(method: &str, path: &str, session: Option<&str>, body: &str) -> std::io:
     Ok((code, body.to_string()))
 }
 
-fn main() {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let mut session = None;
-    if let Some(i) = args.iter().position(|a| a == "--session" || a == "-s") {
-        if i + 1 < args.len() {
-            session = Some(args.remove(i + 1));
+/// Take `--session NAME` / `-s NAME` from before the command text. One after it is refused: in `send ping 10.0.0.1 -s 1500` it may
+/// be part of the command, and guessing either way could send the command to another device (session id 1500) or the wrong text.
+fn split_session(mut args: Vec<String>) -> Result<(Option<String>, Vec<String>), String> {
+    let (mut session, mut i, mut words) = (None, 0, 0);
+    while i < args.len() {
+        if args[i] == "--session" || args[i] == "-s" {
+            args.remove(i);
+            if i < args.len() {
+                session = Some(args.remove(i));
+            }
+        } else if words == 1 {
+            break; // the subcommand, then the first word of its text: options end here
+        } else {
+            words += 1;
+            i += 1;
         }
-        args.remove(i);
     }
+    if args[i.min(args.len())..].iter().any(|a| a == "--session" || a == "-s") {
+        return Err("put --session NAME before the command, and quote the command: sshctl send --session NAME \"<command>\"".into());
+    }
+    Ok((session, args))
+}
+
+fn main() {
+    let (session, args) = split_session(std::env::args().skip(1).collect()).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
     let s = session.as_deref();
     let res = match args.first().map(String::as_str) {
         Some("send") if args.len() > 1 => http("POST", "/send", s, &args[1..].join(" ")),
@@ -62,5 +81,25 @@ fn main() {
             eprintln!("cannot reach the Smart SSH Console app ({e}); is it running?");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_session;
+
+    fn split(a: &[&str]) -> Result<(Option<String>, Vec<String>), String> {
+        split_session(a.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn the_session_option_comes_before_the_command_text() {
+        let core = |rest: &[&str]| Ok((Some("core".to_string()), rest.iter().map(|s| s.to_string()).collect::<Vec<_>>()));
+        assert_eq!(split(&["send", "--session", "core", "show ver"]), core(&["send", "show ver"]));
+        assert_eq!(split(&["-s", "core", "send", "show", "ver"]), core(&["send", "show", "ver"]));
+        assert_eq!(split(&["screen", "-s", "core"]), core(&["screen"]));
+        assert_eq!(split(&["send", "ping 1.1.1.1 -s 1500"]).unwrap().0, None, "inside the quoted command it is text");
+        assert!(split(&["send", "ping", "10.0.0.1", "-s", "2"]).is_err(), "never a guess that could pick session id 2");
+        assert!(split(&["send", "show ver", "--session", "core"]).is_err(), "refused rather than sent to the active tab");
     }
 }

@@ -21,6 +21,7 @@ pub fn pty_start(app: tauri::AppHandle, st: State<App>, rows: u16, cols: u16, co
 #[allow(clippy::too_many_arguments)]
 pub fn pty_spawn(app: &tauri::AppHandle, st: &App, id: u32, rows: u16, cols: u16, command: String, shell: String, dir: Option<String>,
              owner: &scope::Viewer, token: &str, mcp_cfg: &str) -> Result<(), String> {
+    let (rows, cols) = (rows.min(ssh::SIZE_MAX), cols.min(ssh::SIZE_MAX)); // a huge size would allocate a huge screen
     // `shell` empty = the OS default (PowerShell on Windows, $SHELL on macOS and Linux).
     let shell = if shell.trim().is_empty() { shell::default_shell() } else { shell.trim().to_string() };
     let typed = command.clone();
@@ -43,9 +44,11 @@ pub fn pty_spawn(app: &tauri::AppHandle, st: &App, id: u32, rows: u16, cols: u16
     if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
         shell::put_on_path(&mut cmd, &dir);
     }
-    let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
-    let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-    let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+    let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+    let (mut reader, writer) = match pair.master.try_clone_reader().and_then(|r| Ok((r, pair.master.take_writer()?))) {
+        Ok(rw) => rw,
+        Err(e) => { let _ = child.kill(); let _ = child.wait(); return Err(e.to_string()); } // not left running with nothing to read it
+    };
     let nz = |n: u16| std::num::NonZeroU16::new(n.max(1)).unwrap();
     let parser = Arc::new(Mutex::new(vt100::Parser::new(nz(rows), nz(cols), 2000)));
     let dead = Arc::new(AtomicBool::new(false));
@@ -59,11 +62,7 @@ pub fn pty_spawn(app: &tauri::AppHandle, st: &App, id: u32, rows: u16, cols: u16
                 break;
             }
             carry.extend_from_slice(&buf[..n]);
-            // Hold back a split multi-byte char until the next read.
-            let ok = match std::str::from_utf8(&carry) {
-                Ok(_) => carry.len(),
-                Err(e) => e.valid_up_to(),
-            };
+            let ok = log::utf8_ready(&carry);
             parser.lock().unwrap().process(&carry[..ok]);
             let s = String::from_utf8_lossy(&carry[..ok]).into_owned();
             carry.drain(..ok);
@@ -146,6 +145,7 @@ pub fn pty_resize(st: State<App>, id: u32, rows: u16, cols: u16) {
     if !st.hub.scope.visible_now(scope::Kind::Pty, id) {
         return;
     }
+    let (rows, cols) = (rows.min(ssh::SIZE_MAX), cols.min(ssh::SIZE_MAX));
     if let Some(p) = st.ptys.lock().unwrap().get(&id) {
         let _ = p.master.resize(size(rows, cols));
         if let (Some(r), Some(c)) = (std::num::NonZeroU16::new(rows), std::num::NonZeroU16::new(cols)) {
@@ -159,8 +159,11 @@ pub fn pty_kill(st: State<App>, id: u32) {
     if !st.hub.scope.visible_now(scope::Kind::Pty, id) {
         return;
     }
-    if let Some(mut p) = st.ptys.lock().unwrap().remove(&id) {
-        let _ = p.child.kill(); // dropping the master also closes the pseudo console
+    let p = st.ptys.lock().unwrap().remove(&id); // out of the list first: the waiting below must not hold up the other terminals
+    if let Some(mut p) = p {
+        // dropping the master also closes the pseudo console. On Unix, kill() reaps a child that quits on SIGHUP but not one it
+        // then has to SIGKILL; wait so that one is not left a zombie until the app quits.
+        if p.child.kill().is_ok() { let _ = p.child.wait(); }
     }
 }
 

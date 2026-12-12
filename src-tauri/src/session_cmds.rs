@@ -37,7 +37,6 @@ pub async fn ssh_connect(
     let cfg = config_load(app.clone()).unwrap_or(Value::Null);
     let id = st.hub.alloc_id();
     let label = if name.trim().is_empty() { host.clone() } else { name.trim().to_string() };
-    let log_path = match &log { Some(o) => Some(start_log(&st, id, o, &label, &host)?), None => None };
     let (a1, a2, logs) = (app.clone(), app.clone(), st.logs.clone());
     let logs2 = logs.clone();
     // Host keys are checked unless the saved setting says false. Read here, not taken from the caller, so a web page cannot switch it off.
@@ -55,6 +54,8 @@ pub async fn ssh_connect(
         let jhost = j["host"].as_str().unwrap_or("").to_string();
         net.jump = Some(ssh::Jump { keys: host_keys(&jhost, jport), host: jhost, port: jport, user: juser, auth: jauth });
     }
+    // opened last, so a setting refused above leaves no log file held open
+    let log_path = match &log { Some(o) => Some(start_log(&st, id, o, &label, &host)?), None => None };
     let s = ssh::Session::connect(
         &host, port, &user, auth, rows, cols, keys, net,
         feeder(a1, logs, id),
@@ -128,6 +129,9 @@ pub async fn ssh_send_login(st: State<'_, App>, id: u32, credential: String, fie
         }
     })?;
     let s = session(&st, id).ok_or("That session is gone.")?;
+    if field == "password" {
+        st.hub.add_secrets(vec![text.clone()]); // a device that echoes it (or a wrong prompt) must not show it to the AI
+    }
     s.send(&text).await.map_err(|e| e.to_string())
 }
 
@@ -256,8 +260,8 @@ pub async fn tcp_connect(
     let h2 = host.clone();
     let s = tokio::task::spawn_blocking(move || tcp::open(&h2, port, telnet, term.as_deref().unwrap_or("").trim(), rows, cols, feeder(a1, logs, id),
         move || { logs2.lock().unwrap().remove(&id); emit_all(&a2, "ssh-closed", json!({"id": id})); }))
-        .await.map_err(|e| e.to_string())?
-        .map_err(|e| { st.logs.lock().unwrap().remove(&id); e.to_string() })?;
+        .await.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string()))
+        .map_err(|e| { st.logs.lock().unwrap().remove(&id); e })?;
     let s = Arc::new(s);
     let name = st.hub.add(id, &label, format!("{host}:{port} {}", if telnet { "telnet" } else { "tcp" }), s.clone(), (poff.trim().into(), pon.trim().into()));
     emit_all(&app, "ssh-opened", json!({"id": id, "name": name}));
