@@ -44,7 +44,7 @@
 
   function tapOutput(id, bytes) {
     const s = ssh.get(id);
-    if (!s) { (tapPending[id] ??= []).push(bytes); return; } // the tab is not registered yet: kept for tapReady
+    if (!s) { const p = (tapPending[id] ??= []); if (p.push(bytes) > 2000) p.shift(); return; } // the tab is not registered yet: kept for tapReady (bounded, as route() in core.js)
     feedTap(s, bytes);
   }
   function tapReady(id) { // called once the tab exists, so the first lines of output (a login prompt) are not missed

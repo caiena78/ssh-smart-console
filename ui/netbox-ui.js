@@ -291,8 +291,11 @@
     const incoming = Array.isArray(doc) ? doc : doc.sessions;
     if (!Array.isArray(incoming)) { toast("That file does not contain a list of sessions.", "error"); return; }
     let added = 0, skipped = 0;
-    for (const s of incoming) {
-      if (!s || typeof s !== "object") { skipped++; continue; }
+    for (const raw of incoming) {
+      if (!raw || typeof raw !== "object") { skipped++; continue; }
+      const s = { ...raw }; // the file can come from anyone: no hidden characters in what the sidebar, tabs and the AI show
+      for (const k of ["folder", "name", "port"]) if (s[k] != null) s[k] = ST.plain(s[k]); // these are made text below whatever they are
+      for (const k of ["host", "user", "jump"]) if (typeof s[k] === "string") s[k] = ST.plain(s[k]); // these must already be text
       const serial = s.type === "serial", net = s.type === "telnet" || s.type === "tcp";
       const valid = serial ? typeof s.port === "string" && s.port : net ? typeof s.host === "string" && s.host : typeof s.host === "string" && s.host && typeof s.user === "string" && s.user;
       if (!valid) { skipped++; continue; }
@@ -302,14 +305,15 @@
         : !isSerial(o) && !isNet(o) && o.host === s.host && o.user === s.user && String(o.port || 22) === String(s.port || 22)));
       if (dup) { skipped++; continue; }
       // Only known fields are copied, as text. Nothing from the file can add a login reference or anything else.
-      const common = { folder: String(s.folder || ""), poff: String(s.poff || ""), pon: String(s.pon || "") };
+      const extra = ST.importedExtras(s, PRESETS); // pager commands only from the presets, no key file on a network share
+      const common = { folder: String(s.folder || ""), poff: extra.poff, pon: extra.pon };
       sessions.push(serial
         ? { ...common, type: "serial", name: String(s.name || s.port), port: s.port, baud: String(+s.baud > 0 ? +s.baud : 9600),
             data: ["5", "6", "7", "8"].includes(String(s.data)) ? String(s.data) : "8",
             parity: ["odd", "even"].includes(s.parity) ? s.parity : "none", stop: String(s.stop) === "2" ? "2" : "1",
             flow: ["hardware", "software"].includes(s.flow) ? s.flow : "none" }
         : net ? { ...common, type: s.type, name: String(s.name || s.host), host: s.host, port: String(+s.port > 0 ? +s.port : s.type === "telnet" ? 23 : "") }
-        : { ...common, name: String(s.name || s.host), host: s.host, port: String(s.port || "22"), user: s.user, key: String(s.key || ""),
+        : { ...common, name: String(s.name || s.host), host: s.host, port: String(s.port || "22"), user: s.user, key: extra.key,
             ...(typeof s.jump === "string" && s.jump ? { jump: s.jump } : {}) });
       added++;
     }

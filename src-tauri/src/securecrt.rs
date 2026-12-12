@@ -78,7 +78,7 @@ pub fn read_tree(root: &Path) -> (Vec<Value>, usize) {
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             let (path, fname) = (e.path(), e.file_name().to_string_lossy().to_string());
-            if path.is_dir() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) { // not a link or junction: one pointing back up would read the tree over and over
                 if depth < 12 { walk(&path, &if rel.is_empty() { fname } else { format!("{rel}/{fname}") }, depth + 1, out, skipped); }
             } else if let Some(stem) = fname.strip_suffix(".ini") {
                 if stem.starts_with("__") || stem == "Default" || stem == "Default_LocalShell" || out.len() >= 5000 { continue; } // SecureCRT's own bookkeeping

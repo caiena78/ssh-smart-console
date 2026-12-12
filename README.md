@@ -346,6 +346,8 @@ Export writes a JSON file; import reads one. Both use the same shape (a bare lis
 ```
 
 - Only those fields are read. Anything else in the file is ignored.
+- A file can come from anyone, so the pager commands are kept only when they are one of the built-in presets (Cisco IOS, Aruba / HP, Juniper, Huawei); other pager commands are left empty, since the app types them around the AI's commands. Set them again in the session's options.
+- A key file on a network share (`\\server\share\...` or `//server/...`) is dropped, so opening an imported session never makes this computer contact a server named in the file. Hidden characters (control, zero-width, text-direction) in names and folders become spaces. Files over 64 MB are refused. The same rules apply to a SecureCRT import.
 - A session with the same folder, host, port, and username as an existing one is skipped.
 - Exported files contain **no passwords** and no vault references.
 
@@ -676,7 +678,7 @@ A live summary shows what would happen before you press Apply, for example "33 s
 - **Choose "None"** to remove the saved login from the chosen sessions. They keep their username and simply ask for a password.
 - **Undo.** Before each bulk change the app keeps a copy of your sessions. The dialog then offers **Undo the last bulk change**, which puts your whole session list back after a second confirming click, so anything you changed after that is undone too. Only one copy is kept.
 
-**For devices synced from NetBox,** set the login in **NetBox settings → How it appears → Saved login** instead. A sync sets that login on every synced session each time, so a login applied by hand to those sessions is replaced at the next sync. The dialog warns you when your choice includes NetBox sessions.
+**For devices synced from NetBox,** set the login in **NetBox settings → How it appears → Saved login** instead. When NetBox settings set a login (a saved login or a username), a sync sets it on every synced session each time, so a login applied by hand to those sessions is replaced at the next sync. When they set none, a login applied by hand to a synced session is kept. The dialog warns you when your choice includes NetBox sessions.
 
 Two housekeeping rules keep things consistent: editing a login's **username** updates the username shown on every session using it, and **deleting** a login detaches the sessions that used it (they fall back to asking for a password) instead of leaving them pointing at nothing.
 
@@ -801,7 +803,7 @@ Warnings in the preview: sessions that have no login (no saved login and no user
 - **Certificates.** The client uses your operating system's certificate store, so a NetBox signed by an internal CA works once your computer trusts that CA.
 - **Token styles.** Older NetBox tokens (`Token …`) and the newer `nbt_…` tokens (`Bearer …`) are both supported, chosen from the token's prefix.
 - **Paging.** Offset and cursor paging both work, because the app simply follows NetBox's "next" link, always back to the address you configured.
-- **Not included yet:** console-server port sync, automatic periodic sync, and a command-line way to run a sync.
+- **Not included yet:** automatic periodic sync, and a command-line way to run a sync.
 
 ## Plugins
 
@@ -966,7 +968,7 @@ A small TFTP server is built in, so a switch or router can `copy` its config or 
 
 - **Off by default.** It never starts by itself, not even if it was on last time. Turn it on and off under **View → TFTP server...**, where you also pick the folder (default: a `tftp` folder in the settings folder) and the UDP port (default 69).
 - **Connection log (off by default).** Tick **Log connections** in the TFTP window to keep `tftp-connections.log` in the settings folder (not the TFTP folder, so a device cannot read it): one line per request with the device's address, read or write, the file name, and whether it was done, failed or refused. It changes at once, even while the server is on. File contents are never logged.
-- **One flat folder.** Files are served by plain name; names with a path (`../x`, `a/b`) are refused. A file a device writes replaces one of the same name, up to 4 GiB, but only when the whole file has arrived: it is written to a temporary `name.<port>.part` file first, so an upload that fails or is cut off leaves the existing file alone. (If the app is stopped in the middle of an upload, a stray `.part` file can stay behind; delete it.)
+- **One flat folder.** Files are served by plain name; names with a path (`../x`, `a/b`), a `:`, hidden characters (control, bidi, zero-width), or a Windows device name (`COM1`, `con`, `nul.cfg`, which would open the device rather than a file) are refused. A file a device writes replaces one of the same name, up to 4 GiB, but only when the whole file has arrived: it is written to a temporary `name.<port>.part` file first, so an upload that fails or is cut off leaves the existing file alone. (If the app is stopped in the middle of an upload, a stray `.part` file can stay behind; delete it.)
 - **Claude can see it, not change it.** `app_control tftp_status` (or `sshctl app tftp_status`) says whether it is on, the port, the folder, the files in it, and the address each open session should use to reach this computer. Claude then sends the device's own copy command with `ssh_send`, for example `copy running-config tftp://10.1.1.9/core-1.cfg` or `copy tftp://10.1.1.9/image.bin flash:`, under your normal policy. If it is off, Claude says so and asks you. It cannot be turned on from the web interface either.
 - **No login, so it checks who is asking.** TFTP has no login, so while it is on only these source addresses are served: this computer, the **devices of your open sessions** (the address each session connects to; a host name is looked up), and any addresses or ranges you list under **Also allow these addresses** (for example `10.1.2.0/24, 10.5.0.9`; `0.0.0.0/0` allows every address). Anyone else gets a TFTP "Access violation" error and nothing is read or written. A device that sends TFTP from a different address than you SSH to (a loopback or source interface) must be listed. An allowed device can still read and replace the files in the folder, so turn it off when you are done, and allow UDP on the port in the firewall only where needed.
 
@@ -1318,7 +1320,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 
 ### Version
 
-The version is **0.4.29** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
+The version is **0.4.30** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in two files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read) and `package.json` (change it to match). `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change both files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
 
 ### Installers for each platform
 
@@ -1359,7 +1361,7 @@ node scripts/test-netbox-sync.mjs    # the NetBox sync logic
 node scripts/test-session-tools.mjs  # applying one login to many sessions
 ```
 
-There are **244 Rust tests** (the vault's cryptography, shell handling, the policy engine, pager and prompt detection, output capture, serial consoles, the NetBox client, plugins and secrets, the web interface and its roles, remote servers, the command line), plus the Node tests: **34** of the NetBox sync logic, **19** of the bulk login tools and folders, and **26** of the AI app-control rules (`node scripts/test-*.mjs`). The console tests run the real session code against a **simulated router**. The NetBox client tests run against a small **fake NetBox server**.
+There are **246 Rust tests** (the vault's cryptography, shell handling, the policy engine, pager and prompt detection, output capture, serial consoles, the NetBox client, plugins and secrets, the web interface and its roles, remote servers, the command line), plus the Node tests: **34** of the NetBox sync logic, **21** of the bulk login tools and folders, **26** of the AI app-control rules, and **5** of the dialogs (`node scripts/test-*.mjs`). The console tests run the real session code against a **simulated router**. The NetBox client tests run against a small **fake NetBox server**.
 
 ### How it fits together
 
@@ -1444,7 +1446,7 @@ cargo run --example ssh_cli -- 127.0.0.1 2222 <user> <path-to-client_key>
 
 - **Terminals:** Xmodem, Ymodem and Zmodem file transfer on serial, custom key mappings, remote and dynamic port forwards, X11 forwarding, SFTP of whole folders, and SCP
 - **Connections:** proxy logins (user and password), and flow control when importing SecureCRT serial sessions
-- **NetBox extras:** automatic periodic sync, console-server port sync, and running a sync from the command line
+- **NetBox extras:** automatic periodic sync, and running a sync from the command line
 - **Serial extras:** logging a console to a file, signing in automatically at the login prompt, DTR/RTS control, and choosing what the Backspace key sends
 - **A discovery file** so `sshctl` works from a terminal that was not started by the app (today it needs `SSH_CLAUDE_TOKEN`)
 - **`sshctl` improvements:** output without the echoed command and prompt, `--timeout`, a command file as input, running one command on several devices, a PowerShell module with tab completion, and an `attach` mode

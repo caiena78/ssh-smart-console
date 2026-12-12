@@ -4,10 +4,11 @@
   addEventListener("keydown", e => {
     if (!isShortcut(e) || !$("modal").hidden) return;
     e.preventDefault();
-    if (e.code === "Backquote") e.shiftKey ? newShell() : togglePanel();
-    else if (e.code === "KeyN") editSession(-1);
-    else if (e.code === "KeyK") quickConnect();
-    else if (e.code === "KeyT") reopenTerm();
+    // as the menus, a web role gets only what it may do (the server refuses the rest either way)
+    if (e.code === "Backquote") { if (can("admin")) e.shiftKey ? newShell() : togglePanel(); }
+    else if (e.code === "KeyN") { if (can("admin")) editSession(-1); }
+    else if (e.code === "KeyK") { if (can("operator")) quickConnect(); }
+    else if (e.code === "KeyT") { if (can("admin")) reopenTerm(); }
     else if (e.code === "KeyB") toggleSidebar();
     else cycleSsh(e.code === "PageDown" ? 1 : -1);
   });

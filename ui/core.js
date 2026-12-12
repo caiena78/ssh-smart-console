@@ -58,21 +58,43 @@
   }
 
   // ---------- modal ----------
+  // Open dialogs, innermost last: a dialog opened from inside another (a confirm from a button) hides the outer one, which comes back when
+  // it closes. Only the innermost answers keys, so a hidden dialog's Enter cannot press its button.
+  const modals = [];
   function modal({ title, body, actions, wide }) {
     return new Promise(resolve => {
-      const card = $("modal").firstElementChild;
+      const box = $("modal"), card = box.firstElementChild, me = {};
+      const under = modals.at(-1);
+      if (under) Object.assign(under, { kids: [...card.childNodes], cls: card.className, down: box.onmousedown, focus: document.activeElement });
+      modals.push(me);
       card.textContent = "";
       card.className = "card" + (wide ? " wide" : "");
       const row = h("div", { class: "actions" });
-      const close = v => { $("modal").hidden = true; document.removeEventListener("keydown", onKey, true); resolve(v); };
-      let primary = null;
+      const close = v => {
+        const i = modals.indexOf(me);
+        if (i < 0) return; // already closed (Escape while a button's work was still running)
+        modals.splice(i, 1);
+        document.removeEventListener("keydown", onKey, true);
+        if (i === modals.length) { // it was the one shown: show the one under it, or nothing
+          const back = modals.at(-1);
+          if (back) { card.replaceChildren(...back.kids); card.className = back.cls; box.onmousedown = back.down; back.focus?.focus(); } else box.hidden = true;
+        }
+        resolve(v);
+      };
+      let primary = null, busy = false;
       for (const a of actions) {
         const b = h("button", { class: "btn " + (a.kind || "") }, a.label);
-        b.onclick = async () => { if (a.onClick && (await a.onClick()) === false) return; close(a.value); };
+        b.onclick = async () => { // one action's work at a time: a double-click must not save twice (Cancel still works meanwhile)
+          if (!a.onClick) return close(a.value);
+          if (busy) return;
+          busy = true;
+          try { if ((await a.onClick()) === false) return; close(a.value); } finally { busy = false; }
+        };
         if (a.kind === "primary" || a.kind === "danger") primary = b;
         row.append(b);
       }
       const onKey = e => {
+        if (modals.at(-1) !== me && e.isTrusted) return; // a key the user pressed is for the dialog on top; the approval timers' Escape reaches every one, as before
         if (e.key === "Escape") { e.stopPropagation(); close(undefined); }
         else if (e.key === "Enter" && e.target.tagName === "INPUT" && primary) { e.preventDefault(); primary.click(); }
       };
@@ -155,7 +177,12 @@
     return { term, fit, search };
   }
   // Output can arrive before the tab/terminal is registered (its id is only known once the start call returns): buffer it.
-  function route(map, pending, id, chunk) { const x = map.get(id); if (x) x.term.write(chunk); else (pending[id] ??= []).push(chunk); }
+  function route(map, pending, id, chunk) {
+    const x = map.get(id);
+    if (x) return x.term.write(chunk);
+    const p = (pending[id] ??= []);
+    if (p.push(chunk) > 2000) p.shift(); // a session this window never registers (its join failed) must not keep its output forever
+  }
   function flush(pending, id, term) { (pending[id] || []).forEach(c => term.write(c)); delete pending[id]; }
 
   // ---------- layout (saved between launches) ----------
@@ -169,7 +196,7 @@
     if (WEB && !can("admin")) layout.panel = false; // no shell on the host for viewers and operators
     $("main").classList.toggle("nopanel", !layout.panel || !!DETACHED);
   }
-  function toggleSidebar() { layout.sidebar = !layout.sidebar; save("layout", layout); applyLayout(); }
+  function toggleSidebar() { if (DETACHED) return; layout.sidebar = !layout.sidebar; save("layout", layout); applyLayout(); } // a moved-tab window has neither panel, and must not save over the main window's layout
   $("hideSide").onclick = $("showSide").onclick = toggleSidebar; // the panel's own button hides it, the tab bar's brings it back; the choice is remembered
 
   // What was closed this run, so File > Reopen can bring it back. Terminals reopen fresh (their output is gone);
@@ -189,12 +216,12 @@
   }
   drag($("vsplit"), e => { layout.side = clamp(e.clientX, 160, innerWidth - 360); applyLayout(); });
   drag($("hsplit"), e => { layout.ssh = clamp(e.clientY - $("sshwrap").getBoundingClientRect().top, 100, innerHeight - 280); applyLayout(); });
-  function togglePanel() { layout.panel = !layout.panel; save("layout", layout); applyLayout(); updateStatus(); }
+  function togglePanel() { if (DETACHED) return; layout.panel = !layout.panel; save("layout", layout); applyLayout(); updateStatus(); }
   $("hidePanel").onclick = togglePanel;
   applyLayout();
 
-  // window size, remembered
-  (async () => {
+  // window size, remembered (the main window's: a moved-tab window keeps the size it opens with)
+  if (!DETACHED) (async () => {
     try {
       const sz = load("winsize", null);
       if (sz) await window.__TAURI__.window.getCurrentWindow().setSize(new window.__TAURI__.dpi.LogicalSize(sz.w, sz.h));

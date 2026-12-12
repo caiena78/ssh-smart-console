@@ -115,14 +115,17 @@
     }
     return true;
   }
+  // The paste box, when the setting wants it for this text: true if it took the paste (the caller must not paste it too).
+  function confirmPaste(id, term, text) {
+    const mode = settings.pasteConfirm || "multi";
+    if (!text || mode === "never" || (mode === "multi" && !/[\r\n]/.test(text))) return false; // paste normally
+    pasteDialog(text).then(r => { if (r && r.text) { sendPaste(id, term, r.text, r.delay); term.focus(); } });
+    return true;
+  }
   function watchPaste(el, id, term) {
-    el.addEventListener("paste", async e => {
-      const text = e.clipboardData ? e.clipboardData.getData("text") : "";
-      const mode = settings.pasteConfirm || "multi";
-      if (!text || mode === "never" || (mode === "multi" && !/[\r\n]/.test(text))) return; // paste normally
+    el.addEventListener("paste", e => {
+      if (!confirmPaste(id, term, e.clipboardData ? e.clipboardData.getData("text") : "")) return;
       e.preventDefault(); e.stopPropagation(); // xterm never sees it; we send it ourselves once you confirm
-      const r = await pasteDialog(text);
-      if (r && r.text) { sendPaste(id, term, r.text, r.delay); term.focus(); }
     }, true);
   }
 

@@ -17,7 +17,7 @@
     document.body.style.fontSize = look.size + "px";
     r.colorScheme = look.bg0 > "#888888" ? "light" : "dark"; // shortcut: a string compare of the hex, fine for the presets and most picks; a mid-tone pick may choose the wrong native control style
     Object.assign(THEME, { background: look.bg0, foreground: look.text, cursor: look.accent, cursorAccent: look.bg0, selectionBackground: look.accent + "55" });
-    for (const [m, area] of [[terms, "panel"], [ssh, "ssh"]]) for (const x of m.values()) if (x && x.term) { styleArea(x.term, area, x.cfg); x.fit && x.fit.fit(); }
+    for (const [m, area] of [[terms, "panel"], [ssh, "ssh"]]) for (const x of m.values()) if (x && x.term) { styleArea(x.term, area, x.cfg); if (!x.attached) x.fit?.fit(); } // a joined one keeps the session's size
     applyAreas();
   }
   // ---- per-area overrides: the SSH tabs, the session manager and the PowerShell/Claude panel can each have their own font, size and colors.
@@ -134,7 +134,9 @@
     },
     Edit: () => {
       const s = ssh.get(activeSsh), none = !s, sel = !!s?.term.hasSelection(), noWrite = none || s.closed || s.attached;
-      const paste = fn => async () => { try { s.term.paste(fn(await navigator.clipboard.readText())); s.term.focus(); } catch (e) { toast(String(e), "error"); } };
+      const paste = fn => async () => { // through the paste box, as a Ctrl+V paste is; the box keeps the focus while it is open
+        try { const t = fn(await navigator.clipboard.readText()); if (!confirmPaste(s.id, s.term, t)) { s.term.paste(t); s.term.focus(); } } catch (e) { toast(String(e), "error"); }
+      };
       const wipe = (...codes) => () => { s.term.write(codes.map(c => String.fromCharCode(27) + "[" + c).join("")); s.term.focus(); }; // ESC [ 3 J drops the scrollback, ESC [ 2 J clears the screen, ESC [ H homes the cursor
       return [
         ["copy", "Copy", "", () => quiet(navigator.clipboard.writeText(s.term.getSelection())), "Ctrl+Shift+C", !sel],
@@ -200,7 +202,7 @@
   // In a browser a role limits the menus; the server refuses what a role may not do either way.
   const WEB_NEVER = ["Exit", "Connect SFTP Session", "TFTP server...", "Neighbor discovery...", "Import sessions...", "Import SecureCRT sessions...", "Export sessions...", "Back up vault...", "Remote servers..."]; // these open dialogs on the host computer
   const WEB_ADMIN = ["Terminal defaults and color schemes...", "Command library...", "Keyword colors...", "New session...", "New serial console...", "New terminal", "Connect Local Shell", "Log Session", "Stop Logging", "Go to Command Window", "Go to Command Manager", "Reopen closed terminal", "Sync with NetBox...", "Web users...", "Hide terminal panel", "Show terminal panel",
-    "Terminal shell...", "Claude's instructions...", "Turn off AI app control", "Turn on AI app control"];
+    "Terminal shell...", "Claude's instructions...", "Turn off AI app control", "Turn on AI app control", "Fonts and colors per area...", "Sync shared plugins"]; // the last two save the config file and write plugins
   const WEB_OPERATOR = ["Connect...", "Quick Connect...", "Reconnect", "Reconnect All...", "Disconnect", "Disconnect All", "Clone Session", "Paste", "Copy and Paste", "Paste as Quotation", "Send Break", "Plugins...", "Reopen closed session", "Send to sessions..."];
   function menuItems(name) {
     let items = MENUS[name]();

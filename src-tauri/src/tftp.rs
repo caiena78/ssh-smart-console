@@ -87,12 +87,21 @@ fn parse(p: &[u8]) -> Option<Req> {
 }
 
 /// The file a request names, inside `dir`. One leading "/" is allowed (some devices send it); any other path is refused.
+/// Hidden characters (bidi, zero-width) are refused too: the AI reads the folder's file names (tftp_status).
 fn safe_path(dir: &Path, name: &str) -> Result<PathBuf, Fail> {
     let n = name.strip_prefix('/').unwrap_or(name);
-    if n.is_empty() || n == "." || n.contains("..") || n.chars().any(|c| matches!(c, '/' | '\\' | ':') || c.is_control()) {
+    if n.is_empty() || n == "." || n.contains("..") || device(n) || n.chars().any(|c| matches!(c, '/' | '\\' | ':') || crate::connlog::hidden(c)) {
         return Err((2, "Access violation: only plain file names in the TFTP folder".into()));
     }
     Ok(dir.join(n))
+}
+
+/// A Windows device name (`COM1`, `con`, `nul.cfg`): opening it in any folder opens the device (a serial port, the console), not a file.
+/// Refused on every system, so a folder shared with Windows behaves the same.
+fn device(n: &str) -> bool {
+    let stem = n.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
+    let numbered = |p: &str| stem.strip_prefix(p).is_some_and(|d| d.chars().count() == 1 && d.chars().all(|c| c.is_ascii_digit() || "¹²³".contains(c)));
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT")
 }
 
 fn err_pkt(code: u16, msg: &str) -> Vec<u8> {
@@ -281,7 +290,11 @@ mod tests {
         for ok in ["a.cfg", "/a.cfg", "c9300-universalk9.17.09.04.SPA.bin"] {
             assert!(safe_path(d, ok).is_ok(), "{ok}");
         }
-        for bad in ["", "/", "../a", "a/../b", "sub/a", "..\\a", "C:a", "/etc/passwd", "a\0b"] {
+        for ok in ["console.cfg", "com10.bin", "nul-sw.cfg", "a.con"] {
+            assert!(safe_path(d, ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "/", "../a", "a/../b", "sub/a", "..\\a", "C:a", "/etc/passwd", "a\0b", "a.cfg:x", "COM1", "com1.cfg", "/nul", "CON .txt",
+                    "lpt¹", "conout$", "a\u{202e}gfc.exe", "a\u{200b}.cfg", "a\u{2028}b"] {
             assert!(safe_path(d, bad).is_err(), "{bad:?}");
         }
     }

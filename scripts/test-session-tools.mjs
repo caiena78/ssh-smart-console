@@ -169,4 +169,19 @@ test("counting what is in a folder, and how many came from NetBox and are still 
   assert.deepEqual(T.countIn(s, "A"), { all: 3, netbox: 1 }, "a moved one is not counted as the tree's");
 });
 
+test("a folder scope matches a folder typed with spaces around its levels, and not a look-alike", () => {
+  const s = [ssh("a", { folder: "Lab / Core" }), ssh("b", { folder: "Lab/Core/x" }), ssh("c", { folder: "Lab/Core2" })];
+  assert.deepEqual(T.planLogin(s, { credId: "c1", scope: { kind: "folder", value: "Lab/Core" } }).change, [0, 1]);
+  assert.deepEqual(T.planLogin(s, { credId: "c1", scope: { kind: "folder", value: " / " } }).change, [], "an empty path is no folder");
+});
+
+test("an imported file keeps preset pager commands and local key files only", () => {
+  const P = [["Cisco IOS", "terminal length 0", "terminal no length"], ["None", "", ""]];
+  assert.deepEqual(T.importedExtras({ poff: "terminal length 0", pon: "terminal no length", key: "C:\\keys\\id" }, P), { poff: "terminal length 0", pon: "terminal no length", key: "C:\\keys\\id" });
+  assert.deepEqual(T.importedExtras({ poff: "reload", pon: "" }, P), { poff: "", pon: "", key: "" }, "anything else typed around the AI's commands is dropped");
+  assert.deepEqual(T.importedExtras({ poff: "terminal length 0", pon: "write erase" }, P), { poff: "", pon: "", key: "" }, "both halves must match one preset");
+  for (const key of ["\\\\host\\share\\id", "//host/share/id", " \\\\?\\UNC\\host\\s\\id", "\\/host/id", "\\??\\UNC\\host\\s\\id"]) assert.equal(T.importedExtras({ key }, P).key, "", key);
+  assert.equal(T.plain("a\u202eb\nc\u200bd\u0007"), "a b c d ");
+});
+
 console.log(`\n${passed} tests passed`);

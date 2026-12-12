@@ -49,6 +49,9 @@ pub async fn import_sessions(app: tauri::AppHandle) -> Result<Value, String> {
         return Ok(Value::Null);
     };
     let path = file.into_path().map_err(|e| e.to_string())?;
+    if std::fs::metadata(&path).map_err(|e| e.to_string())?.len() > 64 << 20 { // far above any real session list
+        return Err("That file is too large to be a session list (over 64 MB).".into());
+    }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     serde_json::from_slice(&bytes).map_err(|e| format!("That file is not valid JSON: {e}"))
 }

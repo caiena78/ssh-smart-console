@@ -3,30 +3,30 @@
   // ================= saved sessions =================
   // Sessions and settings live in config.json in the OS config folder (never secrets: those are in the vault).
   let sessions = [], folders = [], configBroken = false, cfgRev = 0, ownSave = 0; // folders: the ones made on purpose, which stay even when empty
+  let saving = Promise.resolve(); // one save at a time: two in flight would both send the same revision, and the second would be refused
   function saveConfig() {
     if (WEB && !can("admin")) { save("settings", settings); return; } // only an admin changes the shared saved sessions and settings
     if (configBroken) { toast("config.json could not be read, so changes are not being saved. Fix or remove that file and restart.", "error"); return; }
     ownSave++;
-    invoke("config_save", { config: { version: 1, rev: cfgRev + 1, sessions, folders, settings } }).then(rev => { cfgRev = rev; })
+    saving = saving.then(() => invoke("config_save", { config: { version: 1, rev: cfgRev + 1, sessions, folders, settings } })).then(rev => { cfgRev = rev; })
       .catch(async e => {
         toast(String(e).includes("another window") ? String(e) : "Could not save settings: " + e, "error");
         if (String(e).includes("another window")) { await loadConfig(); renderList(); } // take the other window's version
-      }).finally(() => setTimeout(() => ownSave--, 1000));
+      }).catch(() => {}).finally(() => setTimeout(() => ownSave--, 1000));
   }
   const persist = saveConfig;
   async function loadConfig() {
     let cfg = null;
     try { cfg = await invoke("config_load"); }
     catch (e) { configBroken = true; toast(String(e), "error"); } // never overwrite a file we could not read
-    if (!cfg && !configBroken) { // first run with a config file: carry over what the old browser storage held
-      cfg = { version: 1, sessions: load("sessions", []), settings: load("settings", {}) };
-      invoke("config_save", { config: cfg }).catch(e => toast("Could not write config.json: " + e, "error"));
-    }
+    const first = !cfg && !configBroken;
+    if (first) cfg = { version: 1, sessions: load("sessions", []), settings: load("settings", {}) }; // first run with a config file: carry over what the old browser storage held
     sessions = Array.isArray(cfg?.sessions) ? cfg.sessions : [];
     folders = Array.isArray(cfg?.folders) ? cfg.folders.filter(f => typeof f === "string") : [];
     Object.assign(settings, cfg?.settings || {});
     applyLook(); // the per-area fonts and colors live in the config file
     cfgRev = cfg?.rev || 0;
+    if (first) saveConfig(); // through the queue, so the next save sends the revision this one got
     // Once: "Your shell" was the old default and is what every existing config.json holds, so it would never pick up the new default.
     if (!WEB && !configBroken && !settings.startupMigrated) {
       settings.startupMigrated = true;
@@ -61,6 +61,7 @@
 
   /** Put these sessions in a folder ("" = the top level) and say what happened. */
   function moveInto(list, folder) {
+    list = list.filter(s => sessions.includes(s)); // a dialog left open while another window's save reloaded the list holds old copies
     const fresh = list.filter(s => s.netbox && !s.netbox.moved).length;
     const n = ST.moveSessions(list, folder);
     if (!n) return;
@@ -135,7 +136,8 @@
     if (!ok) return;
     const base = (creds.find(c => c.id === credSel.value)?.username || user.value).trim();
     const folder = ST.cleanPath((edit ? edit.split("/").slice(0, -1).join("/") + "/" : parent ? parent + "/" : "") + name.value);
-    sessions = sessions.filter(s => !old.includes(s)); // an edit replaces the ports it listed
+    const now = edit ? consoleEntries(edit) : []; // looked up again: another window's save may have reloaded the list while the box was open
+    sessions = sessions.filter(s => !now.includes(s)); // an edit replaces the ports it listed
     if (edit && !sessions.some(s => ST.cleanPath(s.folder || "") === ST.cleanPath(edit))) folders = folders.filter(f => f !== ST.cleanPath(edit));
     let n = 0;
     for (const line of ports.value.split("\n")) {
@@ -486,7 +488,10 @@
       Object.assign(s, tf.value()); // terminal type, font size, Backspace, color scheme: only the ones this session sets
       if (lgOn.checked) Object.assign(s, { logOn: true }, lg.value()); // nothing is stored for a session that is not logged
       if (cur.netbox) s.netbox = ST.cleanPath(s.folder) === ST.cleanPath(cur.folder) ? cur.netbox : { ...cur.netbox, moved: true }; // keep the marker, or the next sync would add this device again; a new folder marks it as moved
-      if (idx >= 0) sessions[idx] = s; else sessions.push(s);
+      // not idx alone: another window's save reloads the list (new objects) while this box is open, and may have moved this session
+      const at = sessions.includes(cur) ? sessions.indexOf(cur) : idx >= 0 && sessions[idx] && sameSession(sessions[idx], cur) ? idx : -1;
+      if (idx >= 0 && at < 0) { toast("The saved sessions were changed in another window. Cancel, then open this session again.", "error"); return false; }
+      if (idx >= 0) sessions[at] = s; else sessions.push(s);
       persist(); renderList(); saved = s;
     };
     await modal({

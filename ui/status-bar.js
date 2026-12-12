@@ -26,15 +26,19 @@
     }
     bar.append(h("span", { class: "spacer" }));
     bar.append(h("button", {
-      class: "it", onclick: () => (vaultState.unlocked ? lockVault() : unlockVault()),
-      title: vaultState.unlocked ? "Click to lock the vault" : vaultState.exists ? "Click to unlock the vault" : "Create a vault for your logins",
+      class: "it", onclick: WEB && !can("admin") ? null : () => (vaultState.unlocked ? lockVault() : unlockVault()), // as the Vault menu: only an admin may lock or unlock it
+      title: WEB && !can("admin") ? "The vault on the computer running the app" : vaultState.unlocked ? "Click to lock the vault" : vaultState.exists ? "Click to unlock the vault" : "Create a vault for your logins",
     }, ic(vaultState.unlocked ? "unlock" : "lock"), vaultState.unlocked ? "Vault unlocked" : vaultState.exists ? "Vault locked" : "No vault"));
     bar.append(h("span", { class: "div" }));
     bar.append(h("span", { class: "it", title: "The local server AI tools connect to" }, led(mcpUp ? "ok" : "down"), mcpUp ? "AI server ready on :" + mcpPort : "AI server not running"));
     bar.append(h("span", { class: "div" }));
     bar.append(h("button", { class: "it", title: "How the AI uses your sessions, and shortcuts", onclick: help }, ic("help"), "Help"));
   }
-  const pollMcp = async () => { try { mcpPort = await invoke("mcp_status"); mcpUp = mcpPort > 0; } catch { mcpUp = false; } updateStatus(); };
+  const pollMcp = async () => { // redraw only on a change: a redraw under the pointer eats a click on the status bar
+    const was = mcpUp + ":" + mcpPort;
+    try { mcpPort = await invoke("mcp_status"); mcpUp = mcpPort > 0; } catch { mcpUp = false; }
+    if (was !== mcpUp + ":" + mcpPort) updateStatus();
+  };
 
   function help() {
     modal({

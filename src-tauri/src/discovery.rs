@@ -15,6 +15,7 @@ Linux: install libpcap (for example `sudo apt install libpcap0.8`) and start the
 `sudo setcap cap_net_raw,cap_net_admin=eip <program>`. macOS: libpcap is included; run the app as root or make /dev/bpf* readable.";
 // CDP goes to this multicast address; LLDP uses its own ethertype
 const FILTER: &str = "ether proto 0x88cc or ether dst 01:00:0c:cc:cc:cc";
+const MAX_NEIGHBORS: usize = 64;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Neighbor {
@@ -30,8 +31,11 @@ pub struct Neighbor {
 
 // ---- reading the frames (pure, so it is tested with hand-made frames)
 
+// Anyone on the link can send a frame: control, bidi and zero-width characters become spaces, as for NetBox text
+// (line breaks stay: the version text has several lines, and its first is the short version when there is no "Version x")
 fn text(v: &[u8]) -> String {
-    String::from_utf8_lossy(v).trim_matches(|c: char| c == '\0' || c.is_whitespace()).to_string()
+    let s: String = String::from_utf8_lossy(v).chars().map(|c| if c != '\n' && crate::connlog::hidden(c) { ' ' } else { c }).collect();
+    s.trim().to_string()
 }
 fn mac(v: &[u8]) -> String {
     v.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
@@ -46,8 +50,8 @@ fn ip_of(v: &[u8]) -> Option<String> {
 
 /// "Cisco IOS Software [...], Version 17.9.4, RELEASE SOFTWARE" -> "17.9.4"; anything else: its first line.
 fn short_version(full: &str) -> String {
-    let re = Regex::new(r"(?i)version\s+([^\s,]+)").unwrap();
-    match re.captures(full) {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new(); // once, not per frame: frames can arrive in a flood
+    match RE.get_or_init(|| Regex::new(r"(?i)version\s+([^\s,]+)").unwrap()).captures(full) {
         Some(c) => c[1].to_string(),
         None => full.lines().next().unwrap_or("").trim().chars().take(80).collect(),
     }
@@ -178,16 +182,20 @@ struct PktHdr { ts: Stamp, caplen: u32, len: u32 }
 fn load() -> Result<Library, String> {
     #[cfg(windows)]
     {
-        if let Ok(l) = unsafe { Library::new("wpcap.dll") } {
-            return Ok(l);
+        use libloading::os::windows::Library as Win;
+        // Only Npcap's folder and System32, never the plain search order: that also looks in the current folder and on PATH,
+        // where a planted wpcap.dll would run inside the app. 0x900 = the DLL's own folder (Npcap's Packet.dll) + System32.
+        let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        if let Ok(l) = unsafe { Win::load_with_flags(format!(r"{sys}\System32\Npcap\wpcap.dll"), 0x900) } {
+            return Ok(l.into());
         }
-        // Npcap keeps its copy in its own folder; its Packet.dll must be found beside it
-        let l = unsafe { libloading::os::windows::Library::load_with_flags(r"C:\Windows\System32\Npcap\wpcap.dll", 0x8) };
-        l.map(Into::into).map_err(|_| HELP.to_string())
+        // WinPcap, or Npcap installed in WinPcap-compatible mode
+        unsafe { Win::load_with_flags("wpcap.dll", 0x800) }.map(Into::into).map_err(|_| HELP.to_string())
     }
     #[cfg(not(windows))]
     {
-        let names: &[&str] = if cfg!(target_os = "macos") { &["libpcap.dylib", "/usr/lib/libpcap.dylib"] } else { &["libpcap.so.1", "libpcap.so.0.8", "libpcap.so"] };
+        // macOS: a full path, since a bare name is also looked for in the current folder
+        let names: &[&str] = if cfg!(target_os = "macos") { &["/usr/lib/libpcap.A.dylib", "/usr/lib/libpcap.dylib"] } else { &["libpcap.so.1", "libpcap.so.0.8", "libpcap.so"] };
         names.iter().find_map(|n| unsafe { Library::new(n) }.ok()).ok_or_else(|| HELP.to_string())
     }
 }
@@ -338,9 +346,12 @@ fn capture(lib: &Library, h: Handle, stop: &AtomicBool, found: &Mutex<Vec<Entry>
                     if let Some(n) = parse(std::slice::from_raw_parts(data, (*hdr).caplen as usize)) {
                         let mut f = found.lock().unwrap();
                         let entry = Entry { n, seen: Instant::now() };
-                        match f.iter_mut().find(|e| (e.n.protocol, &e.n.device, &e.n.port) == (entry.n.protocol, &entry.n.device, &entry.n.port)) {
-                            Some(old) => *old = entry,
-                            None => f.push(entry),
+                        match f.iter().position(|e| (e.n.protocol, &e.n.device, &e.n.port) == (entry.n.protocol, &entry.n.device, &entry.n.port)) {
+                            Some(i) => f[i] = entry,
+                            None if f.len() < MAX_NEIGHBORS => f.push(entry),
+                            // forged frames with ever new names must not grow the list without end; the one heard longest ago
+                            // makes room, so a real switch is back at its next announcement even after a burst of forged ones
+                            None => if let Some(old) = f.iter_mut().min_by_key(|e| e.seen) { *old = entry },
                         }
                     }
                 }
@@ -440,5 +451,37 @@ mod tests {
         h[14] = 0xff; // a TLV length running past the end
         let _ = parse(&h); // must not panic
         assert_eq!(short_version("NX-OS 9.3(8)\nmore"), "NX-OS 9.3(8)");
+    }
+
+    #[test]
+    fn any_cut_or_changed_byte_of_a_frame_does_not_panic() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for f in [cdp_frame(), lldp_frame(false), lldp_frame(true)] {
+            for cut in 0..=f.len() {
+                let _ = parse(&f[..cut]);
+            }
+            for i in 12..f.len() {
+                for b in [0x00, 0x01, 0x7f, 0x80, 0xff] {
+                    let mut g = f.clone();
+                    g[i] = b;
+                    let _ = parse(&g);
+                }
+            }
+            for _ in 0..20_000 {
+                seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                let mut g = f.clone();
+                g[12 + (seed as usize) % (f.len() - 12)] = (seed >> 32) as u8;
+                g.truncate(12 + (seed >> 40) as usize % (f.len() - 11));
+                let _ = parse(&g);
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_characters_from_a_frame_become_spaces() {
+        let t = |ty: u16, v: &[u8]| [&((ty << 9) | v.len() as u16).to_be_bytes()[..], v].concat();
+        let mut f = vec![0x01, 0x80, 0xc2, 0, 0, 0x0e, 1, 2, 3, 4, 5, 6, 0x88, 0xcc];
+        f.extend(t(5, "core\u{202e}1-ws\x1b[2J".as_bytes()));
+        assert_eq!(parse(&f).unwrap().device, "core 1-ws [2J");
     }
 }

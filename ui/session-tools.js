@@ -10,8 +10,7 @@
     const kind = (scope && scope.kind) || "all", value = String((scope && scope.value) || "").trim();
     if (kind === "netbox") return !!s.netbox;
     if (kind === "folder") {
-      const f = String(s.folder || "");
-      return value !== "" && (f === value || f.startsWith(value + "/")); // a folder includes its sub-folders, not look-alikes
+      return cleanPath(value) !== "" && inside(s.folder, value); // a folder includes its sub-folders, not look-alikes; "Lab / Core" is Lab/Core
     }
     if (kind === "text") return value !== "" && `${s.name || ""} ${s.host || ""} ${s.folder || ""}`.toLowerCase().includes(value.toLowerCase());
     return true;
@@ -164,7 +163,18 @@
     return n;
   }
 
-  const api = { loginUser, loginFor, inScope, planLogin, applyLogin, folderPaths, usage, renameUser, detach, cleanPath, inside, moveSessions, renameFolder, deleteFolder, countIn };
+  /** Text from a file: control, zero-width and text-direction characters (the list in connlog.rs) become spaces. */
+  const plain = t => String(t ?? "").replace(/[\p{Cc}\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/gu, " ");
+
+  /** What an imported (untrusted) session may set that the app acts on by itself: pager commands only when they are one of the
+   *  built-in `presets` ([name, off, on]), since they are typed around the AI's commands; a key file only when it is not on a
+   *  network share (\\host, //host, \\?\UNC, \??\UNC), since reading it would make this computer contact the server the file names. */
+  function importedExtras(s, presets) {
+    const p = presets.find(x => x[1] === String(s.poff || "") && x[2] === String(s.pon || "")), key = String(s.key || "");
+    return { poff: p ? p[1] : "", pon: p ? p[2] : "", key: /^\s*[\\/][\\/?]/.test(key) ? "" : key };
+  }
+
+  const api = { plain, importedExtras, loginUser, loginFor, inScope, planLogin, applyLogin, folderPaths, usage, renameUser, detach, cleanPath, inside, moveSessions, renameFolder, deleteFolder, countIn };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.SessionTools = api;
 })(typeof window !== "undefined" ? window : globalThis);
