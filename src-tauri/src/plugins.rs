@@ -316,6 +316,9 @@ fn finish(name: &str, mut child: std::process::Child, request: &Value) -> Result
             // done once it exited and its output closed: a process it started can keep the output open, and must not hang the app
             Some(s) if out.is_finished() && err.is_finished() => break s,
             _ if start.elapsed() > TIMEOUT => {
+                if exited.is_some() {
+                    return Err(format!("Plugin {name} exited, but a program it started kept its output open for {} seconds, so its answer was not used.", TIMEOUT.as_secs()));
+                }
                 let _ = child.kill();
                 let _ = child.wait(); // reap it: otherwise it stays a zombie process on macOS and Linux
                 return Err(format!("Plugin {name} took longer than {} seconds and was stopped.", TIMEOUT.as_secs()));
@@ -329,16 +332,21 @@ fn finish(name: &str, mut child: std::process::Child, request: &Value) -> Result
     }
     if !status.success() {
         let tail: Vec<&str> = err.lines().rev().take(6).collect();
-        return Err(format!("Plugin {name} failed:\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n")));
+        return Err(format!("Plugin {name} failed:\n{}", tidy(&tail.into_iter().rev().collect::<Vec<_>>().join("\n"))));
     }
     answer(name, &out)
+}
+
+/// A plugin's own words for an error, which reach the AI and the window: no control, bidi or zero-width characters (line breaks stay), at most 2,000 characters.
+fn tidy(s: &str) -> String {
+    s.lines().map(|l| l.chars().map(|c| if crate::connlog::hidden(c) { ' ' } else { c }).collect::<String>()).collect::<Vec<_>>().join("\n").chars().take(2000).collect()
 }
 
 /// The plugin's stdout as {"commands": text, "notes": text}.
 fn answer(name: &str, out: &str) -> Result<Value, String> {
     let v: Value = serde_json::from_str(out.trim()).map_err(|_| format!("Plugin {name} did not answer with JSON."))?;
     if let Some(e) = v["error"].as_str() {
-        return Err(e.to_string());
+        return Err(tidy(e));
     }
     if v["ask"].is_object() {
         // the plugin needs the user to fill in a form: it is run again with the answers
@@ -386,6 +394,10 @@ pub fn read(dir: &Path, name: &str) -> Result<Value, String> {
 pub fn write(dir: &Path, name: &str, files: &Map<String, Value>) -> Result<String, String> {
     if !valid_name(name) {
         return Err(format!("{name:?} is not a plugin name (letters, digits, _ and - only)."));
+    }
+    // on Windows `CON` or `nul.json` opens a device, not a file (checked here, not in valid_name, so an existing plugin elsewhere is still listed)
+    if crate::tftp::device(name) || files.keys().any(|f| crate::tftp::device(f)) {
+        return Err("A plugin or file name may not be a Windows device name (CON, NUL, COM1...).".into());
     }
     if files.is_empty() || files.len() > MAX_FILES {
         return Err(format!("A plugin has 1 to {MAX_FILES} files."));
@@ -457,7 +469,7 @@ pub fn sync_from(src: &Path, dir: &Path) -> Result<Value, String> {
     let mut ours: Vec<String> = std::fs::read_to_string(&marker).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let (mut added, mut updated, mut unchanged, mut skipped) = (vec![], vec![], vec![], vec![]);
     let mut names: Vec<String> = std::fs::read_dir(src).map_err(|e| e.to_string())?.flatten()
-        .filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| valid_name(n)).collect();
+        .filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| valid_name(n) && !crate::tftp::device(n)).collect();
     names.sort();
     for name in names {
         let from = src.join(&name);
@@ -481,7 +493,7 @@ pub fn sync_from(src: &Path, dir: &Path) -> Result<Value, String> {
         for e in std::fs::read_dir(&from).map_err(|e| e.to_string())?.flatten() {
             let f = e.file_name().to_string_lossy().to_string();
             let meta = e.metadata().map_err(|e| e.to_string())?;
-            if !valid_file(&f) || !meta.is_file() || meta.len() > MAX_FILE as u64 || (f == "config.json" && to.join(&f).exists()) {
+            if !valid_file(&f) || crate::tftp::device(&f) || !meta.is_file() || meta.len() > MAX_FILE as u64 || (f == "config.json" && to.join(&f).exists()) {
                 continue;
             }
             let text = std::fs::read(e.path()).map_err(|e| e.to_string())?;
@@ -500,6 +512,8 @@ pub fn sync_from(src: &Path, dir: &Path) -> Result<Value, String> {
 /// Clone (first time) or fast-forward the shared repo into `cache`, then sync_from it. Needs git on the PATH; git asks for no password in the
 /// terminal (a private repo works when git's credential manager is signed in).
 pub fn sync_repo(url: &str, cache: &Path, dir: &Path) -> Result<Value, String> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(()); // two syncs share the cache and the marker file
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let git = |args: &[&str], cwd: &Path| -> Result<(), String> {
         let mut cmd = Command::new("git");
         cmd.args(args).current_dir(cwd).env("GIT_TERMINAL_PROMPT", "0")
@@ -511,7 +525,7 @@ pub fn sync_repo(url: &str, cache: &Path, dir: &Path) -> Result<Value, String> {
         if out.status.success() { Ok(()) } else { Err(format!("git {} failed: {}", args[0], String::from_utf8_lossy(&out.stderr).trim())) }
     };
     if cache.join(".git").is_dir() {
-        git(&["fetch", "--depth", "1", "origin", "main"], cache)?;
+        git(&["fetch", "--depth", "1", url, "main"], cache)?; // the URL, not the cache's origin: a changed URL takes effect
         git(&["reset", "--hard", "FETCH_HEAD"], cache)?; // the cache is ours alone, so discarding is safe
     } else {
         let _ = std::fs::remove_dir_all(cache);
@@ -562,6 +576,10 @@ mod tests {
             std::fs::write(root.join(name).join("main.py"), title).unwrap();
         };
         mk(&src, "shared", "v1");
+        if !cfg!(windows) { // Windows devices: only a real file elsewhere, and not to be copied into a folder Windows may share
+            mk(&src, "aux", "a Windows device name");
+            std::fs::write(src.join("shared/nul.json"), "{}").unwrap();
+        }
         mk(&src, "clash", "repo");
         mk(&dir, "clash", "mine");
         mk(&dir, "custom", "mine");
@@ -576,6 +594,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("shared/config.json")).unwrap(), "{\"a\":2}", "config.json kept");
         assert_eq!(std::fs::read_to_string(dir.join("clash/main.py")).unwrap(), "mine", "same-name user plugin untouched");
         assert_eq!(std::fs::read_to_string(dir.join("custom/main.py")).unwrap(), "mine");
+        assert!(cfg!(windows) || (!dir.join("aux").exists() && !dir.join("shared/nul.json").exists()), "device names are not copied");
         assert_eq!(sync_from(&src, &dir).unwrap()["unchanged"], json!(["shared"]));
         // a synced plugin changed through the app (the user, or Claude with approval) is the user's now: the next sync leaves it alone
         let files: Map<String, Value> = serde_json::from_value(json!({"plugin.json": "{}", "main.py": "edited"})).unwrap();
@@ -647,6 +666,9 @@ mod tests {
         assert_eq!(answer("p", r#"{"commands":["a","b"],"notes":"n"}"#).unwrap(), json!({"commands": "a\nb", "notes": "n"}));
         assert_eq!(answer("p", r#"{"commands":"a\nb"}"#).unwrap()["commands"], "a\nb");
         assert_eq!(answer("p", r#"{"error":"no data"}"#).unwrap_err(), "no data");
+        // a plugin's error text reaches the AI: hidden characters become spaces, line breaks stay, and it is cut short
+        assert_eq!(answer("p", &json!({"error": "a\u{1b}[2Jb\u{202e}c\nd"}).to_string()).unwrap_err(), "a [2Jb c\nd");
+        assert_eq!(answer("p", &json!({"error": "x".repeat(5000)}).to_string()).unwrap_err().len(), 2000);
         assert!(answer("p", "not json").is_err());
         assert!(answer("p", r#"{"commands":[1]}"#).is_err());
         assert!(answer("p", r#"{"commands":[" "]}"#).is_err());
@@ -931,6 +953,7 @@ snmp-server community {{secret:ask/ab12#v2c_rw}} group network-admin\nsnmp-serve
             ("p7", serde_json::from_value(json!({"plugin.json": r#"{"data": [{"name": "args", "source": "netbox"}]}"#, "main.py": "x"})).unwrap()),
             ("p8", Map::new()),
             ("p9", serde_json::from_value(json!({"plugin.json": "{}", "main.py": "x", "MAIN.py": "y"})).unwrap()), // one file on Windows and macOS
+            ("con", files("x")), ("p10", serde_json::from_value(json!({"plugin.json": "{}", "main.py": "x", "nul.json": "{}"})).unwrap()), // Windows devices
         ] {
             assert!(write(&d, name, &f).is_err(), "{name} should be refused");
             assert!(!d.join(name).exists() || name == "mine", "{name} must leave nothing behind");

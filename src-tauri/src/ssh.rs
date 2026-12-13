@@ -40,7 +40,11 @@ pub struct Forward { pub listen: u16, pub host: String, pub port: u16 }
 pub fn parse_forwards(text: &str) -> Result<Vec<Forward>, String> {
     let mut out = vec![];
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        let p: Vec<&str> = line.split(':').collect();
+        // an IPv6 target goes in brackets: 8080:[2001:db8::1]:80
+        let p: Vec<&str> = match line.split_once(":[") {
+            Some((l, rest)) => rest.split_once("]:").filter(|(h, _)| !h.contains(['[', ']'])).map(|(h, d)| vec![l, h, d]).unwrap_or_default(),
+            None => line.split(':').collect(),
+        };
         let (l, h, d) = match p[..] { [l, h, d] if !h.is_empty() => (l, h, d), _ => return Err(format!("Port forward \"{line}\": write it as listen-port:host:port, for example 8080:10.1.1.1:80.")) };
         let (Ok(listen), Ok(port)) = (l.parse::<u16>(), d.parse::<u16>()) else { return Err(format!("Port forward \"{line}\": the ports must be numbers from 1 to 65535.")) };
         if listen == 0 || port == 0 { return Err(format!("Port forward \"{line}\": the ports must be numbers from 1 to 65535.")); }
@@ -661,7 +665,8 @@ mod tests {
     fn port_forwards_are_parsed_and_bad_ones_refused() {
         assert_eq!(super::parse_forwards("8080:10.1.1.1:80\n\n# note\n 2222:core-1:22 ").unwrap(),
             vec![super::Forward { listen: 8080, host: "10.1.1.1".into(), port: 80 }, super::Forward { listen: 2222, host: "core-1".into(), port: 22 }]);
-        for bad in ["8080", "8080:host", "x:host:80", "8080:host:0", "0:host:80", "8080::80", "70000:h:80", "1:2:3:4"] {
+        assert_eq!(super::parse_forwards("8080:[2001:db8::1]:80").unwrap(), vec![super::Forward { listen: 8080, host: "2001:db8::1".into(), port: 80 }]);
+        for bad in ["8080", "8080:host", "x:host:80", "8080:host:0", "0:host:80", "8080::80", "70000:h:80", "1:2:3:4", "8080:[::1:80", "8080:[]:80", "8080:[::1]:x", "8080:[a]b]:80"] {
             assert!(super::parse_forwards(bad).is_err(), "{bad}");
         }
     }

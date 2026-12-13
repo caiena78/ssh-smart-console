@@ -155,7 +155,11 @@ pub fn vault_bio_status(app: tauri::AppHandle) -> Result<Value, String> {
 #[tauri::command]
 pub async fn vault_bio_enable(st: State<'_, App>) -> Result<(), String> {
     let key = tokio::task::spawn_blocking(biometric::enroll).await.map_err(|e| e.to_string())??;
-    with_vault(&st, |v| v.set_bio(Some(&key)))?;
+    if let Err(e) = with_vault(&st, |v| v.set_bio(Some(&key))) {
+        let _ = with_vault(&st, |v| v.set_bio(None)); // a failed save left the sealed copy in memory
+        biometric::forget(); // the vault locked (or the save failed) during the prompt: do not leave the new OS key enrolled
+        return Err(e);
+    }
     let again = tokio::task::spawn_blocking(biometric::fetch).await.map_err(|e| e.to_string())?;
     if again.as_ref().map(|k| vault::same(&k[..], &key[..])).unwrap_or(false) {
         return Ok(());
@@ -182,8 +186,10 @@ pub async fn vault_unlock_bio(app: tauri::AppHandle, st: State<'_, App>) -> Resu
 }
 
 #[tauri::command]
-pub fn vault_lock(st: State<App>) {
-    *st.vault.lock().unwrap() = None; // dropping wipes the secrets
+pub fn vault_lock(app: tauri::AppHandle, st: State<App>) {
+    if st.vault.lock().unwrap().take().is_some() { // dropping wipes the secrets
+        emit_all(&app, "vault-locked", json!("manual")); // other windows show it locked too
+    }
 }
 
 #[tauri::command]
@@ -289,7 +295,7 @@ pub fn vault_netbox_set(st: State<App>, url: String, token: Option<String>) -> R
             v.content.netbox = None;
         } else {
             if !(url.starts_with("https://") || url.starts_with("http://")) {
-                return Err("The NetBox address must start with https://".into());
+                return Err("The NetBox address must start with https:// (http:// also works, but sends the token unencrypted).".into());
             }
             let old = v.content.netbox.take();
             let token = token.filter(|t| !t.is_empty()).or_else(|| old.as_ref().map(|n| n.token.clone())).unwrap_or_default();

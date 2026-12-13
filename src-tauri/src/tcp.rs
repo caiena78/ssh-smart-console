@@ -3,7 +3,7 @@
 use crate::ssh::{Console, Err, Session};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,9 +28,13 @@ struct Telnet {
     verb: u8,
     sub: Vec<u8>,          // the subnegotiation being read, option byte first
     term: String,          // what to answer when asked for the terminal type
-    size: (u16, u16),      // rows, cols
+    size: Arc<AtomicU32>,  // rows << 16 | cols, kept up to date by the writer, so the first report after a resize is the new size
     naws: Arc<AtomicBool>, // window size was agreed: the writer may report resizes
     ttype: bool,
+}
+
+fn pack(rows: u16, cols: u16) -> u32 {
+    (rows as u32) << 16 | cols as u32
 }
 
 /// The window size report: IAC SB NAWS cols rows IAC SE, with any 0xFF in the numbers doubled.
@@ -44,8 +48,8 @@ fn naws_report(rows: u16, cols: u16) -> Vec<u8> {
 enum St { #[default] Data, Iac, Opt, Sub, SubIac }
 
 impl Telnet {
-    fn new(term: &str, rows: u16, cols: u16, naws: Arc<AtomicBool>) -> Self {
-        Self { term: if term.is_empty() { "xterm".into() } else { term.into() }, size: (rows, cols), naws, ..Default::default() }
+    fn new(term: &str, size: Arc<AtomicU32>, naws: Arc<AtomicBool>) -> Self {
+        Self { term: if term.is_empty() { "xterm".into() } else { term.into() }, size, naws, ..Default::default() }
     }
     /// shortcut: we accept ECHO and suppress-go-ahead (what a line-mode console needs), and offer the window size and terminal type only once
     /// the device asks for them. Every other option is refused.
@@ -64,7 +68,11 @@ impl Telnet {
                     match (self.verb, b) { // answer requests only, never answers, or two clients would loop forever
                         (WILL, OPT_ECHO | OPT_SGA) => replies.extend([IAC, DO, b]),
                         (WILL, _) => replies.extend([IAC, DONT, b]),
-                        (DO, OPT_NAWS) => if !self.naws.swap(true, Ordering::SeqCst) { replies.extend([IAC, WILL, b]); replies.extend(naws_report(self.size.0, self.size.1)); },
+                        (DO, OPT_NAWS) => if !self.naws.swap(true, Ordering::SeqCst) { // swapped before the size is read, so a resize in between is reported by the writer
+                            let s = self.size.load(Ordering::SeqCst);
+                            replies.extend([IAC, WILL, b]);
+                            replies.extend(naws_report((s >> 16) as u16, s as u16));
+                        },
                         (DO, OPT_TTYPE) => if !std::mem::replace(&mut self.ttype, true) { replies.extend([IAC, WILL, b]); },
                         (DO, _) => replies.extend([IAC, WONT, b]),
                         _ => {}
@@ -114,7 +122,7 @@ impl Read for Reader {
     }
 }
 
-struct Writer { sock: TcpStream, telnet: bool, naws: Arc<AtomicBool> }
+struct Writer { sock: TcpStream, telnet: bool, naws: Arc<AtomicBool>, size: Arc<AtomicU32> }
 
 impl Write for Writer {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -137,6 +145,7 @@ impl Console for Writer {
         Ok(())
     }
     fn resize(&mut self, rows: u16, cols: u16) -> Result<(), Err> {
+        self.size.store(pack(rows, cols), Ordering::SeqCst); // before naws is read: see Telnet::feed
         if self.telnet && self.naws.load(Ordering::SeqCst) { self.sock.write_all(&naws_report(rows, cols))?; }
         Ok(())
     }
@@ -147,15 +156,23 @@ pub fn open(
     host: &str, port: u16, telnet: bool, term: &str, rows: u16, cols: u16,
     on_data: impl Fn(&[u8]) + Send + 'static, on_close: impl FnOnce() + Send + 'static,
 ) -> Result<Session, Err> {
-    let addr = (host, port).to_socket_addrs()?.next().ok_or_else(|| format!("Cannot find {host}."))?;
-    let sock = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| format!("Cannot connect to {host}:{port}: {e}."))?;
+    // every address the name has, in turn (a name with an IPv6 and an IPv4 address may answer on only one)
+    let mut last = format!("Cannot find {host}.");
+    let mut sock = None;
+    for addr in (host, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
+            Ok(s) => { sock = Some(s); break; }
+            Err(e) => last = format!("Cannot connect to {host}:{port}: {e}."),
+        }
+    }
+    let sock = sock.ok_or(last)?;
     sock.set_nodelay(true)?;
     sock.set_read_timeout(Some(Duration::from_millis(100)))?; // lets the reader thread notice a closed tab
     sock.set_write_timeout(Some(Duration::from_secs(10)))?; // a device that stops reading must not hang typing (which holds a lock) or the reader's replies
-    let naws = Arc::new(AtomicBool::new(false));
-    let reader = Reader { sock: sock.try_clone()?, reply: sock.try_clone()?, telnet: telnet.then(|| Telnet::new(term, rows, cols, naws.clone())) };
+    let (naws, size) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(pack(rows, cols))));
+    let reader = Reader { sock: sock.try_clone()?, reply: sock.try_clone()?, telnet: telnet.then(|| Telnet::new(term, size.clone(), naws.clone())) };
     let probe = crate::netstat::Probe::owned(sock.try_clone()?, format!("{host}:{port}"));
-    Ok(Session::from_console(reader, Box::new(Writer { sock, telnet, naws }), rows, cols, on_data, on_close)?.with_probe(probe))
+    Ok(Session::from_console(reader, Box::new(Writer { sock, telnet, naws, size }), rows, cols, on_data, on_close)?.with_probe(probe))
 }
 
 #[cfg(test)]
@@ -198,7 +215,7 @@ mod tests {
     #[test]
     fn window_size_and_terminal_type_are_offered_only_when_asked() {
         let naws = Arc::new(AtomicBool::new(false));
-        let mut t = Telnet::new("vt100", 255, 132, naws.clone());
+        let mut t = Telnet::new("vt100", Arc::new(AtomicU32::new(pack(255, 132))), naws.clone());
         let (_, r) = run(&mut t, &[IAC, DO, OPT_NAWS]);
         assert_eq!(r, [IAC, WILL, OPT_NAWS, IAC, SB, OPT_NAWS, 0, 132, 0, 255, 255, IAC, SE], "rows 255 are doubled");
         assert!(naws.load(Ordering::SeqCst));
@@ -220,13 +237,31 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let sock = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let (mut far, _) = l.accept().unwrap();
-        let mut w = Writer { sock, telnet: true, naws: Default::default() };
+        let mut w = Writer { sock, telnet: true, naws: Default::default(), size: Default::default() };
         w.set_break(true).unwrap();
         w.set_break(false).unwrap();
         drop(w);
         let mut got = vec![];
         far.read_to_end(&mut got).unwrap();
         assert_eq!(got, [IAC, BRK]);
+    }
+
+    #[test]
+    fn the_window_size_offered_is_the_size_after_a_resize() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sock = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (naws, size) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(pack(24, 80))));
+        let mut w = Writer { sock, telnet: true, naws: naws.clone(), size: size.clone() };
+        w.resize(50, 200).unwrap(); // before the device asks: nothing sent, but remembered
+        let mut t = Telnet::new("", size, naws);
+        assert_eq!(run(&mut t, &[IAC, DO, OPT_NAWS]).1, [&[IAC, WILL, OPT_NAWS][..], &naws_report(50, 200)].concat());
+    }
+
+    #[tokio::test]
+    async fn a_name_is_tried_on_each_of_its_addresses() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); // IPv4 only, while localhost may list ::1 first
+        let s = open("localhost", l.local_addr().unwrap().port(), false, "", 24, 80, |_| {}, || {});
+        assert!(s.is_ok(), "{:?}", s.err().map(|e| e.to_string()));
     }
 
     #[test]

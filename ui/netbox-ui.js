@@ -78,7 +78,7 @@
     };
     panels.connection = h("div", { class: "form" },
       h("p", {}, "Stored encrypted in the vault, so it travels with your other logins and works on an isolated network. The sync only reads from NetBox."),
-      field("NetBox address", url, "The base address, such as https://netbox.example.com. Leave empty to remove the connection.", true),
+      field("NetBox address", url, "The base address, such as https://netbox.example.com. An http:// address sends the token unencrypted. Leave empty to remove the connection.", true),
       field("API token", token, "A read-only token is enough. It is never shown again after saving.", true),
       h("div", { class: "wide pwrow" }, saveBtn, testBtn), h("div", { class: "wide" }, connMsg));
 
@@ -325,7 +325,7 @@
   }
   async function exportSessions() {
     const clean = sessions.map(({ credential, netbox, ...rest }) => rest); // vault references and sync markers mean nothing on another machine
-    try { if (await invoke("export_sessions", { sessions: clean })) toast("Sessions exported. The file contains no passwords.", "ok"); }
+    try { if (await invoke("export_sessions", { sessions: clean })) toast("Sessions exported. Vault logins are not in the file; auto-login rules, proxies and key paths are, as typed.", "ok"); }
     catch (e) { toast(String(e), "error"); }
   }
 

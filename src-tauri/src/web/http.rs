@@ -25,14 +25,23 @@ pub(super) fn plain(status: StatusCode, msg: &str) -> Response {
     (status, Json(json!({"error": msg}))).into_response()
 }
 
-pub(super) fn harden(mut r: Response) -> Response {
+pub(super) fn harden(mut r: Response, hsts: bool) -> Response {
     let h = r.headers_mut();
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    h.insert("strict-transport-security", HeaderValue::from_static("max-age=31536000"));
+    if hsts {
+        h.insert("strict-transport-security", HeaderValue::from_static("max-age=31536000"));
+    }
     r
+}
+
+/// HSTS for a host name, but not for `localhost`: a browser would then refuse plain http:// to every other program on localhost for a year.
+/// (Browsers ignore it for an IP address anyway.)
+pub(super) fn hsts_for(host: &str) -> bool {
+    let name = if host.starts_with('[') { host.split(']').next().unwrap_or("") } else { host.split(':').next().unwrap_or("") };
+    !name.eq_ignore_ascii_case("localhost") && !name.to_ascii_lowercase().ends_with(".localhost")
 }
 
 /// Refuse clients the user has not allowed, before anything else is looked at.
@@ -46,7 +55,8 @@ pub(super) async fn gate(State(sh): State<Arc<Shared>>, ConnectInfo(peer): Conne
     // The connection log (off by default) has one line per page load, sign-in, sign-out and event stream: not one per command or per file
     // the page loads, which would bury them. Only the path is kept, never the query, and who the person is only if they are signed in.
     let note = (sh.connlog.is_on() && loggable(req.uri().path())).then(|| (req.method().to_string(), req.uri().path().to_string(), sh.who(req.headers()).map(|w| w.0)));
-    let resp = harden(next.run(req).await);
+    let hsts = hsts_for(req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).or(req.uri().authority().map(|a| a.as_str())).unwrap_or("")); // HTTP/2 has no Host header
+    let resp = harden(next.run(req).await, hsts);
     if let Some((method, path, user)) = note {
         let who = user.map(|u| format!(" as {u}")).unwrap_or_default();
         sh.connlog.write(&ip, "request", &format!("{method} {path} -> {}{who}", resp.status().as_u16()));
@@ -88,6 +98,7 @@ pub(super) async fn login_h(State(sh): State<Arc<Shared>>, ConnectInfo(peer): Co
     }
     // always do the hashing work, so a wrong user name takes as long as a wrong password
     let found = sh.cfg.lock().unwrap().users.iter().find(|u| u.name == user && !u.disabled).cloned();
+    let checked = found.as_ref().map(|u| u.hash.clone()).unwrap_or_default();
     let ok = tokio::task::spawn_blocking(move || match found {
         Some(u) => check_password(&u, &password),
         None => { let _ = argon(&password, &[0u8; 16]); false }
@@ -97,15 +108,20 @@ pub(super) async fn login_h(State(sh): State<Arc<Shared>>, ConnectInfo(peer): Co
         sh.audit(&ip.to_string(), &user, "sign-in failed");
         return plain(StatusCode::UNAUTHORIZED, "Wrong user name or password.");
     }
-    sh.auth.lock().unwrap().succeeded(ip, &user);
+    let sid = random_hex(32);
     let role = {
         let mut cfg = sh.cfg.lock().unwrap();
-        let u = cfg.users.iter_mut().find(|u| u.name == user);
-        match u { Some(u) => { u.last_login = now(); u.role } None => return plain(StatusCode::UNAUTHORIZED, "Wrong user name or password.") }
+        // the same password as was checked: a password change or a disable made during the hashing wins. The session starts under
+        // this lock, so a change made after this check still finds it and ends it.
+        let u = cfg.users.iter_mut().find(|u| u.name == user && u.hash == checked && !u.disabled);
+        let Some(u) = u else { return plain(StatusCode::UNAUTHORIZED, "Wrong user name or password.") };
+        u.last_login = now();
+        let mut a = sh.auth.lock().unwrap();
+        a.succeeded(ip, &user);
+        a.start(sid.clone(), user.clone());
+        u.role
     };
     let _ = sh.save();
-    let sid = random_hex(32);
-    sh.auth.lock().unwrap().start(sid.clone(), user.clone());
     sh.audit(&ip.to_string(), &user, "signed in");
     let mut r = Json(json!({"user": user, "role": role.name()})).into_response();
     r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&format!("{COOKIE}={sid}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200")).unwrap());
@@ -171,6 +187,21 @@ pub(super) fn audited(cmd: &str) -> bool {
         | "set_active" | "vault_touch" | "pty_write" | "pty_resize" | "web_me" | "web_audit" | "web_users_list" | "serial_ports")
 }
 
+/// The audit line of one command, written when dropped: a page that goes away mid-command drops the request, and the line is still written.
+pub(super) struct AuditLine {
+    pub(super) sh: Arc<Shared>,
+    pub(super) ip: String,
+    pub(super) user: String,
+    pub(super) what: String,
+    pub(super) how: &'static str,
+}
+
+impl Drop for AuditLine {
+    fn drop(&mut self) {
+        self.sh.audit(&self.ip, &self.user, &format!("{} {}", self.what, self.how));
+    }
+}
+
 pub(super) async fn invoke_h(State(sh): State<Arc<Shared>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(req): Json<Value>) -> Response {
     if !csrf_ok(&headers) {
         return plain(StatusCode::FORBIDDEN, "Bad request.");
@@ -190,16 +221,17 @@ pub(super) async fn invoke_h(State(sh): State<Arc<Shared>>, ConnectInfo(peer): C
     if cmd == "web_me" {
         return Json(json!({"ok": {"user": user, "role": role.name()}})).into_response();
     }
-    let name_arg = args["name"].as_str().unwrap_or("").to_string();
+    let extra = if cmd.starts_with("web_users_") { format!(" {}", args["name"].as_str().unwrap_or("")) } else { String::new() };
+    let mut line = audited(&cmd).then(|| AuditLine { sh: sh.clone(), ip: peer.ip().to_canonical().to_string(), user: user.clone(),
+                                                     what: format!("{cmd}{extra}"), how: "cut off (the page went away)" });
     let out = match web_users_cmd(&WebUsers { sh: &sh }, &cmd, &args) {
         Some(r) => r,
         None => sh.backend.invoke(&cmd, args, role, &user).await,
     };
-    if audited(&cmd) {
-        let how = if out.is_ok() { "ok" } else { "failed" };
-        let extra = if cmd.starts_with("web_users_") { format!(" {name_arg}") } else { String::new() };
-        sh.audit(&peer.ip().to_canonical().to_string(), &user, &format!("{cmd}{extra} {how}"));
+    if let Some(l) = &mut line {
+        l.how = if out.is_ok() { "ok" } else { "failed" };
     }
+    drop(line);
     match out {
         Ok(v) => Json(json!({"ok": v})).into_response(),
         Err(e) => plain(StatusCode::BAD_REQUEST, &e),
@@ -222,7 +254,8 @@ pub(super) async fn ws_h(State(sh): State<Arc<Shared>>, headers: HeaderMap, ws: 
     }
     let mut rx = bus().subscribe();
     let mut down = sh.shutdown.subscribe();
-    ws.on_upgrade(move |mut sock| async move {
+    // the page only listens on this socket (it sends nothing but control frames), so a big message is never needed
+    ws.max_message_size(64 * 1024).max_frame_size(64 * 1024).on_upgrade(move |mut sock| async move {
         let mut tick = tokio::time::interval(Duration::from_secs(30));
         loop {
             tokio::select! {
@@ -230,7 +263,7 @@ pub(super) async fn ws_h(State(sh): State<Arc<Shared>>, headers: HeaderMap, ws: 
                 ev = rx.recv() => match ev {
                     Ok((name, payload)) => {
                         // signed out, disabled, deleted, or given another role or password: stop now, not at the next tick
-                        if !sh.auth.lock().unwrap().sessions.contains_key(&sid) { break; }
+                        if !sh.auth.lock().unwrap().sessions.get(&sid).is_some_and(|s| s.alive()) { break; } // expired too
                         if event_visible(role, &name) && sh.backend.event_allowed(&user, role, &name, &payload) && sock.send(Message::Text(json!({"event": name, "payload": payload}).to_string().into())).await.is_err() { break; }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => { // too slow: tell the page to ask for the sessions' state again

@@ -103,7 +103,7 @@ pub async fn web_dispatch(app: tauri::AppHandle, cmd: &str, a: Value, role: web:
         "vault_status" => vault_status(app.clone(), st),
         "vault_create" => jv(vault_create(app.clone(), st, arg!(a, "password")).await?),
         "vault_unlock" => jv(vault_unlock(app.clone(), st, arg!(a, "password")).await?),
-        "vault_lock" => { vault_lock(st); Ok(Value::Null) }
+        "vault_lock" => { vault_lock(app.clone(), st); Ok(Value::Null) }
         "vault_change_password" => jv(vault_change_password(app.clone(), st, arg!(a, "old"), arg!(a, "new")).await?),
         "vault_list" => jv(vault_list(st)?),
         "vault_save_credential" => jv(vault_save_credential(st, arg!(a, "cred"))?),

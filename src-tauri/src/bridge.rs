@@ -64,10 +64,10 @@ impl Bridge {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, (tx, false, crate::scope::viewer().name));
+        let _forget = Forget(self, id); // however this ends (timeout, or the AI's request dropped mid-wait), the entry goes
         {
             let guard = self.emit.lock().unwrap();
             let Some(emit) = guard.as_ref() else {
-                self.pending.lock().unwrap().remove(&id);
                 return Err("The app window is not ready yet.".into());
             };
             emit(id, action, &args);
@@ -75,10 +75,7 @@ impl Bridge {
         match tokio::time::timeout(wait, rx).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(_)) => Err("The app dropped the request.".into()),
-            Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
-                Err("No answer from the app in time. A change waits for the user to approve it in the app.".into())
-            }
+            Err(_) => Err("No answer from the app in time. A change waits for the user to approve it in the app.".into()),
         }
     }
 
@@ -102,6 +99,15 @@ impl Bridge {
         if let Some((tx, ..)) = self.pending.lock().unwrap().remove(&id) {
             let _ = tx.send(if ok { Ok(value) } else { Err(value.as_str().map(String::from).unwrap_or_else(|| value.to_string())) });
         }
+    }
+}
+
+/// Removes a request's pending entry when `ask` ends, including when its future is dropped.
+struct Forget<'a>(&'a Bridge, u64);
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        self.0.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
     }
 }
 
@@ -178,6 +184,19 @@ mod tests {
         let e = b.call("status", json!({}), Duration::from_millis(100)).await.unwrap_err();
         assert!(e.contains("No answer"), "{e}");
         assert!(b.pending.lock().unwrap().is_empty(), "the pending request is cleaned up");
+    }
+
+    #[tokio::test]
+    async fn a_request_dropped_mid_wait_leaves_nothing_behind() {
+        let b = Arc::new(Bridge::new());
+        b.set_emitter(|_, _, _| {});
+        let b2 = b.clone();
+        let call = tokio::spawn(async move { b2.call("status", json!({}), Duration::from_secs(30)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(b.pending.lock().unwrap().len(), 1);
+        call.abort(); // the AI's HTTP request went away
+        let _ = call.await;
+        assert!(b.pending.lock().unwrap().is_empty(), "no stale prompt entry is left to claim or answer");
     }
 
     #[tokio::test]

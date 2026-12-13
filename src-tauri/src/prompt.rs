@@ -50,7 +50,12 @@ pub fn reset(path: &Path, builtin: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, builtin)
+    // via a temp file and rename, so a crash mid-write cannot leave a truncated prompt
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    { use std::io::Write; let mut f = std::fs::File::create(&tmp)?; f.write_all(builtin.as_bytes())?; f.sync_all()?; }
+    std::fs::rename(&tmp, path).inspect_err(|_| { let _ = std::fs::remove_file(&tmp); })
 }
 
 #[cfg(test)]
@@ -105,6 +110,7 @@ mod tests {
         reset(&p, "built-in").unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "built-in");
         assert_eq!(std::fs::read_to_string(d.join("prompt.md.bak")).unwrap(), "edited");
+        assert!(!d.join("prompt.md.tmp").exists(), "written through a temp file that is renamed into place");
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

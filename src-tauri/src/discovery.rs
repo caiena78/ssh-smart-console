@@ -345,6 +345,9 @@ fn capture(lib: &Library, h: Handle, stop: &AtomicBool, found: &Mutex<Vec<Entry>
                 1 => {
                     if let Some(n) = parse(std::slice::from_raw_parts(data, (*hdr).caplen as usize)) {
                         let mut f = found.lock().unwrap();
+                        if stop.load(Ordering::SeqCst) {
+                            break; // stopped while this frame was read: a new run may already have cleared the list for another adapter
+                        }
                         let entry = Entry { n, seen: Instant::now() };
                         match f.iter().position(|e| (e.n.protocol, &e.n.device, &e.n.port) == (entry.n.protocol, &entry.n.device, &entry.n.port)) {
                             Some(i) => f[i] = entry,

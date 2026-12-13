@@ -82,6 +82,7 @@
     ssh.set(info.id, { id: info.id, name: info.name, orig: info.name, logging: false, logPath: "", el, ...t, cfg: { ...cfg }, closed: !!info.closed, health: info.health || null });
     tapReady(info.id, false); // the auto-login rules already ran in the window that opened it: re-armed here they would type the password into the next prompt (an ssh hop to another device)
     t.term.onData(d => quiet(invoke("ssh_write", { id: info.id, data: backspaceKey(cfg, d) })));
+    antiIdle(info.id, cfg, t.term); // the window that owns the tab keeps it alive; the old window's timer stopped when the tab left it
     watchPaste(el, info.id, t.term);
     t.term.onResize(({ rows, cols }) => quiet(invoke("ssh_resize", { id: info.id, rows, cols })));
     flush(sshPending, info.id, t.term);
@@ -235,6 +236,18 @@
     }
     if (ssh.has(old.id)) old.term.write("\x1b[31m[gave up reconnecting]\x1b[0m\r\n");
   }
+  // Anti-idle: a string sent after N quiet seconds so the device does not log us out. The timer ends with the tab (or when the tab leaves this window).
+  function antiIdle(id, cfg, term) {
+    const idleMs = (+cfg.idleSecs || 0) * 1000, idleStr = String(cfg.idleSend || "").replace(/\\(x[0-9a-f]{2}|[rn\\])/gi, (m, c) => (c[0] === "x" || c[0] === "X" ? String.fromCharCode(parseInt(c.slice(1), 16)) : { r: "\r", n: "\n", "\\": "\\" }[c.toLowerCase()]));
+    if (!idleMs || !idleStr) return;
+    let lastKey = Date.now();
+    term.onData(() => { lastKey = Date.now(); });
+    const tm = setInterval(() => {
+      const s = ssh.get(id);
+      if (!s || s.closed || s.term !== term) return clearInterval(tm);
+      if (Date.now() - lastKey >= idleMs) { lastKey = Date.now(); quiet(invoke("ssh_write", { id, data: idleStr })); }
+    }, 1000);
+  }
   async function connectInner(cfg, pw = "", jumpPw = "", retry = false) {
     const el = h("div", { class: "termdiv" });
     el.style.display = "block";
@@ -264,17 +277,8 @@
       if (DETACHED) { ownIds.add(r.id); announce(r.id); }
       ssh.set(r.id, { id: r.id, name: r.name, orig: r.name, logging: !!r.log, logPath: r.log || "", el, ...t, cfg: { ...cfg }, closed: false, ...(cfg.reconnect ? { pw, jpw: jumpPw } : {}) });
       tapReady(r.id);
-      let lastKey = Date.now();
-      t.term.onData(d => { lastKey = Date.now(); quiet(invoke("ssh_write", { id: r.id, data: backspaceKey(cfg, d) })); });
-      // Anti-idle: a string sent after N quiet seconds so the device does not log us out. The timer ends with the tab.
-      const idleMs = (+cfg.idleSecs || 0) * 1000, idleStr = String(cfg.idleSend || "").replace(/\\(x[0-9a-f]{2}|[rn\\])/gi, (m, c) => (c[0] === "x" || c[0] === "X" ? String.fromCharCode(parseInt(c.slice(1), 16)) : { r: "\r", n: "\n", "\\": "\\" }[c.toLowerCase()]));
-      if (idleMs && idleStr) {
-        const tm = setInterval(() => {
-          const s = ssh.get(r.id);
-          if (!s || s.closed) return clearInterval(tm);
-          if (Date.now() - lastKey >= idleMs) { lastKey = Date.now(); quiet(invoke("ssh_write", { id: r.id, data: idleStr })); }
-        }, 1000);
-      }
+      t.term.onData(d => quiet(invoke("ssh_write", { id: r.id, data: backspaceKey(cfg, d) })));
+      antiIdle(r.id, cfg, t.term);
       watchPaste(el, r.id, t.term);
       t.term.onResize(({ rows, cols }) => quiet(invoke("ssh_resize", { id: r.id, rows, cols })));
       flush(sshPending, r.id, t.term);

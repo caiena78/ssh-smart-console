@@ -33,7 +33,10 @@ fn get(agent: &ureq::Agent, conn: &Conn, path: &str) -> Result<Value, String> {
     match agent.get(&url).set("Authorization", &auth(&conn.token)).set("Accept", "application/json").call() {
         // Read up to 256 MB a page: a broken or hostile server could otherwise send an endless body. Far above a real page.
         Ok(r) => serde_json::from_reader(std::io::Read::take(r.into_reader(), 256 << 20)).map_err(|e| format!("NetBox sent something that is not JSON: {e}")),
-        Err(ureq::Error::Status(code, _)) => Err(match code {
+        Err(ureq::Error::Status(code, r)) => Err(match code {
+            // the token is not sent along a redirect (http to https, say), so the new address answers as if it had none
+            401 | 403 if !r.get_url().eq_ignore_ascii_case(&url) => format!("NetBox sent the request on to {}, and the token is not sent along. Enter that address under NetBox address.",
+                                                     r.get_url().split("/api/").next().unwrap_or("")),
             401 | 403 => "NetBox refused the token. Check that it is correct and allowed to read devices and sites.".to_string(),
             404 => "NetBox answered 404. The address should be the base URL, such as https://netbox.example.com.".to_string(),
             400 => "NetBox rejected the query. Check the filters under What to sync.".to_string(),
@@ -451,7 +454,8 @@ mod tests {
                 let auth = req.lines().find(|l| l.to_lowercase().starts_with("authorization:")).unwrap_or("").to_string();
                 log.lock().unwrap().push(format!("{path} | {auth}"));
                 let (code, body) = routes.iter().find(|(p, _, _)| path.starts_with(p)).map(|(_, c, b)| (*c, b.clone())).unwrap_or((404, "{}".into()));
-                let reply = format!("HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let (moved, body) = if (300..400).contains(&code) { (format!("Location: {body}\r\n"), String::new()) } else { (String::new(), body) }; // a redirect's body is where to
+                let reply = format!("HTTP/1.1 {code} X\r\n{moved}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 let _ = st.write_all(reply.as_bytes());
             }
         });
@@ -502,6 +506,11 @@ mod tests {
         assert!(version(&Conn { url, token: "t".into() }).unwrap_err().contains("404"));
         let down = version(&Conn { url: "http://127.0.0.1:1".into(), token: "t".into() }).unwrap_err();
         assert!(down.contains("Could not reach NetBox"), "{down}");
+        // a redirect (http to https, say): the token is not sent along, which must not read as a wrong token
+        let (url, seen) = fake_netbox(vec![("/api/status/", 301, "/new/api/status/".into()), ("/new/", 401, "{}".into())]);
+        let err = version(&Conn { url: url.clone(), token: "t".into() }).unwrap_err();
+        assert!(err.contains(&format!("on to {url}/new,")) && !err.contains("refused"), "{err}");
+        assert!(seen.lock().unwrap()[1].ends_with("| "), "no token to the new address: {:?}", seen.lock().unwrap());
     }
 
     #[test]

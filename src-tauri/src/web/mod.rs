@@ -142,6 +142,9 @@ impl Shared {
 
     fn audit(&self, ip: &str, user: &str, what: &str) {
         use std::io::Write;
+        // one writer at a time: two at the size limit would both rotate, and the second would move the first's new file over the old one
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.dir.join("web-audit.log");
         if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
             let _ = std::fs::rename(&path, self.dir.join("web-audit.1.log"));
@@ -195,12 +198,13 @@ impl Web {
             return Err("A user name uses letters, digits and _ . @ - (up to 40 characters).".into());
         }
         check_new_password(name, password)?;
+        let fresh = make_user(name, password, role); // the hashing (~19 MiB, a fraction of a second) is done before taking the lock sign-ins need
         {
             let mut cfg = self.sh.cfg.lock().unwrap();
             if cfg.users.iter().any(|u| u.name.eq_ignore_ascii_case(name)) {
                 return Err(format!("There is already a user named {name}."));
             }
-            cfg.users.push(make_user(name, password, role));
+            cfg.users.push(fresh);
         }
         self.sh.save()
     }
@@ -209,13 +213,14 @@ impl Web {
         if let Some(p) = password {
             check_new_password(name, p)?;
         }
+        let fresh = password.map(|p| make_user(name, p, Role::Viewer)); // hashed before taking the lock; only its salt and hash are used
         {
             let mut cfg = self.sh.cfg.lock().unwrap();
             let mut next = cfg.clone();
             let u = next.users.iter_mut().find(|u| u.name == name).ok_or("There is no such user.")?;
             if let Some(r) = role { u.role = r; }
             if let Some(d) = disabled { u.disabled = d; }
-            if let Some(p) = password { *u = User { role: u.role, disabled: u.disabled, created: u.created.clone(), last_login: u.last_login.clone(), ..make_user(&u.name, p, u.role) }; }
+            if let Some(f) = fresh { (u.salt, u.hash) = (f.salt, f.hash); }
             if Shared::enabled_admins(&next) == 0 {
                 return Err("There must always be one enabled admin.".into());
             }
@@ -354,6 +359,11 @@ impl Web {
         self.sh.cfg.lock().unwrap().enabled
     }
 
+    /// Why web.json could not be read, if it could not (it then reads as "off", which is not the reason).
+    pub fn damaged(&self) -> Option<&str> {
+        self.sh.damaged.as_deref()
+    }
+
     /// Who sees which sessions and terminals (see scope.rs).
     pub fn visibility(&self) -> Mode {
         self.sh.cfg.lock().unwrap().visibility
@@ -459,9 +469,11 @@ impl Web {
         let bound = listener.local_addr().map_err(|e| e.to_string())?;
         let handle = axum_server::Handle::new();
         let app = router(self.sh.clone());
-        let h2 = handle.clone();
+        let (h2, sh) = (handle.clone(), self.sh.clone());
         tauri::async_runtime::spawn(async move {
-            let _ = axum_server::from_tcp_rustls(listener, tls).handle(h2).serve(app.into_make_service_with_connect_info::<SocketAddr>()).await;
+            if let Err(e) = axum_server::from_tcp_rustls(listener, tls).handle(h2).serve(app.into_make_service_with_connect_info::<SocketAddr>()).await {
+                sh.audit("-", "-", &format!("web interface stopped: {e}")); // otherwise it would just stop answering, with no word why
+            }
         });
         *self.running.lock().unwrap() = Some(Running { handle, addr: bound });
         self.sh.audit("-", "-", &format!("web interface started on {bound}"));

@@ -51,9 +51,9 @@
       "-",
       ["", (settings.showDesc === false ? "    " : "✓  ") + "Show descriptions", "The address under each name", () => { settings.showDesc = settings.showDesc === false; saveConfig(); renderList(); }],
       "-",
-      ["", "Export selected session...", "No passwords", async () => {
+      ["", "Export selected session...", "No vault logins", async () => {
         const { credential, netbox, ...clean } = s;
-        try { if (await invoke("export_sessions", { sessions: [clean] })) toast("Session exported. The file contains no passwords.", "ok"); } catch (e) { toast(String(e), "error"); }
+        try { if (await invoke("export_sessions", { sessions: [clean] })) toast("Session exported. Vault logins are not in the file; auto-login rules, proxy and key path are, as typed.", "ok"); } catch (e) { toast(String(e), "error"); }
       }],
       "-",
       ["sliders", "Properties...", "", () => { const k = idx(); if (k >= 0) editSession(k); }],

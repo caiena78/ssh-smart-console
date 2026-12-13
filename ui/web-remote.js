@@ -238,5 +238,5 @@
       }
     }
   }
-  listen("web-status", e => toast(e.payload.connected ? "Reconnected to the server." : "Lost the connection to the server. Trying again...", e.payload.connected ? "ok" : "error"));
+  listen("web-status", e => toast(e.payload.connected ? "Reconnected to the server." : e.payload.error || "Lost the connection to the server. Trying again...", e.payload.connected ? "ok" : "error"));
 

@@ -20,7 +20,7 @@
     try { await invoke("vault_bio_disable"); toast(`${vaultState.bio.kind} unlock turned off.`, "ok"); } catch (e) { toast(String(e), "error"); }
     await refreshVault();
   }
-  listen("vault-locked", () => { vaultState.unlocked = false; updateStatus(); toast("The vault locked itself after sitting idle.", "info"); });
+  listen("vault-locked", e => { vaultState.unlocked = false; updateStatus(); if (e.payload !== "manual") toast("The vault locked itself after sitting idle.", "info"); }); // "manual": Lock was pressed in some window
   // Tell the backend you are still here (throttled), so an open vault you are using does not auto-lock.
   let lastActive = 0;
   for (const ev of ["pointerdown", "keydown"]) {

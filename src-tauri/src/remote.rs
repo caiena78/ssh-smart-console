@@ -106,7 +106,7 @@ pub fn probe(host: &str, port: u16) -> Result<String, String> {
     check_target(host, port)?;
     let (cfg, seen) = tls(None)?;
     // any answer will do: the handshake already showed the certificate
-    let _ = agent(cfg).get(&format!("https://{host}:{port}/login")).call().map_err(|e| match e { ureq::Error::Status(..) => String::new(), other => nice(other, host, port) });
+    let _ = agent(cfg).get(&format!("https://{}/login", addr(host, port))).call().map_err(|e| match e { ureq::Error::Status(..) => String::new(), other => nice(other, host, port) });
     let fp = seen.lock().unwrap().clone();
     if fp.is_empty() { Err(format!("{host}:{port} did not present a certificate. Is the web interface turned on there?")) } else { Ok(fp) }
 }
@@ -116,6 +116,11 @@ fn check_target(host: &str, port: u16) -> Result<(), String> {
         return Err("Enter the server's address (a name or an IP address) and its port.".into());
     }
     Ok(())
+}
+
+/// `host:port` for a URL: an IPv6 address goes in brackets.
+fn addr(host: &str, port: u16) -> String {
+    if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
 }
 
 /// A signed-in connection to one server.
@@ -140,7 +145,7 @@ impl Conn {
         if self.refused.load(Ordering::SeqCst) {
             return Err("The server turned down the saved password. Close this window, check the password (Edit) and open the server again.".into());
         }
-        let r = self.agent.post(&format!("https://{}:{}/api/login", self.host, self.port)).set("X-Requested-With", "sshclaude")
+        let r = self.agent.post(&format!("https://{}/api/login", addr(&self.host, self.port))).set("X-Requested-With", "sshclaude")
             .send_json(json!({"user": self.user, "password": &*self.password})).map_err(|e| {
                 if matches!(e, ureq::Error::Status(401, _)) { self.refused.store(true, Ordering::SeqCst); }
                 nice(e, &self.host, self.port)
@@ -156,7 +161,7 @@ impl Conn {
     pub fn invoke(&self, cmd: &str, args: Value) -> Result<Value, String> {
         for attempt in 0..2 {
             let cookie = self.cookie.lock().unwrap().clone();
-            let res = self.agent.post(&format!("https://{}:{}/api/invoke", self.host, self.port)).set("X-Requested-With", "sshclaude")
+            let res = self.agent.post(&format!("https://{}/api/invoke", addr(&self.host, self.port))).set("X-Requested-With", "sshclaude")
                 .set("Cookie", &format!("sshc_sid={cookie}")).send_json(json!({"cmd": cmd, "args": args}));
             match res {
                 Ok(r) => return Ok(body(r)?["ok"].clone()),
@@ -222,16 +227,21 @@ pub async fn follow(conn: Arc<Conn>, emit: impl Fn(&str, Value) + Send + Sync + 
         pause = (pause * 2).min(10_000);
         // the session may have ended while we were away
         let c = conn.clone();
-        let _ = tokio::task::spawn_blocking(move || c.invoke("web_me", json!({}))).await;
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || c.invoke("web_me", json!({}))).await {
+            if conn.refused.load(Ordering::SeqCst) {
+                emit("web-status", json!({"connected": false, "error": e})); // retrying cannot help: say why and stop
+                return;
+            }
+        }
     }
 }
 
 async fn open_socket(conn: &Conn) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, String> {
     let (cfg, _) = tls(want(&conn.pin))?;
-    let mut req = format!("wss://{}:{}/ws", conn.host, conn.port).into_client_request().map_err(|e| e.to_string())?;
+    let mut req = format!("wss://{}/ws", addr(&conn.host, conn.port)).into_client_request().map_err(|e| e.to_string())?;
     let h = req.headers_mut();
     h.insert("Cookie", HeaderValue::from_str(&format!("sshc_sid={}", conn.cookie.lock().unwrap())).map_err(|e| e.to_string())?);
-    h.insert("Origin", HeaderValue::from_str(&format!("https://{}:{}", conn.host, conn.port)).map_err(|e| e.to_string())?);
+    h.insert("Origin", HeaderValue::from_str(&format!("https://{}", addr(&conn.host, conn.port))).map_err(|e| e.to_string())?);
     let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(tokio_tungstenite::Connector::Rustls(cfg))).await.map_err(|e| e.to_string())?;
     Ok(ws)
 }
@@ -272,6 +282,44 @@ mod tests {
         assert!(!valid_fingerprint("") && !valid_fingerprint("AA:BB") && !valid_fingerprint(&"Z".repeat(64)));
         assert!(check_target("10.1.2.3", 8443).is_ok() && check_target("host.example.com", 1).is_ok());
         for bad in [("", 8443), ("a b", 8443), ("a/b", 8443), ("h", 0), ("h?x=1", 8443)] { assert!(check_target(bad.0, bad.1).is_err(), "{bad:?}"); }
+        assert_eq!((addr("10.1.2.3", 8443), addr("fe80::1", 8443)), ("10.1.2.3:8443".to_string(), "[fe80::1]:8443".to_string()));
+    }
+
+    #[test]
+    fn an_ipv6_address_works() {
+        let dir = std::env::temp_dir().join(format!("sshclaude-remote-v6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let w = web::Web::new(dir.clone(), Arc::new(Echo));
+        w.users_add("root", "a long admin password", web::Role::Admin).unwrap();
+        let Ok(a) = tauri::async_runtime::block_on(w.start_on("[::1]:0".parse().unwrap())) else { return }; // no IPv6 on this machine
+        let fp = probe("::1", a.port()).unwrap();
+        let conn = Arc::new(connect("::1", a.port(), &fp, "root", "a long admin password").unwrap());
+        assert_eq!(conn.invoke("config_load", json!({})).unwrap()["cmd"], "config_load");
+        assert!(tauri::async_runtime::block_on(open_socket(&conn)).is_ok(), "the event stream too");
+        w.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_password_ends_the_event_stream_and_says_why() {
+        let (w, port, dir) = server("refused");
+        let fp = probe("127.0.0.1", port).unwrap();
+        let conn = Arc::new(connect("127.0.0.1", port, &fp, "op", "operator password 1").unwrap());
+        let (tx, rx) = std::sync::mpsc::channel::<(String, Value)>();
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let ended = tauri::async_runtime::spawn(follow(conn, move |e, p| { let _ = tx.send((e.to_string(), p)); }, stop_rx));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(15)).unwrap().0, "web-resync");
+        w.users_set("op", None, None, Some("a new operator password")).unwrap(); // ends the stream; the saved password is now wrong
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        let err = loop {
+            let (e, p) = rx.recv_timeout(end - std::time::Instant::now()).expect("never said why");
+            if e == "web-status" && p["error"].is_string() { break p["error"].as_str().unwrap().to_string(); }
+        };
+        assert!(err.contains("Wrong user name or password"), "{err}");
+        tauri::async_runtime::block_on(ended).unwrap(); // it stopped by itself: no retry every 10 s
+        w.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

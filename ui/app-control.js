@@ -79,10 +79,10 @@
       }
 
       case "open": {
-        const s = find(sessions, args), shown = where(s), cred = s.credential;
+        const s = find(sessions, args), shown = where(s), cred = s.credential, key = s.key;
         return { kind: "change", title: "Open a session", lines: [`Connect to ${s.name}`, shown + (s.credential ? " using its saved login" : "")],
           commit: async e => { // an edit approved while this waited in the queue must not send the saved login to a host the prompt did not show
-            if (!e.sessions().includes(s) || where(s) !== shown || s.credential !== cred) fail("That session was changed or deleted while waiting. Ask again.");
+            if (!e.sessions().includes(s) || where(s) !== shown || s.credential !== cred || s.key !== key) fail("That session was changed or deleted while waiting. Ask again.");
             return e.openSession(s);
           } };
       }
@@ -116,17 +116,19 @@
         if (!keys.length) fail("Nothing would change.");
         const lines = keys.map(k => `${k}: ${s[k] || "(empty)"} → ${set[k] || "(empty)"}`);
         if (s.netbox) lines.push("This session is managed by the NetBox sync, which can overwrite these fields at its next sync.");
-        return { kind: "change", title: `Edit ${s.name}`, lines, commit: async e => {
-          if (!e.sessions().includes(s)) fail("That session was changed or deleted while waiting.");
+        const name = s.name, old = keys.map(k => String(s[k] ?? ""));
+        return { kind: "change", title: `Edit ${s.name}`, lines, commit: async e => { // the name and old values shown must still be true
+          if (!e.sessions().includes(s) || s.name !== name || keys.some((k, i) => String(s[k] ?? "") !== old[i])) fail("That session was changed or deleted while waiting.");
           Object.assign(s, Object.fromEntries(keys.map(k => [k, set[k]]))); e.changed(); return `Updated ${s.name}.`;
         } };
       }
 
       case "delete": {
-        const s = find(sessions, args);
-        return { kind: "change", title: "Delete a saved session", danger: true, lines: [`${s.folder ? s.folder + " › " : ""}${s.name}`, where(s)], commit: async e => {
+        const s = find(sessions, args), shown = `${s.folder ? s.folder + " › " : ""}${s.name}`, at = where(s);
+        return { kind: "change", title: "Delete a saved session", danger: true, lines: [shown, at], commit: async e => {
           const i = e.sessions().indexOf(s);
           if (i < 0) fail("That session was already deleted.");
+          if (`${s.folder ? s.folder + " › " : ""}${s.name}` !== shown || where(s) !== at) fail("That session was changed while waiting. Ask again.");
           e.sessions().splice(i, 1); e.changed(); return `Deleted ${s.name}.`;
         } };
       }
@@ -258,7 +260,11 @@
         try { manifest = JSON.parse(files["plugin.json"]); } catch (e) { fail("plugin.json is not valid JSON."); }
         if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) fail("plugin.json must be a JSON object.");
         if (/[\u2028\u2029\p{Cf}]/u.test(JSON.stringify(manifest))) fail("plugin.json may not contain invisible or text-direction characters, written out or as \\u escapes."); // its title and description are shown above
-        const exists = (await env.plugins()).some(p => p.name === name);
+        if ([manifest.title, manifest.description].some(v => /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(String(v ?? "")))) fail("plugin.json's title and description may not contain control characters."); // JSON.stringify escapes these, so the check above misses them
+        const have = await env.plugins();
+        const twin = have.find(p => p.name !== name && p.name.toLowerCase() === name.toLowerCase());
+        if (twin) fail(`There is already a plugin named ${twin.name}; on Windows and macOS that is the same folder. Use that exact name to replace it.`);
+        const exists = have.some(p => p.name === name);
         const script = manifest.script || "main.py";
         if (!(script in files) && !exists) fail(`plugin.json names the script ${script}, but it is not among the files.`);
         const reads = Array.isArray(manifest.data) ? manifest.data.map(d => `${(d && d.source) || "?"} ${(d && (d.path || (d.lookup && d.lookup + " lookup"))) || ""}`.trim()) : [];
@@ -344,6 +350,7 @@
             for (const r of v) {
               if (!r || !HL_COLORS.includes(r.color)) fail(`Each highlights rule needs a color: ${HL_COLORS.join(", ")}.`);
               if (typeof r.re !== "string" || !r.re || r.re.length > 500) fail("Each highlights rule needs re: a regular expression of 1 to 500 characters.");
+              if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029\p{Cf}]/u.test(r.re)) fail("A highlights re may not contain control or invisible characters (write them as escapes such as \\x1b)."); // the prompt could not show them
               let empty; try { empty = new RegExp(r.re, "i").test(""); } catch { fail(`${JSON.stringify(r.re)} is not a valid regular expression.`); }
               if (empty || /\\[1-9k]/.test(r.re)) fail(`${JSON.stringify(r.re)} can match nothing or uses a backreference, which keyword colors do not support.`);
             }

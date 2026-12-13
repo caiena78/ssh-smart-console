@@ -80,6 +80,14 @@ fn unique_name(others: &[&str], name: &str) -> String {
     unique
 }
 
+/// A tab name as a connect command gives it, held to what a rename allows (no control characters, at most 100 bytes). Cleaned rather than
+/// refused: the connection is already up when the name is registered.
+fn tab_name(name: &str) -> String {
+    let mut n: String = name.chars().map(|c| if c.is_control() { '_' } else { c }).collect(); // `_`, not a space, so a name of only controls is not left empty
+    while n.len() > 100 { n.pop(); }
+    n.trim().to_string()
+}
+
 fn names(v: &[&Entry]) -> String {
     if v.is_empty() { "(none)".into() } else { v.iter().map(|e| e.name.clone()).collect::<Vec<_>>().join(", ") }
 }
@@ -108,41 +116,45 @@ impl Hub {
     /// Ask the app window to do something. A change waits (up to 2 minutes) for the user to approve it.
     pub async fn app(&self, action: &str, args: Value) -> Result<String, String> {
         if action == "tftp_status" && self.bridge.enabled.load(Ordering::SeqCst) {
-            return Ok(self.tftp_text()); // read-only and answered here, not by the window; with AI app control off, bridge.call refuses it
+            // read-only and answered here, not by the window; with AI app control off, bridge.call refuses it.
+            // Off the async threads: it reads the folder and looks up each session's host.
+            let (st, sessions) = (self.tftp.status(), self.sessions_info());
+            return tokio::task::spawn_blocking(move || tftp_text(st, sessions)).await.map_err(|e| e.to_string());
         }
         // A NetBox preview fetches the whole inventory; a change also waits up to 2 minutes for the user (the window gives up at 195 s).
         let wait = Duration::from_secs(match action { "netbox_preview" => 120, "plugin_run" => 200, a if is_read(a) => 30, _ => 200 });
         let v = self.bridge.call(action, args, wait).await?;
         Ok(self.scrub(v.as_str().map(String::from).unwrap_or_else(|| serde_json::to_string_pretty(&v).unwrap_or_default())))
     }
+}
 
-    /// What the AI is told about the TFTP server: on or off, and where a device should send files.
-    fn tftp_text(&self) -> String {
-        let st = self.tftp.status();
-        if st["on"] != true {
-            return "TFTP server: OFF. Only the user can turn it on (View, TFTP server); you cannot. If you need it, ask them.".into();
-        }
-        let port = st["port"].as_u64().unwrap_or(69);
-        let mut out = format!("TFTP server: ON, UDP port {port}, folder {}.
+/// What the AI is told about the TFTP server (`st`, its status): on or off, and where a device should send files.
+fn tftp_text(st: Value, sessions: Vec<Value>) -> String {
+    if st["on"] != true {
+        return "TFTP server: OFF. Only the user can turn it on (View, TFTP server); you cannot. If you need it, ask them.".into();
+    }
+    let port = st["port"].as_u64().unwrap_or(69);
+    let mut out = format!("TFTP server: ON, UDP port {port}, folder {}.
 Files are plain names in that one folder (no sub-folders). A file the device writes replaces one of the same name.
 ", st["dir"].as_str().unwrap_or(""));
-        let files: Vec<String> = std::fs::read_dir(st["dir"].as_str().unwrap_or("")).into_iter().flatten().flatten()
-            .filter(|e| e.path().is_file()).map(|e| format!("{} ({} bytes)", e.file_name().to_string_lossy(), e.metadata().map(|m| m.len()).unwrap_or(0))).collect();
-        out.push_str(&format!("Files now: {}
+    let files: Vec<String> = std::fs::read_dir(st["dir"].as_str().unwrap_or("")).into_iter().flatten().flatten()
+        .filter(|e| e.path().is_file()).map(|e| format!("{} ({} bytes)", e.file_name().to_string_lossy(), e.metadata().map(|m| m.len()).unwrap_or(0))).collect();
+    out.push_str(&format!("Files now: {}
 ", if files.is_empty() { "(none)".into() } else { files.join(", ") }));
-        out.push_str("Only this computer, the addresses of the open sessions and the addresses the user listed may use it. A device that sends TFTP from a different address than the one you use for SSH (a loopback or source interface) is refused with an Access violation: tell the user to add that address under View, TFTP server.\n");
-        out.push_str("Address each session should use to reach this computer:
+    out.push_str("Only this computer, the addresses of the open sessions and the addresses the user listed may use it. A device that sends TFTP from a different address than the one you use for SSH (a loopback or source interface) is refused with an Access violation: tell the user to add that address under View, TFTP server.\n");
+    out.push_str("Address each session should use to reach this computer:
 ");
-        for s in self.sessions_info().iter().filter(|s| s["closed"] != true && !s["host"].as_str().unwrap_or("").is_empty()) {
-            let host = s["host"].as_str().unwrap_or("");
-            let ip = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|u| { u.connect((host, 9))?; u.local_addr() }).map(|a| a.ip().to_string());
-            out.push_str(&format!("- {}: {}
+    for s in sessions.iter().filter(|s| s["closed"] != true && !s["host"].as_str().unwrap_or("").is_empty()) {
+        let host = s["host"].as_str().unwrap_or("");
+        let ip = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|u| { u.connect((host, 9))?; u.local_addr() }).map(|a| a.ip().to_string());
+        out.push_str(&format!("- {}: {}
 ", s["name"].as_str().unwrap_or(""), ip.unwrap_or_else(|_| "unknown (ask the user)".into())));
-        }
-        out.push_str(&format!("Use the device's own copy command through ssh_send, for example `copy running-config tftp://<address>/<name>` or `copy tftp://<address>/<name> flash:`.{}", if port == 69 { "" } else { " The port is not 69, and many devices can only use 69: tell the user if the copy fails." }));
-        out
     }
+    out.push_str(&format!("Use the device's own copy command through ssh_send, for example `copy running-config tftp://<address>/<name>` or `copy tftp://<address>/<name> flash:`.{}", if port == 69 { "" } else { " The port is not 69, and many devices can only use 69: tell the user if the copy fails." }));
+    out
+}
 
+impl Hub {
     /// Remember secret values the app has just typed for the user, so they are blanked out of what the AI can read.
     pub fn add_secrets(&self, values: Vec<String>) {
         let mut g = self.secrets.lock().unwrap();
@@ -172,7 +184,7 @@ Files are plain names in that one folder (no sub-folders). A file the device wri
     /// Register a session; returns its final name (made unique, so the AI can address it unambiguously).
     pub fn add(&self, id: u32, name: &str, info: String, session: Arc<Session>, pager: (String, String)) -> String {
         let mut v = self.sessions.lock().unwrap();
-        let unique = unique_name(&v.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), name);
+        let unique = unique_name(&v.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), &tab_name(name));
         v.push(Entry { id, name: unique.clone(), info, session, pager });
         let owner = scope::viewer().name; // whoever opens a session owns it
         self.scope.register(Kind::Ssh, id, &owner);
@@ -841,6 +853,9 @@ mod tests {
         assert_eq!(unique_name(&[], "core"), "core");
         assert_eq!(unique_name(&["Core", "core (2)"], "core"), "core (3)", "case-insensitive, and skips taken numbers");
         assert_eq!(unique_name(&["edge"], "core"), "core");
+        assert_eq!(tab_name(" core\x1b[31m\r\nfake "), "core_[31m__fake", "no control characters from a connect command");
+        assert_eq!(tab_name("\x1b"), "_", "never empty");
+        assert_eq!(tab_name(&"é".repeat(80)).len(), 100, "cut to 100 bytes, on a character boundary");
     }
 
     #[test]

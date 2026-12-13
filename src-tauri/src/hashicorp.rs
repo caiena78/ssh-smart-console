@@ -70,7 +70,7 @@ fn call(s: &HcSession, method: &str, path: &str) -> Result<Value, String> {
     }
     match req.call() {
         Ok(r) if (300..400).contains(&r.status()) => Err(format!("HashiCorp Vault at {} sent {path} on to another address, so the token was not sent there. Use the address it points to (the active node).", s.addr)),
-        Ok(r) => r.into_json::<Value>().or_else(|_| Ok(json!({}))),
+        Ok(r) => serde_json::from_reader(r.into_reader().take(16 << 20)).or_else(|_| Ok(json!({}))), // a secret is small: no endless body
         Err(ureq::Error::Status(401, _)) => Err("HashiCorp Vault refused the login (it may have expired). Sign in again.".into()),
         Err(ureq::Error::Status(403, _)) => Err(format!("HashiCorp Vault denied {path}: your policy does not allow it.")),
         Err(ureq::Error::Status(404, _)) => Err(format!("HashiCorp Vault has nothing at {path}.")),
@@ -156,7 +156,12 @@ pub fn login(addr: &str, ns: &str, mount: &str, role: &str, browser: &str) -> Re
     std::thread::spawn(move || { for l in BufReader::new(se).lines().map_while(Result::ok) { let _ = tx.send(l); } });
     let (start, mut opened, mut said) = (Instant::now(), false, Vec::<String>::new());
     let status = loop {
-        while let Ok(line) = rx.recv_timeout(Duration::from_millis(100)) {
+        loop {
+            let line = match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(l) => l,
+                Err(mpsc::RecvTimeoutError::Disconnected) => { std::thread::sleep(Duration::from_millis(100)); break } // stderr closed: still wait between polls
+                Err(_) => break,
+            };
             if !opened {
                 if let Some(url) = first_https(&line) {
                     if let Err(e) = open_private(browser, &url) {
@@ -184,14 +189,15 @@ pub fn login(addr: &str, ns: &str, mount: &str, role: &str, browser: &str) -> Re
         let why: Vec<String> = said.iter().filter(|l| !l.trim().is_empty()).rev().take(3).cloned().collect();
         return Err(format!("The sign-in failed. {}", why.into_iter().rev().collect::<Vec<_>>().join(" ")).trim().to_string());
     }
-    open_session(addr, ns, token)
+    open_session(addr, ns, token, true)
 }
 
-/// A token, checked with Vault (who it is, how long it lasts). Kept for at most MAX_HOURS whatever Vault says.
-fn open_session(addr: String, ns: &str, token: String) -> Result<HcSession, String> {
+/// A token, checked with Vault (who it is, how long it lasts). Kept for at most MAX_HOURS whatever Vault says. `minted`: the token was
+/// made by this sign-in, so it is revoked if the check fails (a CLI login's token is the terminal's, and is left alone).
+fn open_session(addr: String, ns: &str, token: String, minted: bool) -> Result<HcSession, String> {
     let mut s = HcSession { addr, ns: ns.to_string(), token: Zeroizing::new(token), who: String::new(), expires: Instant::now(), wall: SystemTime::now() };
     s.set_expiry(Duration::from_secs(MAX_HOURS * 3600));
-    let me = call(&s, "GET", "/v1/auth/token/lookup-self")?;
+    let me = call(&s, "GET", "/v1/auth/token/lookup-self").inspect_err(|_| if minted { revoke(&s) })?;
     s.who = me["data"]["display_name"].as_str().unwrap_or("").to_string();
     if let Some(ttl) = me["data"]["ttl"].as_u64().filter(|t| *t > 0) {
         s.set_expiry(Duration::from_secs(ttl.min(MAX_HOURS * 3600)));
@@ -215,7 +221,7 @@ pub fn use_cli_login(addr: &str, ns: &str) -> Result<HcSession, String> {
     if !out.status.success() || token.is_empty() || token.len() > 500 || token.chars().any(|c| !c.is_ascii_graphic()) {
         return Err("The vault command has no login to use. Run `vault login -method=oidc` in a terminal first, or use Sign in.".into());
     }
-    open_session(addr, ns, token)
+    open_session(addr, ns, token, false)
 }
 
 #[cfg(test)]
@@ -268,6 +274,12 @@ mod tests {
         assert!(kv_read(&sess, "secret", "../x").is_err() && kv_read(&sess, "../sys", "x").is_err() && kv_read(&sess, "", "x").is_err(), "refused before any request");
         assert!(kv_read(&sess, "secret", "moved").unwrap_err().contains("another address"));
         assert!(!reached.load(std::sync::atomic::Ordering::SeqCst), "a redirect is not followed, so the token stays with the address signed in to");
+        // a token that fails its check (lookup-self answers 404 here) is revoked if this sign-in made it, never if it is the CLI's own
+        let revokes = |log: &std::sync::Mutex<String>| log.lock().unwrap().matches("post /v1/auth/token/revoke-self").count();
+        assert!(open_session(sess.addr.clone(), "", "cli".into(), false).is_err());
+        assert_eq!(revokes(&*seen), 0);
+        assert!(open_session(sess.addr.clone(), "", "minted".into(), true).is_err());
+        assert_eq!(revokes(&*seen), 1);
         assert!(sess.valid() && sess.minutes_left() <= 1);
         sess.wall = SystemTime::now() - Duration::from_secs(1);
         assert!(!sess.valid(), "past its time by the wall clock (after a sleep) is over too");

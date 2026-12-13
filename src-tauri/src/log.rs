@@ -111,11 +111,12 @@ pub struct Cleaner {
     st: St,
     carry: Vec<u8>, // a UTF-8 character split between two reads
     line: String,
+    osc: usize, // characters inside the current OSC/DCS string: one whose end was lost must not silence the log for good
 }
 
 impl Cleaner {
     pub fn new() -> Self {
-        Self { st: St::Normal, carry: vec![], line: String::new() }
+        Self { st: St::Normal, carry: vec![], line: String::new(), osc: 0 }
     }
 
     /// Feed bytes; returns the lines that are complete (without their newline).
@@ -142,7 +143,7 @@ impl Cleaner {
                 St::Esc => {
                     self.st = match c {
                         '[' => St::Csi,
-                        ']' | 'P' | '^' | '_' => St::Osc,
+                        ']' | 'P' | '^' | '_' => { self.osc = 0; St::Osc }
                         '(' | ')' | '*' | '+' => St::Skip1,
                         _ => St::Normal,
                     }
@@ -152,10 +153,11 @@ impl Cleaner {
                         self.st = St::Normal;
                     }
                 }
+                St::Osc | St::OscEsc if self.osc >= 64 * 1024 => self.st = St::Normal, // far beyond a title or a DCS reply
                 St::Osc => match c {
                     '\u{7}' => self.st = St::Normal,
                     '\u{1b}' => self.st = St::OscEsc,
-                    _ => {}
+                    _ => self.osc += 1,
                 },
                 St::OscEsc => self.st = if c == '\\' { St::Normal } else { St::Osc },
                 St::Skip1 => self.st = St::Normal,
@@ -189,10 +191,15 @@ pub struct Logger {
     written: u64, // bytes in the current file
     base: PathBuf,
     part: u32,
+    append: bool, // also for the numbered files: overwrite must not add to an old name.2.log
 }
 
 impl Logger {
     pub fn open(path: &Path, o: &Opts) -> std::io::Result<Self> {
+        // `CON.log` or `COM1.log` (a serial tab named after its port, with a template of `&N.log`) would open the device on Windows, not a file
+        if cfg!(windows) && path.file_name().is_some_and(|n| crate::tftp::device(&n.to_string_lossy())) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "that file name is a Windows device name (CON, NUL, COM1...); add something to it in the template"));
+        }
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
@@ -201,7 +208,7 @@ impl Logger {
         if o.append { f.append(true); } else { f.truncate(true); }
         let file = f.open(path)?;
         let written = file.metadata().map(|m| m.len()).unwrap_or(0);
-        Ok(Self { file, path: path.to_path_buf(), text: o.format != "raw", stamp: o.stamp, clean: Cleaner::new(), limit: o.rotate_mb.saturating_mul(1 << 20), written, base: path.to_path_buf(), part: 1 })
+        Ok(Self { file, path: path.to_path_buf(), text: o.format != "raw", stamp: o.stamp, clean: Cleaner::new(), limit: o.rotate_mb.saturating_mul(1 << 20), written, base: path.to_path_buf(), part: 1, append: o.append })
     }
 
     /// Switch to `name.<n>.ext` next to the original file, so no single log grows without bound.
@@ -211,7 +218,9 @@ impl Logger {
         let stem = self.base.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let ext = self.base.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
         let next = self.base.with_file_name(format!("{stem}.{}{ext}", self.part));
-        self.file = owner_only().append(true).open(&next)?;
+        let mut f = owner_only();
+        if self.append { f.append(true); } else { f.write(true).truncate(true); }
+        self.file = f.open(&next)?;
         self.path = next;
         self.written = 0;
         Ok(())
@@ -314,6 +323,15 @@ mod tests {
     }
 
     #[test]
+    fn an_osc_that_never_ends_does_not_silence_the_log_for_good() {
+        let mut lost = b"\x1b]0;a title whose BEL was lost".to_vec();
+        lost.extend(vec![b'y'; 70 * 1024]);
+        lost.extend(b"\r\nback\r\n");
+        assert!(clean(&[&lost]).ends_with("back"), "text after the cap is saved again");
+        assert_eq!(clean(&[b"\x1b]0;t\x07a\x1b]0;u\x07b\r\n"]), "ab", "two short OSCs, the text between them kept");
+    }
+
+    #[test]
     fn template_codes() {
         let now = Local.with_ymd_and_hms(2026, 11, 28, 9, 5, 7).unwrap();
         assert_eq!(expand("&N-&H_&Y&M&D_&T && done &Q", "core 1", "10.0.0.1", &now), "core 1-10.0.0.1_20261128_090507 & done &Q");
@@ -380,6 +398,21 @@ mod tests {
         assert_eq!(std::fs::metadata(&p).unwrap().len(), 1200 * 1024);
         assert_eq!(std::fs::metadata(d.join("s.2.log")).unwrap().len(), 600 * 1024);
         drop(l);
+        // overwrite chosen: an old s.2.log from an earlier run is replaced, not added to
+        let mut l = Logger::open(&p, &Opts { rotate_mb: 1, ..opts("raw", false, false) }).unwrap();
+        for _ in 0..3 { l.write(&chunk).unwrap(); }
+        drop(l);
+        assert_eq!(std::fs::metadata(d.join("s.2.log")).unwrap().len(), 600 * 1024);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_windows_device_name_is_refused() {
+        let d = tmp("device");
+        for bad in ["COM1.log", "con.log", "NUL"] {
+            assert_eq!(Logger::open(&d.join(bad), &opts("text", true, false)).is_err(), cfg!(windows), "{bad}: refused on Windows, a plain file elsewhere");
+        }
+        assert!(Logger::open(&d.join("COM1_20261212.log"), &opts("text", true, false)).is_ok(), "the default template's name is a file");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

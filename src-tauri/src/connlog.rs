@@ -51,16 +51,18 @@ impl ConnLog {
         if !self.is_on() {
             return;
         }
-        let Some(path) = self.path.lock().unwrap().clone() else { return };
+        // held to the end: two writers at the size limit would otherwise both rotate, and the second would move the first's new file over the old one
+        let guard = self.path.lock().unwrap();
+        let Some(path) = guard.as_ref() else { return };
         use std::io::Write;
-        if std::fs::metadata(&path).map(|m| m.len() > ROTATE_AT).unwrap_or(false) {
-            let _ = std::fs::rename(&path, path.with_extension("1.log"));
+        if std::fs::metadata(path).map(|m| m.len() > ROTATE_AT).unwrap_or(false) {
+            let _ = std::fs::rename(path, path.with_extension("1.log"));
         }
         let clean = |s: &str, max: usize| clean(s).chars().take(max).collect::<String>();
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(f, "{} | {} | {} | {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), clean(ip, 60), clean(event, 40), clean(detail, 300));
         }
     }

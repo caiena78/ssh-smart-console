@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 pub const USAGE: &str = "\
 Smart SSH Console
@@ -113,12 +114,12 @@ fn ask_password(prompt: &str, confirm: bool) -> Result<String, String> {
     }
     if std::io::stdin().is_terminal() {
         let p = rpassword::prompt_password(format!("{prompt}: ")).map_err(|e| e.to_string())?;
-        if confirm && rpassword::prompt_password("Repeat the password: ").map_err(|e| e.to_string())? != p {
+        if confirm && *Zeroizing::new(rpassword::prompt_password("Repeat the password: ").map_err(|e| e.to_string())?) != p {
             return Err("The two passwords are different.".into());
         }
         return Ok(p);
     }
-    let mut line = String::new();
+    let mut line = Zeroizing::new(String::new()); // wiped once the trimmed copy is made
     std::io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
@@ -190,14 +191,14 @@ pub fn run(dir: &Path, args: &[String], password: Password, out: &mut dyn Write)
             let (words, flags) = split(rest, &["role"], &[])?;
             let name = one(&words, "user name")?;
             let role = role_of(flags.get("role").and_then(|v| v.first()).ok_or("Say the role: --role admin, operator or viewer.")?)?;
-            let pw = password(&format!("Password for {name}"), true)?;
+            let pw = Zeroizing::new(password(&format!("Password for {name}"), true)?); // wiped when the command ends
             w.users_add(&name, &pw, role)?;
             say(out, format!("Added {name} ({}).", role.name()))
         }
         "set-password" => {
             let name = one(&split(rest, &[], &[])?.0, "user name")?;
-            let pw = password(&format!("New password for {name}"), true)?;
-            w.users_set(&name, None, None, Some(&pw))?;
+            let pw = Zeroizing::new(password(&format!("New password for {name}"), true)?);
+            w.users_set(&name, None, None, Some(pw.as_str()))?;
             say(out, format!("Changed the password of {name}."))
         }
         "set-role" => {

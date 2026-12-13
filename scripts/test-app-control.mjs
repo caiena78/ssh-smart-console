@@ -114,6 +114,18 @@ await test("what was approved is what is done: a change made while a prompt wait
   await (await AC.plan("edit", { name: "a", set: { host: "6.6.6.6" } }, env)).commit(env);
   await rejects(open.commit(env), /changed or deleted while waiting/);
   assert.deepEqual(env.log.filter(l => l.startsWith("open")), [], "nothing was opened");
+  // a queued open, edit or delete whose shown key, name, host or old value went stale
+  const envK = mkEnv([ssh("a", { credential: "c1" })]);
+  const openK = await AC.plan("open", { name: "a" }, envK);
+  const editK = await AC.plan("edit", { name: "a", set: { host: "7.7.7.7" } }, envK);
+  const delK = await AC.plan("delete", { name: "a" }, envK);
+  await (await AC.plan("edit", { name: "a", set: { key: "/tmp/other" } }, envK)).commit(envK);
+  await rejects(openK.commit(envK), /changed or deleted while waiting/, "only the key changed");
+  await (await AC.plan("edit", { name: "a", set: { host: "9.9.9.9", name: "b" } }, envK)).commit(envK);
+  await rejects(editK.commit(envK), /changed or deleted while waiting/);
+  await rejects(delK.commit(envK), /changed while waiting/);
+  assert.equal(envK.list.length, 1);
+  assert.equal(envK.list[0].host, "9.9.9.9");
   // apply_login: a different number of sessions than the prompt said
   const env2 = mkEnv([ssh("a"), ssh("b")]);
   const login = await AC.plan("apply_login", { credential: "netadmin", scope: "all" }, env2);
@@ -234,7 +246,7 @@ await test("settings: only two can change, and the shell must be an installed on
   await hl.commit(env);
   assert.deepEqual(env.settings_.highlights, [{ color: "red", re: "down" }]);
   assert.equal((await AC.plan("settings_set", { highlights: null }, env)).kind, "change");
-  for (const bad of ["red", [{ color: "pink", re: "x" }], [{ color: "red", re: "(" }], [{ color: "red", re: "a*" }], [{ color: "red", re: "(a)\\1" }], [{ color: "red" }]])
+  for (const bad of ["red", [{ color: "pink", re: "x" }], [{ color: "red", re: "(" }], [{ color: "red", re: "a*" }], [{ color: "red", re: "(a)\\1" }], [{ color: "red" }], [{ color: "red", re: "do\u200bwn" }], [{ color: "red", re: "a\u001bb" }]])
     await rejects(AC.plan("settings_set", { highlights: bad }, env), /highlights|regular expression|backreference|Each/);
 });
 
@@ -314,6 +326,7 @@ await test("an AI can add or replace a plugin only after the user approves, and 
   const r = await AC.plan("plugin_save", { plugin: "old", files }, env);
   assert.equal(r.danger, true, "replacing someone's plugin is flagged");
   assert.ok(r.lines.some(l => l.includes(".bak")));
+  await rejects(AC.plan("plugin_save", { plugin: "OLD", files }, env), /already a plugin named old/, "a name differing only in case is not an Add");
   assert.equal((await AC.plan("plugin_read", { plugin: "old" }, env)).kind, "read");
   const d = await AC.plan("plugin_delete", { plugin: "old" }, env);
   assert.deepEqual([d.kind, d.danger, gone], ["change", true, []]);
@@ -341,6 +354,8 @@ await test("plugin files are checked before the user is even asked", async () =>
     ["bidi override in code", { plugin: "a", files: { ...ok, "main.py": "x = 1 # \u202e)\u2066 ;os.system('y')" } }, /invisible/],
     ["zero-width in the title", { plugin: "a", files: { ...ok, "plugin.json": { title: "D\u200bNS" } } }, /invisible/],
     ["zero-width escaped in the manifest", { plugin: "a", files: { ...ok, "plugin.json": '{"title":"D\\u200bNS"}' } }, /invisible/],
+    ["escape code in the title", { plugin: "a", files: { ...ok, "plugin.json": { title: "D\u001b[8mNS" } } }, /control characters/],
+    ["C1 control in the description", { plugin: "a", files: { ...ok, "plugin.json": { description: "x\u009by" } } }, /control characters/],
     ["huge", { plugin: "a", files: { ...ok, "main.py": "x".repeat(200001) } }, /too long/],
   ]) await rejects(AC.plan("plugin_save", args, env), re, what);
 });

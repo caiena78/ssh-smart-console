@@ -185,6 +185,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub fn create(path: &Path, password: &str, cost: Cost) -> Result<Unlocked, String> {
+    // held from the "exists" check to the save, so two creates at once cannot both pass it and the second overwrite the first
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     if path.exists() {
         return Err("A vault already exists.".into());
     }
@@ -432,6 +435,18 @@ mod tests {
         assert_ne!(first, std::fs::read_to_string(&path).unwrap(), "identical ciphertext means a reused nonce");
         assert!(create(&path, "other", FAST).is_err(), "an existing vault must never be overwritten");
         assert!(unlock(&path, PW).is_ok());
+    }
+
+    #[test]
+    fn two_creates_at_once_make_one_vault() {
+        let path = temp("create-race");
+        let made: Vec<bool> = std::thread::scope(|s| {
+            let a = s.spawn(|| create(&path, PW, FAST).is_ok());
+            let b = s.spawn(|| create(&path, "other password", FAST).is_ok());
+            vec![a.join().unwrap(), b.join().unwrap()]
+        });
+        assert_eq!(made.iter().filter(|&&ok| ok).count(), 1, "the second must be refused, not overwrite the first");
+        assert!(unlock(&path, if made[0] { PW } else { "other password" }).is_ok(), "the vault on disk is the one that was reported made");
     }
 
     #[test]

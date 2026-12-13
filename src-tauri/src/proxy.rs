@@ -64,7 +64,9 @@ async fn http_connect<S: AsyncReadExt + AsyncWriteExt + Unpin>(s: &mut S, host: 
         head.push(s.read_u8().await.map_err(io)?);
     }
     let line = String::from_utf8_lossy(head.split(|&b| b == b'\r').next().unwrap_or(&[])).to_string();
-    if line.split_whitespace().nth(1) == Some("200") { Ok(()) } else { Err(format!("it refused the connection ({line})")) }
+    // any 2xx is success (some proxies answer 201 or 204)
+    let ok = line.split_whitespace().nth(1).is_some_and(|c| c.len() == 3 && c.starts_with('2') && c.bytes().all(|b| b.is_ascii_digit()));
+    if ok { Ok(()) } else { Err(format!("it refused the connection ({line})")) }
 }
 
 #[cfg(test)]
@@ -126,6 +128,15 @@ mod tests {
         tokio::spawn(async move { loop { let (mut c, _) = l.accept().await.unwrap(); let mut b = [0u8; 64]; let _ = c.read(&mut b).await; let _ = c.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await; } });
         let e = connect(&Proxy { socks: false, host: "127.0.0.1".into(), port }, "h", 22).await.unwrap_err();
         assert!(e.contains("403"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn any_2xx_answer_is_a_connection() {
+        for (reply, ok) in [("HTTP/1.1 200 OK", true), ("HTTP/1.0 201 Created", true), ("HTTP/1.1 204 No Content", true), ("HTTP/1.1 2000 x", false), ("HTTP/1.1 407 Auth", false)] {
+            let (mut s, mut far) = tokio::io::duplex(1024);
+            far.write_all(format!("{reply}\r\n\r\n").as_bytes()).await.unwrap();
+            assert_eq!(http_connect(&mut s, "h", 22).await.is_ok(), ok, "{reply}");
+        }
     }
 
     #[tokio::test]

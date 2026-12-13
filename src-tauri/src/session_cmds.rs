@@ -175,7 +175,12 @@ pub fn log_start(st: State<App>, id: u32, name: String, host: String, opts: log:
     if st.logs.lock().unwrap().contains_key(&id) {
         return Err("This session is already being logged.".into());
     }
-    start_log(&st, id, &opts, &name, &host)
+    let path = start_log(&st, id, &opts, &name, &host)?;
+    if st.hub.get(id).is_none() { // closed while the file was opening: ssh_close has already cleared the logs, so this one would stay
+        st.logs.lock().unwrap().remove(&id);
+        return Err("That session is not open.".into());
+    }
+    Ok(path)
 }
 
 /// Stop saving a session to a file; the last unfinished line is written first.
@@ -192,8 +197,8 @@ pub fn ssh_close(app: tauri::AppHandle, st: State<App>, id: u32) {
     if !st.hub.scope.visible_now(scope::Kind::Ssh, id) {
         return; // not yours to close
     }
-    st.logs.lock().unwrap().remove(&id); // finishes the log file
     st.hub.remove(id); // dropping the session closes the connection (or frees the serial port)
+    st.logs.lock().unwrap().remove(&id); // finishes the log file; after the hub, so a log_start in between is caught by its re-check
     emit_all(&app, "ssh-closed", json!({"id": id}));
 }
 

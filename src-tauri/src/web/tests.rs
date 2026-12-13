@@ -154,6 +154,13 @@ fn cookies_are_read_by_name() {
     assert_eq!(cookie(&h, "zzz"), None);
 }
 
+#[test]
+fn hsts_is_not_sent_for_localhost() {
+    assert!(hsts_for("console.example.com:8443") && hsts_for("10.1.2.3") && hsts_for(""));
+    assert!(!hsts_for("localhost:8443") && !hsts_for("LOCALHOST") && !hsts_for("app.localhost"), "it would pin every program on localhost to https");
+    assert!(hsts_for("[::1]:8443"), "an address: browsers ignore it");
+}
+
 fn web(tag: &str) -> (Web, PathBuf) {
     let d = tmp(tag);
     (Web::new(d.clone(), Arc::new(Stub)), d)
@@ -404,6 +411,18 @@ fn the_audit_log_keeps_one_line_per_entry_whatever_a_stranger_types() {
 }
 
 #[test]
+fn a_command_whose_page_goes_away_still_leaves_an_audit_line() {
+    let (w, d) = web("cutoff");
+    let mut done = AuditLine { sh: w.sh.clone(), ip: "10.0.0.1".into(), user: "op".into(), what: "ssh_connect".into(), how: "cut off (the page went away)" };
+    done.how = "ok";
+    drop(done);
+    drop(AuditLine { sh: w.sh.clone(), ip: "10.0.0.1".into(), user: "op".into(), what: "ssh_close".into(), how: "cut off (the page went away)" }); // the request was dropped
+    let lines = w.audit_tail(10);
+    assert!(lines[0].ends_with("| op | ssh_connect ok") && lines[1].ends_with("| op | ssh_close cut off (the page went away)"), "{lines:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn the_connection_log_is_off_by_default_and_the_choice_is_saved() {
     assert!(!Config::default().log_connections, "off by default");
     let (w, d) = web("connlog");
@@ -451,11 +470,13 @@ fn a_damaged_web_json_is_refused_and_left_alone_instead_of_dropping_every_user()
     let d = tmp("damaged");
     std::fs::write(d.join("web.json"), "{ not json").unwrap();
     let w = Web::new(d.clone(), Arc::new(Stub));
+    assert!(w.damaged().is_some_and(|why| why.contains("damaged")), "a headless start says why, not \"the web interface is off\"");
     assert!(w.users_add("root", "a long admin password", Role::Admin).unwrap_err().contains("damaged"));
     assert!(tauri::async_runtime::block_on(w.start_if_enabled()).unwrap_err().contains("damaged"), "the server does not start as if there were no users");
     assert_eq!(std::fs::read_to_string(d.join("web.json")).unwrap(), "{ not json", "the file is untouched");
     std::fs::remove_file(d.join("web.json")).unwrap(); // fixed by deleting it: a fresh start
     let w = Web::new(d.clone(), Arc::new(Stub));
+    assert!(w.damaged().is_none());
     w.users_add("root", "a long admin password", Role::Admin).unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }

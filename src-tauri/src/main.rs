@@ -442,7 +442,7 @@ fn main() {
             app.manage(web.clone());
             app.state::<App>().hub.scope.set_mode(web.visibility()); // who sees what, as saved
             let web_app = app.handle().clone();
-            if headless && !web.enabled() {
+            if headless && !web.enabled() && web.damaged().is_none() { // a damaged web.json is reported below, by start_if_enabled
                 eprintln!("The web interface is off, so a headless server has nothing to serve. Set it up first, for example:\n  smart-ssh-console web add-user NAME --role admin\n  smart-ssh-console web enable --bind 0.0.0.0 --allow 10.0.0.0/8");
                 std::process::exit(2);
             }
