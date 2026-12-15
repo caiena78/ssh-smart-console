@@ -372,4 +372,13 @@ test("a console port set by hand on a device's session is removed by the sync, a
   assert.equal(N.plan([rec()], cfg(), after, ctx).unchanged, 1);
 });
 
+test("comma lists and stray spaces work with is / is not / contains", () => {
+  const ap = rec({ role_slug: "access-point" }), ph = rec({ role_slug: "ip-phone" }), sw = rec({ role_slug: "access-switch" });
+  const keep = r => N.testRow(r, { field: "role_slug", op: "is_not", value: "access-point, ip-phone " });
+  assert.deepEqual([ap, ph, sw].map(keep), [false, false, true]);
+  assert.equal(N.testRow(ph, { field: "role_slug", op: "is_not", value: "ip-phone " }), false, "trailing space");
+  assert.equal(N.testRow(sw, { field: "role_slug", op: "contains", value: "zzz,switch" }), true);
+  assert.equal(N.testRow(rec({ site: "Smith, Inc" }), { field: "site", op: "is", value: "Smith, Inc" }), true, "a comma inside one value");
+});
+
 console.log(`\n${passed} tests passed`);

@@ -62,9 +62,15 @@
     const base = NEGATED[row.op] || row.op, fn = POSITIVE[base];
     if (!fn) return false;
     // a regex keeps its case (lowercasing turns \D \S \W \B into \d \s \w \b); its "i" flag ignores case instead
-    const target = base === "in" ? splitList(row.value) : base === "matches" ? String(row.value ?? "") : String(row.value ?? "").toLowerCase();
+    // Every operator but the regex ones takes several values separated by commas (any of them hits); the whole text is
+    // tried too, so a name that has a comma in it still works. Typed values are trimmed: a trailing space never matched.
+    const whole = String(row.value ?? "").trim().toLowerCase();
+    const target = base === "in" ? splitList(row.value) : base === "matches" ? String(row.value ?? "") : [whole, ...splitList(row.value)];
     let hit;
-    try { hit = valuesOf(r, row.field).some(x => fn(String(x).toLowerCase(), target)); } catch { return false; } // a bad regex matches nothing
+    try {
+      const vals = valuesOf(r, row.field).map(x => String(x).toLowerCase());
+      hit = base === "in" || base === "matches" ? vals.some(x => fn(x, target)) : vals.some(x => target.some(t => fn(x, t)));
+    } catch { return false; } // a bad regex matches nothing
     return NEGATED[row.op] ? !hit : hit;
   }
 
