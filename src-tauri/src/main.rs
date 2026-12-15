@@ -368,6 +368,12 @@ fn set_app_control(st: State<App>, on: bool) {
     st.hub.bridge.enabled.store(on, Ordering::SeqCst);
 }
 
+/// View → "AI command review timeout": seconds the review box waits for you; 0 = never.
+#[tauri::command]
+fn set_review_timeout(st: State<App>, secs: u64) {
+    st.hub.bridge.review_secs.store(secs.min(86400), Ordering::SeqCst);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(windows)]
@@ -505,7 +511,7 @@ fn main() {
         })
         .invoke_handler(gate(tauri::generate_handler![
             session_cmds::ssh_connect, session_cmds::tcp_connect, session_cmds::window_open, sftp_cmds::sftp_list, sftp_cmds::sftp_download, sftp_cmds::sftp_upload, sftp_cmds::sftp_mkdir, sftp_cmds::sftp_rename, sftp_cmds::sftp_remove, session_cmds::ssh_send_login, config_cmds::import_securecrt, session_cmds::ssh_forget_host_key, session_cmds::ssh_write, session_cmds::ssh_resize, session_cmds::ssh_close, session_cmds::ssh_rename, session_cmds::log_start, session_cmds::log_stop, session_cmds::set_active, session_cmds::set_pager, session_cmds::mcp_status,
-            session_cmds::serial_ports, serial_connect, session_cmds::serial_break, app_reply, app_claim, set_app_control, tftp_status, tftp_set, tftp_set_log, app_info, open_repo, discovery_interfaces, discovery_status, discovery_start, discovery_stop,
+            session_cmds::serial_ports, serial_connect, session_cmds::serial_break, app_reply, app_claim, set_app_control, set_review_timeout, tftp_status, tftp_set, tftp_set_log, app_info, open_repo, discovery_interfaces, discovery_status, discovery_start, discovery_stop,
             prompt_cmds::prompt_info, prompt_cmds::prompt_choose, prompt_cmds::prompt_use_default, prompt_cmds::prompt_reset, prompt_cmds::prompt_open, prompt_cmds::prompt_read, prompt_cmds::prompt_write,
             pty_cmds::pty_start, pty_cmds::pty_write, pty_cmds::pty_resize, pty_cmds::pty_kill, pty_cmds::pty_list, pty_cmds::pty_snapshot, pty_cmds::shells,
             config_cmds::config_load, config_cmds::config_save, config_cmds::export_sessions, config_cmds::import_sessions, config_cmds::quit, config_cmds::startup_session, config_cmds::session_shortcut,

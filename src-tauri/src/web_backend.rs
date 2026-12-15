@@ -96,6 +96,7 @@ pub async fn web_dispatch(app: tauri::AppHandle, cmd: &str, a: Value, role: web:
         "policy_summary" => Ok(policy_summary(st)),
         "policy_preset" => policy_preset(arg!(a, "name")),
         "set_app_control" => { set_app_control(st, arg!(a, "on")); Ok(Value::Null) }
+        "set_review_timeout" => { set_review_timeout(st, arg!(a, "secs")); Ok(Value::Null) }
         "app_reply" => { app_reply(st, arg!(a, "id"), arg!(a, "ok"), arg!(a, "value")); Ok(Value::Null) }
         "app_claim" => jv(app_claim(st, arg!(a, "id"))),
         "config_load" => config_load(app.clone()),

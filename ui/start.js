@@ -21,6 +21,7 @@
     await refreshPolicy();
     if (!WEB) {
       quiet(invoke("vault_set_idle", { minutes: settings.idleLock ?? 15 }));
+      quiet(invoke("set_review_timeout", { secs: settings.reviewSecs || 0 }));
       quiet(invoke("prompt_info", { path: settings.promptPath || "" })); // tell the backend which prompt file to use, and create it if needed
     }
     refreshVault(); pollMcp(); setInterval(pollMcp, 5000);

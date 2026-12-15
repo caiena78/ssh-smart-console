@@ -3,16 +3,17 @@
   // ---- a command an AI wants to run that is not read-only: shown here to review, edit and send (or cancel)
   async function reviewCommand({ id, args }, t0) {
     appQueue = appQueue.then(async () => {
-      while (!$("modal").hidden && Date.now() - t0 < STALE_MS) await sleep(250);
-      const left = Math.min(APPROVE_MS, t0 + STALE_MS - Date.now());
-      if (left < 10000) return appReply(id, false, "The user did not respond in time, so nothing was sent.");
+      const limit = (settings.reviewSecs || 0) * 1000; // 0 = no timeout (the default)
+      while (!$("modal").hidden && (!limit || Date.now() - t0 < limit)) await sleep(250);
+      const left = limit ? t0 + limit - Date.now() : Infinity;
+      if (left < 1000) return appReply(id, false, "The user did not respond in time, so nothing was sent.");
       let timedOut = false;
-      const timer = setTimeout(() => { timedOut = true; document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); }, left);
+      const timer = limit ? setTimeout(() => { timedOut = true; document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); }, left) : 0;
       const many = Array.isArray(args.sessions) && args.sessions.length > 1; // the same commands for several sessions: one box, a tick for each
       const ticks = many ? args.sessions.map(n => { const c = h("input", { type: "checkbox" }); c.checked = true; return [n, c]; }) : [];
       const text = await textBox({
         title: many ? "Review before sending to several sessions" : "Review before sending",
-        intro: many ? `An AI tool wants to send ${args.count > 1 ? "these " + args.count + " commands, in order," : "this command"} to ${args.sessions.length} open sessions. Untick any session that should not get them, and change anything you need to; lines the policy blocks are refused even if you type them here. Nothing is sent until you press Send.` : `An AI tool wants to run ${args.count > 1 ? "these " + args.count + " commands, in order," : "this"} on ${args.session}. Change anything you need to; lines the policy blocks are refused even if you type them here. Nothing is sent until you press Send.${args.skipped ? " Terminal length/width lines were left out, because the app handles paging." : ""} It expires in ${Math.round(left / 1000)} seconds.`,
+        intro: many ? `An AI tool wants to send ${args.count > 1 ? "these " + args.count + " commands, in order," : "this command"} to ${args.sessions.length} open sessions. Untick any session that should not get them, and change anything you need to; lines the policy blocks are refused even if you type them here. Nothing is sent until you press Send.` : `An AI tool wants to run ${args.count > 1 ? "these " + args.count + " commands, in order," : "this"} on ${args.session}. Change anything you need to; lines the policy blocks are refused even if you type them here. Nothing is sent until you press Send.${args.skipped ? " Terminal length/width lines were left out, because the app handles paging." : ""}${limit ? ` It expires in ${Math.round(left / 1000)} seconds.` : ""}`,
         text: String(args.command ?? ""), okLabel: many ? "Send to ticked sessions" : "Send to device",
         extras: many ? h("div", {}, h("b", {}, "Send to:"), h("div", { class: "asklist" }, ...ticks.map(([n, c]) => h("label", { class: "check wide" }, c, h("span", {}, n)))),
           ...(args.reasons && args.reasons.length ? [h("div", { class: "hint", style: "margin-top:8px" }, h("b", {}, "Why you are asked:"), h("ul", { class: "asklist" }, ...args.reasons.map(r => h("li", {}, h("code", {}, r.line), " — " + r.why))))] : [])) : (args.reasons && args.reasons.length) ? h("div", { class: "hint", style: "margin-top:8px" }, h("b", {}, "Why you are asked:"),
@@ -75,6 +76,19 @@
     if (ok !== true) return appReply(id, false, timedOut ? "The user did not respond in time, so nothing was changed." : "The user denied this change. Do not ask again unless the user says so.");
     try { const msg = await p.commit(appEnv()); toast("AI: " + msg, "ok"); appReply(id, true, msg); }
     catch (err) { toast("AI request failed: " + (err.message || err), "error"); appReply(id, false, String(err.message || err)); }
+  }
+
+  // View menu: how long the "Review before sending" box waits for you. 0 = it never expires.
+  async function reviewTimeoutSetting() {
+    const got = await formDialog({
+      title: "AI command review timeout", okLabel: "Save",
+      intro: "How long the box that shows commands an AI wants to run waits for you before it cancels them. 0 means it never times out.",
+      fields: [{ name: "secs", label: "Timeout in seconds (0 = never)", type: "number", default: settings.reviewSecs || 0 }],
+    });
+    if (!got) return;
+    const n = Math.max(0, Math.min(86400, Math.round(+got.values.secs || 0)));
+    settings.reviewSecs = n; saveConfig(); quiet(invoke("set_review_timeout", { secs: n }));
+    toast(n ? `Command review now times out after ${n} seconds.` : "Command review never times out.", "info");
   }
 
   function toggleAppControl() {

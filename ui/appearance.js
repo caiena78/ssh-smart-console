@@ -188,6 +188,7 @@
       ["", "Neighbor discovery...", "Listen for the CDP/LLDP of the switch you are plugged into", discoveryWindow],
       ["", "TFTP server...", "Copy configs and code to and from devices. Off until you turn it on", tftpWindow],
       "-",
+      ["", "AI command review timeout...", "Off by default: the box for commands an AI wants to run waits for you. Set seconds to re-enable the timeout", reviewTimeoutSetting],
       ["", appControlOn ? "Turn off AI app control" : "Turn on AI app control", "Lets the AI open sessions and change the app, with your approval", toggleAppControl],
     ],
     Tools: () => [

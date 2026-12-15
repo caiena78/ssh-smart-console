@@ -364,7 +364,7 @@ impl Hub {
             let joined = cmds.join("\n");
             let reasons: Vec<Value> = verdict.items.iter().filter(|i| i.verdict.action == Action::Confirm)
                 .map(|i| json!({"line": i.line, "why": engine.describe(&i.verdict), "rule": i.verdict.rule})).collect();
-            let reply = self.bridge.ask("review_command", json!({"session": name, "command": joined, "count": cmds.len(), "skipped": skipped, "reasons": reasons}), Duration::from_secs(200)).await;
+            let reply = self.bridge.ask("review_command", json!({"session": name, "command": joined, "count": cmds.len(), "skipped": skipped, "reasons": reasons}), self.bridge.review_wait()).await;
             let (text, edited) = review_outcome(reply, &joined)?;
             let (after, _) = clean_batch(&text);
             if after.is_empty() {
@@ -408,7 +408,7 @@ impl Hub {
 ");
         let reasons: Vec<Value> = verdict.items.iter().filter(|i| i.verdict.action == Action::Confirm)
             .map(|i| json!({"line": i.line, "why": engine.describe(&i.verdict), "rule": i.verdict.rule})).collect();
-        let reply = self.bridge.ask("review_command", json!({"session": all_names.join(", "), "sessions": all_names, "command": joined, "count": cmds.len(), "skipped": skipped, "reasons": reasons}), Duration::from_secs(200)).await;
+        let reply = self.bridge.ask("review_command", json!({"session": all_names.join(", "), "sessions": all_names, "command": joined, "count": cmds.len(), "skipped": skipped, "reasons": reasons}), self.bridge.review_wait()).await;
         // the box has ticks only for more than one session; for one it sends no list, and the user's Send is for that one
         let chosen: Vec<String> = reply.as_ref().ok().and_then(|v| v["sessions"].as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
             .unwrap_or_else(|| if all_names.len() == 1 { all_names.clone() } else { vec![] });

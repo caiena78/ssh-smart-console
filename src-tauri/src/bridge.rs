@@ -28,11 +28,18 @@ pub struct Bridge {
     emit: Mutex<Option<Box<dyn Fn(u64, &str, &Value) + Send + Sync>>>,
     /// The "AI app control" switch in the View menu. Off means every request is refused.
     pub enabled: AtomicBool,
+    /// How long the command review box waits for you, in seconds. 0 (the default) = no timeout.
+    pub review_secs: AtomicU64,
 }
 
 impl Bridge {
     pub fn new() -> Self {
-        Self { next: AtomicU64::new(1), pending: Mutex::new(HashMap::new()), emit: Mutex::new(None), enabled: AtomicBool::new(true) }
+        Self { next: AtomicU64::new(1), pending: Mutex::new(HashMap::new()), emit: Mutex::new(None), enabled: AtomicBool::new(true), review_secs: AtomicU64::new(0) }
+    }
+
+    /// How long to wait for the command review box: the user's timeout plus a margin, or a week when there is none.
+    pub fn review_wait(&self) -> Duration {
+        match self.review_secs.load(Ordering::SeqCst) { 0 => Duration::from_secs(7 * 86400), s => Duration::from_secs(s + 5) }
     }
 
     /// How a request reaches the window (the app wires this to a Tauri event).
