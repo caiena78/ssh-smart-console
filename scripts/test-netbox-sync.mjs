@@ -381,4 +381,15 @@ test("comma lists and stray spaces work with is / is not / contains", () => {
   assert.equal(N.testRow(rec({ site: "Smith, Inc" }), { field: "site", op: "is", value: "Smith, Inc" }), true, "a comma inside one value");
 });
 
+test("shared settings: no token, login or key in the file; junk in a file cannot break the window", () => {
+  const mine = cfg({ credential: "c1", key: "C:/k", folder: "A/{site}", overrides: [{ target: "credential", value: "c1", when: [] }, { target: "port", value: "23", when: [] }], token: "SECRET" });
+  const doc = N.exportSettings("https://u:pw@nb.example.com", mine);
+  assert.doesNotMatch(JSON.stringify(doc), /SECRET|c1|C:\/k|pw@/);
+  const got = N.importSettings(doc, cfg({ credential: "c9", key: "K" }), String);
+  assert.deepEqual([got.url, got.cfg.folder, got.cfg.credential, got.cfg.key, got.cfg.overrides.length], ["https://nb.example.com", "A/{site}", "c9", "K", 1]);
+  const bad = N.importSettings({ format: doc.format, url: {}, settings: { filters: "x", overrides: [null, { target: "credential", value: "c1" }], includeVMs: "yes", folder: {}, extra: 1 } }, cfg(), String);
+  assert.deepEqual([bad.url, bad.cfg.filters, bad.cfg.overrides, bad.cfg.includeVMs, bad.cfg.folder, bad.cfg.extra], ["", [], [], false, "", undefined]);
+  assert.equal(N.importSettings({ sessions: [] }, cfg(), String), null);
+});
+
 console.log(`\n${passed} tests passed`);

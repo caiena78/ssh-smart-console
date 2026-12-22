@@ -29,7 +29,7 @@ fn roles_are_ordered_and_unknown_commands_are_closed() {
     assert_eq!(required_role("ssh_write"), Some(Role::Operator));
     assert_eq!(required_role("vault_reveal"), Some(Role::Admin));
     assert_eq!(required_role("config_load"), Some(Role::Viewer));
-    for never in ["quit", "export_sessions", "import_sessions", "vault_backup", "prompt_choose", "prompt_open", "a_command_added_later", ""] {
+    for never in ["quit", "export_sessions", "export_netbox", "import_sessions", "vault_backup", "prompt_choose", "prompt_open", "a_command_added_later", ""] {
         assert_eq!(required_role(never), None, "{never}");
     }
     // what a viewer may do is only looking

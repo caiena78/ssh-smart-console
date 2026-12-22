@@ -242,7 +242,42 @@
     syncTree: true, syncMoved: false, copyMoved: true, // see options()
   });
 
-  const api = { FIELDS, OPS, vars, valuesOf, testRow, matchesAll, rowProblem, overrideProblem, overrideWarning, render, renderPath, detectPager, buildSession, plan, apply, defaults, options, MANAGED };
+  // ---- the settings as a file to hand to someone else
+  // Left out on the way out and ignored on the way in: the token (it is never in cfg), saved logins and key files,
+  // which mean nothing on another computer.
+  const SHARE_FORMAT = "ssh-claude-netbox";
+  const LOCAL = ["credential", "key"];
+  const OVERRIDE_TARGETS = ["folder", "name", "name_strip", "host", "port", "username", "pager"];
+
+  function exportSettings(url, cfg) {
+    const settings = {};
+    for (const k of Object.keys(defaults())) if (!LOCAL.includes(k)) settings[k] = cfg[k];
+    settings.overrides = (cfg.overrides || []).filter(o => o.target !== "credential");
+    return { format: SHARE_FORMAT, version: 1, url: String(url || "").replace(/\/\/[^/]*@/, "//"), settings }; // no user:password@ in the address
+  }
+
+  /** {url, cfg} from a file anyone may have written, or null if it is not one. `mine` supplies the saved logins and key file. */
+  function importSettings(doc, mine, clean) {
+    if (!doc || doc.format !== SHARE_FORMAT || !doc.settings || typeof doc.settings !== "object") return null;
+    const str = v => clean(["string", "number"].includes(typeof v) ? v : "");
+    const list = v => (Array.isArray(v) ? v.filter(x => x && typeof x === "object") : []);
+    const conds = v => list(v).map(c => ({ field: str(c.field), op: str(c.op), value: str(c.value) }));
+    const cfg = defaults();
+    for (const [k, d] of Object.entries(cfg)) {
+      const v = doc.settings[k];
+      if (LOCAL.includes(k)) cfg[k] = mine[k] ?? d;
+      else if (k === "filters") cfg[k] = conds(v);
+      else if (k === "overrides") cfg[k] = [
+        ...list(v).filter(o => OVERRIDE_TARGETS.includes(o.target)).map(o => ({ target: o.target, value: str(o.value), when: conds(o.when) })),
+        ...(mine.overrides || []).filter(o => o.target === "credential"),
+      ];
+      else if (typeof d === "boolean") cfg[k] = typeof v === "boolean" ? v : d;
+      else if (v !== undefined) cfg[k] = str(v);
+    }
+    return { url: str(doc.url).trim(), cfg };
+  }
+
+  const api = { exportSettings, importSettings, FIELDS, OPS, vars, valuesOf, testRow, matchesAll, rowProblem, overrideProblem, overrideWarning, render, renderPath, detectPager, buildSession, plan, apply, defaults, options, MANAGED };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.NetBoxSync = api;
 })(typeof window !== "undefined" ? window : globalThis);

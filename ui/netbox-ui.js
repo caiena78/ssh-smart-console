@@ -40,7 +40,7 @@
       h("button", { class: "btn", type: "button", onclick: () => { rows.push({ field: "site", op: "is", value: "" }); draw(); changed(); } }, "Add condition"));
   }
 
-  async function netboxWindow(startTab = "connection") {
+  async function netboxWindow(startTab = "connection", note = "") {
     if (!(await unlockVault())) return;
     const cfg = nbCfg();
     let conn, creds;
@@ -76,11 +76,43 @@
       say("Contacting NetBox...");
       try { say(`Connected. NetBox ${await invoke("netbox_test")}.`); } catch (e) { say(String(e), true); }
     };
+    // ---- settings in and out of a file, to share them
+    let closeWindow;
+    const exportBtn = h("button", { class: "btn", type: "button", onclick: async () => {
+      try { if (await invoke("export_netbox", { doc: NB.exportSettings(conn.url, cfg) })) say("Exported. The API token, saved logins and private key path are not in the file."); }
+      catch (e) { say(String(e), true); }
+    } }, "Export settings...");
+    const importBtn = h("button", { class: "btn", type: "button" }, "Import settings...");
+    importBtn.onclick = async () => {
+      if (!importBtn.dataset.arm) { // two clicks: it replaces your rules
+        importBtn.dataset.arm = "1"; importBtn.textContent = "Click again to replace your sync rules";
+        setTimeout(() => { delete importBtn.dataset.arm; importBtn.textContent = "Import settings..."; }, 6000);
+        return;
+      }
+      delete importBtn.dataset.arm; importBtn.textContent = "Import settings...";
+      let got;
+      try {
+        const doc = await invoke("import_sessions"); // a plain JSON file picker
+        if (doc == null) return; // cancelled
+        got = NB.importSettings(doc, cfg, ST.plain);
+      } catch (e) { say(String(e), true); return; }
+      if (!got) { say("That file is not an exported NetBox setup.", true); return; }
+      settings.netbox = got.cfg; saveConfig(); nbRecords = null;
+      // The file's address is only filled in when you have no token saved: otherwise your token could be sent to it.
+      const fill = got.url && !conn.hasToken;
+      const msg = fill ? "Imported. Paste your own API token, check the address, then press Save. Check the Sync preview before applying."
+        : got.url && got.url !== conn.url ? `Imported. Your NetBox address was kept; the file's is ${got.url}. Check the Sync preview before applying.` : "Imported. Check the Sync preview before applying.";
+      closeWindow(); // reopen, so every field shows the new rules
+      netboxWindow("connection", { msg, url: fill ? got.url : "" });
+    };
+    if (note) { say(note.msg); if (note.url) url.value = note.url; }
+
     panels.connection = h("div", { class: "form" },
       h("p", {}, "Stored encrypted in the vault, so it travels with your other logins and works on an isolated network. The sync only reads from NetBox."),
       field("NetBox address", url, "The base address, such as https://netbox.example.com. An http:// address sends the token unencrypted. Leave empty to remove the connection.", true),
       field("API token", token, "A read-only token is enough. It is never shown again after saving.", true),
-      h("div", { class: "wide pwrow" }, saveBtn, testBtn), h("div", { class: "wide" }, connMsg));
+      h("div", { class: "wide pwrow" }, saveBtn, testBtn), h("div", { class: "wide" }, connMsg),
+      ...(WEB ? [] : [h("div", { class: "sep" }), h("div", { class: "wide pwrow" }, exportBtn, importBtn)])); // the file dialogs open on the host computer
 
     // ---- What to sync
     const vmBox = h("input", { type: "checkbox" });
@@ -261,7 +293,7 @@
     const strip = h("div", { class: "seg tabs" }, ...TABS.map(([k, l]) => (buttons[k] = h("button", { type: "button", onclick: () => show(k) }, l))));
     const body = h("div", {}, strip, h("div", { class: "tabbody" }, ...TABS.map(([k]) => panels[k])));
     show(startTab);
-    await modal({ title: "NetBox", wide: true, body, actions: [{ label: "Close", kind: "primary" }] });
+    await modal({ title: "NetBox", wide: true, body: close => { closeWindow = close; return body; }, actions: [{ label: "Close", kind: "primary" }] });
     saveConfig(); // flush a pending change
   }
   const netboxSettings = () => netboxWindow("connection");

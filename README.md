@@ -721,6 +721,8 @@ Reads your devices from [NetBox](https://netboxlabs.com/oss/netbox/) and turns t
 | **Overrides** | Exceptions: change a session's folder, name, address, login or pager for the devices that match a condition. |
 | **Sync** | Fetch from NetBox, see a preview, and apply it. |
 
+**Sharing the setup.** **Export settings...** on the Connection tab writes NetBox's address and your sync rules to a file that someone else can load with **Import settings...**. The API token, saved logins and private key path are left out. Usernames, filters and overrides are in the file as typed. Importing replaces your sync rules (your saved login, key and login overrides stay). If you already have a token saved, your NetBox address is kept too, so the token is never sent to an address from a file. Desktop window only.
+
 ### What to sync
 
 Two layers, used together:
@@ -1331,7 +1333,7 @@ I checked that `smart-ssh-console.exe` starts and shows its interface when copie
 
 ### Version
 
-The version is **0.4.35** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in three files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read), `package.json` and `package-lock.json` (change both to match: the lock file has it twice, at the top and under `packages` → `""`). `node scripts/test-versions.mjs` checks that they agree, and in CI that the tag matches, so a mismatch stops the release. `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change the three files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
+The version is **0.4.36** (semantic versioning: major.minor.patch; the tools need all three numbers, so "0.3" is written 0.3.0). It is kept in three files: `src-tauri/Cargo.toml` (the one the app, the installers and `smart-ssh-console --version` read), `package.json` and `package-lock.json` (change both to match: the lock file has it twice, at the top and under `packages` → `""`). `node scripts/test-versions.mjs` checks that they agree, and in CI that the tag matches, so a mismatch stops the release. `tauri.conf.json` has no version of its own, so it cannot drift. **Help → About...** shows the version and a link to the GitHub page, `repository` in `Cargo.toml`. To release: change the three files, commit, then tag `v<version>` (for example `v0.3.1`) to start the release workflow.
 
 ### Installers for each platform
 
